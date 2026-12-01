@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -84,6 +85,28 @@ class GuardrailsRepository:
         self._session.add(trace)
         self._session.flush()
         return trace
+
+    def list_traces_for_query(
+        self,
+        query: str,
+        *,
+        since: "datetime | None" = None,
+        config_id: uuid.UUID | None = None,
+        limit: int = 20,
+    ) -> list[GuardrailsTrace]:
+        """The traces one turn wrote. A row is one unique question and `since` picks the run.
+
+        The chat route writes one trace per phase, after the message is saved, so the message id
+        is not known when the trace is written. The question text plus the run's start time is
+        the stable key; the golden dataset has no duplicate questions.
+        """
+        stmt = select(GuardrailsTrace).where(GuardrailsTrace.query == query)
+        if since is not None:
+            stmt = stmt.where(GuardrailsTrace.created_at >= since)
+        if config_id:
+            stmt = stmt.where(GuardrailsTrace.config_id == config_id)
+        stmt = stmt.order_by(GuardrailsTrace.created_at).limit(limit)
+        return list(self._session.scalars(stmt).all())
 
     def list_traces(
         self,

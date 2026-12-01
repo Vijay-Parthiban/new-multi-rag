@@ -222,9 +222,21 @@ def run_guardrails_check(
     return run_guardrails_phase(text, guards, guardrails_url, timeout_s, settings)["results"]
 
 
-def check_blocked(results: dict[str, dict[str, Any]]) -> tuple[bool, str | None]:
-    """Check if any guard blocked the text."""
+def check_blocked(
+    results: dict[str, dict[str, Any]],
+    settings: dict[str, Any] | None = None,
+) -> tuple[bool, str | None]:
+    """Check if any guard blocked the text.
+
+    A failed validation stops the turn, except when its action is `fix`: that action repairs
+    the value (masked PII, for example) and the turn continues. `noop` and `exception` both
+    stop it, which is what the guard catalogue says they do.
+    """
+    actions = upgrade_settings(settings, list(results))
     for guard, res in results.items():
-        if not res.get("validation_passed", True):
-            return True, guard
+        if res.get("validation_passed", True):
+            continue
+        if (actions.get(guard) or {}).get("on_fail") == "fix":
+            continue
+        return True, guard
     return False, None

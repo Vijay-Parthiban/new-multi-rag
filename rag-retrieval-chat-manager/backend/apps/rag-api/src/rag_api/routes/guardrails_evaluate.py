@@ -9,18 +9,13 @@ from __future__ import annotations
 import logging
 import uuid
 from pathlib import Path
+from typing import Literal
 
 from eval_core.guardrails_dataset_schema import (
     GuardrailsGoldenDatasetPayload,
     parse_guardrails_golden_json,
 )
-from eval_core.guardrails_runner import (
-    GuardrailsEvalItem,
-    GuardrailsEvalOutcome,
-    aggregate_guardrails_metrics,
-    evaluate_guardrails_item,
-)
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field, ValidationError
 
 from rag_db.repositories.guardrails_evaluation_repository import GuardrailsEvaluationRepository
@@ -58,6 +53,10 @@ class CreateGuardrailsEvalRunRequest(BaseModel):
     dataset_id: uuid.UUID
     # Selected GuardrailsConfig — analogue of selecting a RAG pipeline.
     guardrails_config_id: uuid.UUID
+    # `service` runs the guards on the dataset text. `pipeline` runs the whole chat turn.
+    mode: Literal["service", "pipeline"] = "service"
+    # Pipeline mode only: the assistant whose chat route the row goes through.
+    pipeline_slug: str | None = None
 
 
 class CreateGuardrailsEvalRunResponse(BaseModel):
@@ -70,6 +69,8 @@ class GuardrailsEvalRunResponse(BaseModel):
     dataset_id: uuid.UUID
     config_id: uuid.UUID
     status: str
+    mode: str = "service"
+    pipeline_slug: str | None = None
     config_snapshot: dict
     aggregate_metrics: dict | None = None
     error_message: str | None = None
@@ -124,7 +125,25 @@ def _import_dataset(
             dataset = repo.import_dataset(
                 name=payload.name,
                 description=payload.description,
-                items=[item.model_dump() for item in payload.items],
+                items=[
+                    {
+                        **item.model_dump(),
+                        # The item row has no columns for these, and the runner reads them from
+                        # the metadata it already stores.
+                        "metadata": {
+                            **(item.metadata or {}),
+                            "query": item.query,
+                            "answer": item.answer,
+                            "chunks": item.chunks,
+                            "expected_masked": item.expected_masked,
+                            "severity": item.severity,
+                            "acceptable_guards": item.acceptable_guards,
+                            "expected_flags": item.expected_flags,
+                            "derive_block": item.derive_block,
+                        },
+                    }
+                    for item in payload.items
+                ],
                 replace=replace,
             )
         except ValueError as exc:
@@ -251,15 +270,20 @@ def delete_guardrails_dataset(
     return Response(status_code=204)
 
 @router.post("/runs", response_model=CreateGuardrailsEvalRunResponse)
-def create_guardrails_eval_run(
+async def create_guardrails_eval_run(
+    request: Request,
     body: CreateGuardrailsEvalRunRequest,
     settings: Settings = Depends(get_settings),
 ) -> CreateGuardrailsEvalRunResponse:
     """
-    Run the golden set against the selected GuardrailsConfig synchronously.
+    Queue the golden set against the selected GuardrailsConfig.
 
-    Analogous to creating a RAG eval run with a selected pipeline.
+    Analogous to creating a RAG eval run with a selected pipeline. A service run takes seconds and
+    a pipeline run takes minutes per row, so both run on the eval worker; the page polls the run.
     """
+    if body.mode == "pipeline" and not body.pipeline_slug:
+        raise HTTPException(status_code=422, detail="pipeline_slug is required for pipeline mode")
+
     session_factory = get_session_factory(settings)
     with session_factory() as db:
         eval_repo = GuardrailsEvaluationRepository(db)
@@ -286,91 +310,15 @@ def create_guardrails_eval_run(
             dataset_id=body.dataset_id,
             config_id=cfg.id,
             config_snapshot=snapshot,
+            mode=body.mode,
+            pipeline_slug=body.pipeline_slug,
+            status="queued",
         )
         db.commit()
         run_id = run.id
 
-        items = eval_repo.list_dataset_items(body.dataset_id)
-        results = []
-        try:
-            for ds_item in items:
-                try:
-                    outcome = evaluate_guardrails_item(
-                        GuardrailsEvalItem(
-                            text=ds_item.text,
-                            phase=ds_item.phase,
-                            expected_blocked=ds_item.expected_blocked,
-                            expected_guard=ds_item.expected_guard,
-                            category=ds_item.category,
-                            metadata=ds_item.metadata_ or {},
-                        ),
-                        guards=list(cfg.guards or []),
-                        mode=cfg.mode,
-                        settings=getattr(cfg, "settings", None) or {},
-                        guardrails_url=settings.guardrails_url,
-                        timeout=settings.guardrails_timeout_s,
-                    )
-                    eval_repo.save_run_item(
-                        run_id=run_id,
-                        dataset_item_id=ds_item.id,
-                        status="skipped" if outcome.skipped else "completed",
-                        skipped=outcome.skipped,
-                        skip_reason=outcome.skip_reason,
-                        expected_blocked=outcome.expected_blocked,
-                        expected_guard=outcome.expected_guard,
-                        actual_blocked=outcome.actual_blocked,
-                        actual_guard=outcome.actual_guard,
-                        correct_block=outcome.correct_block,
-                        correct_guard=outcome.correct_guard,
-                        guard_results=outcome.guard_results,
-                    )
-                    results.append(outcome)
-                except Exception as exc:
-                    logger.exception("Guardrails eval item failed: %s", exc)
-                    eval_repo.save_run_item(
-                        run_id=run_id,
-                        dataset_item_id=ds_item.id,
-                        status="failed",
-                        skipped=False,
-                        skip_reason=None,
-                        expected_blocked=ds_item.expected_blocked,
-                        expected_guard=ds_item.expected_guard,
-                        actual_blocked=False,
-                        actual_guard=None,
-                        correct_block=False,
-                        correct_guard=None,
-                        guard_results={},
-                        error_message=str(exc),
-                    )
-                    # Count the failure. Dropping it would make the scores look better than
-                    # they are.
-                    results.append(
-                        GuardrailsEvalOutcome(
-                            category=ds_item.category,
-                            expected_blocked=ds_item.expected_blocked,
-                            expected_guard=ds_item.expected_guard,
-                            actual_blocked=False,
-                            actual_guard=None,
-                            correct_block=False,
-                            error_message=str(exc),
-                        )
-                    )
-
-            metrics = aggregate_guardrails_metrics(results)
-            eval_repo.complete_run(run_id, aggregate_metrics=metrics, status="completed")
-            db.commit()
-        except Exception as exc:
-            logger.exception("Guardrails eval run failed: %s", exc)
-            eval_repo.complete_run(
-                run_id,
-                aggregate_metrics={},
-                status="failed",
-                error_message=str(exc),
-            )
-            db.commit()
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-        return CreateGuardrailsEvalRunResponse(run_id=run_id, status="completed")
+    request.app.state.queue.enqueue("eval_worker.tasks.run_guardrails_evaluation", str(run_id))
+    return CreateGuardrailsEvalRunResponse(run_id=run_id, status="queued")
 
 
 @router.get("/runs/{run_id}", response_model=GuardrailsEvalRunResponse)
@@ -389,6 +337,8 @@ def get_guardrails_eval_run(
             dataset_id=run.dataset_id,
             config_id=run.config_id,
             status=run.status,
+            mode=run.mode,
+            pipeline_slug=run.pipeline_slug,
             config_snapshot=run.config_snapshot or {},
             aggregate_metrics=run.aggregate_metrics,
             error_message=run.error_message,
@@ -419,6 +369,8 @@ def list_guardrails_dataset_runs(
                     dataset_id=r.dataset_id,
                     config_id=r.config_id,
                     status=r.status,
+                    mode=r.mode,
+                    pipeline_slug=r.pipeline_slug,
                     config_snapshot=r.config_snapshot or {},
                     aggregate_metrics=r.aggregate_metrics,
                     error_message=r.error_message,

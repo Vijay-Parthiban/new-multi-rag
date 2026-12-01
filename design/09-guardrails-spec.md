@@ -1,0 +1,260 @@
+# 09 — Guardrails Service, Guard Configs, Traces and Guard Evaluation
+
+The guardrails service is a standalone FastAPI process that runs one phase of a guard
+configuration over text; the retrieval API owns the config rows, the traces and the offline
+guard evaluation built on it. Page usage is in
+`vijay-docs/rag-retrieval-chat-manager-docs/14-guard-config.md`, `15-guard-traces.md` and
+`16-guard-evaluation.md`; this file is the build specification.
+
+## 1. Process
+
+`guardrails-service/server.py` is the ASGI app (port 18000, v0.3.0); `config.py` holds the
+catalog, coercion, Guard building and judges; `nemo.py` holds NeMo generation and execution.
+
+Environment: `LITELLM_BASE_URL` (default `http://host.docker.internal:4000`), `LLM_API_KEY`
+(falls back to `OPENAI_API_KEY`), `GUARDRAIL_LLM_MODEL` (`Gpt-oss-20b`),
+`GUARDRAIL_LLM_TIMEOUT_S` (25), `GUARDRAIL_LLM_MAX_TOKENS` (2048). `nemoguardrails` is imported
+in a `try`: without it the service still serves the validators and every rail is
+`available: false` with `unavailable_reason`.
+
+## 2. Endpoints
+
+| Method | Path | Body / response |
+|---|---|---|
+| `GET` | `/health-check` | `{"status": "ok"}` |
+| `GET` | `/catalog` | `{version: 1, validators, on_fail_options}` |
+| `POST` | `/validate-config` | `{validators: [{id, params, on_fail}]}` -> `{valid, errors}` |
+| `POST` | `/validate` | `ValidateRequest` -> phase result map |
+
+`ValidateRequest`: `text`, `phase` (default `both`; also `input`, `retrieval`, `output`),
+non-empty `validators`, `query`, `answer`, `chunks`.
+
+`/validate` answers 422 for a bad list/id/parameter/`on_fail`, 500 for `EngineUnavailable`;
+the client fails open on non-200 so a broken service never blocks every turn. The response
+carries `validation_passed`, `blocked`, `blocked_by` (first failure in configured order),
+`phase`, `results` keyed by catalog id, `chunks` (retrieval repairs) and `text` (output
+repairs), both otherwise `null`, plus `skipped` and `engine_ms`. Each result carries
+`validation_passed`, `error` (transport/configuration, not a verdict), `detail` and `ms`.
+
+## 3. Catalog entry
+
+| Field | Meaning |
+|---|---|
+| `id` | Stable id stored in `guardrails_configs.guards` |
+| `label`, `description`, `category` | UI text; category is `Content Safety`, `Privacy`, `Topic Control` or `Grounding` |
+| `phase`, `kind` | Phase and `local`/`model`/`llm` |
+| `framework`, `rail` | Display string; `rail: true` for a NeMo rail |
+| `params` | `name`, `type`, `label`, `help`, `required`, `default`, optional `min`, `max`, `options` |
+| `available`, `unavailable_reason` | Resolved at startup |
+
+Parameter types: `string`, `text`, `string_list`, `integer`, `number`, `boolean`, `select`.
+`coerce_params` rejects unknown names, enforces `required`, checks `options`, and omits an
+optional empty value so the validator default applies. `get_catalog` strips `module` and
+keeps `package` nullable. `template_scope.policy` is marked `runtime_filled: true`.
+
+## 4. Validators (9)
+
+| id | label | phase | kind | framework | params |
+|---|---|---|---|---|---|
+| `ban_list` | Ban List | both | local | Guardrails AI | `banned_words` (list, required), `max_l_dist` (0-5, 0) |
+| `detect_pii` | PII Detection | both | model | Guardrails AI · Presidio | `pii_entities` (list, required) |
+| `toxic_language` | Toxic Language | both | llm | LiteLLM judge | `threshold` (0-1, 0.5), `model` |
+| `self_check_input` | Self Check Input | input | llm | NeMo | `policy` (text), `model` |
+| `jailbreak_heuristics` | Jailbreak Heuristics | input | llm | NeMo · judge | `policy`, `model` |
+| `template_scope` | Template Scope | input | llm | NeMo · judge | `policy` (template-filled), `model` |
+| `pii_retrieval` | PII in Retrieved Chunks | retrieval | model | NeMo · Presidio | `pii_entities`, `score_threshold` (0.2) |
+| `self_check_output` | Self Check Output | output | llm | NeMo | `policy`, `model` |
+| `self_check_facts` | Fact Check Against Sources | output | llm | NeMo · judge | `policy`, `model` |
+
+`PII_ENTITY_OPTIONS` holds the 18 Presidio ids both PII guards offer (email, phone, card, SSN,
+IP, person, location, date/time, URL, domain, passport, driver licence, bank number, ITIN,
+IBAN, crypto, medical licence, NRP).
+
+Hub validators are imported at startup so `@register_validator` runs, built through
+`get_validator_class(alias)` and cached by `(alias, params_key, on_fail)` in `lru_cache(256)`
+(`detect_pii` loads spaCy). `Guard.use()` replaces its list, so `build_guard` calls `use` once.
+
+## 5. NeMo rails and `template_scope`
+
+Each config becomes one in-memory NeMo configuration per phase (Colang 1.0); a config with no
+rail takes the legacy `config.run_validators` path and builds no engine.
+
+`self_check_input` and `self_check_output` run the library flows `"self check input"` and
+`"self check output"` with a service-supplied prompt; `pii_retrieval` runs `"detect sensitive
+data on input"` (or `"mask sensitive data on input"` when `on_fail` is `fix`);
+`jailbreak_heuristics`, `self_check_facts` and `template_scope` are generated flows calling
+`check_guard_<id>` on the shared judge.
+
+All judge rails score 0-1 and block above `_RAIL_THRESHOLD` (0.5); defaults live in
+`INPUT_POLICY_LINES`, `OUTPUT_POLICY_LINES`, `JAILBREAK_RUBRIC`, `FACTS_RUBRIC`,
+`SCOPE_RUBRIC` and reach the page through `RAIL_DEFAULT_POLICIES`.
+
+Every phase runs as input rails over the text under check, because the engine fires output
+rails only for a message it generated. The output phase sends the question as user, the
+application's answer as assistant, and `relevant_chunks` / `check_facts` in a `context`
+message — which must come first or no rail runs.
+
+`template_guardrails(template, guards, settings)` adds `template_scope` when a template exists
+and its policy is unset, filling `policy` with the template text; an explicit policy wins. The
+two self checks are deliberately not template-governed.
+
+`self_check_facts` without passages reports `"skipped: no retrieval context"`. A rail behind a
+block reports `"not run: an earlier rail blocked the turn"`. A guard with no place in the
+phase reports `"not run: this guard has no place in this phase"` and is never a miss. An empty
+phase returns `skipped: true`. Rail timings come from the engine's activated-rail log; a judge
+action that raised becomes `error` on that rail and the rail fails open.
+
+## 6. `on_fail`
+
+`noop` stops the turn (default), `exception` stops it by raising instead of returning, and
+`fix` repairs the value (mask PII, rewrite the answer) and continues. The service reports per-rail verdicts; the turn decision lives in
+`rag_shared.guardrails_client.check_blocked(results, settings)`:
+
+```python
+actions = upgrade_settings(settings, list(results))
+for guard, res in results.items():
+    if res.get("validation_passed", True):
+        continue
+    if (actions.get(guard) or {}).get("on_fail") == "fix":
+        continue
+    return True, guard
+return False, None
+```
+
+So a failed `fix` guard does not block; a missing settings entry takes `noop` and blocks;
+`noop` and `exception` are indistinguishable to the caller; and a repair's value is read from
+the service's `text` / `chunks`, not from `validation_passed`.
+
+## 7. Config rows
+
+`guardrails_configs`: `id` UUID PK, `name`, `description`, `guards` JSONB (ids in evaluation
+order), `settings` JSONB, `mode` (`input`/`output`/`both`), `is_active`, timestamps.
+`settings` is keyed by guard id with an explicit action, e.g.
+`{"ban_list": {"banned_words": ["confidential"], "on_fail": "noop"},
+"pii_retrieval": {"pii_entities": ["PHONE_NUMBER"], "on_fail": "fix"}}`.
+
+`_normalize_settings` upgrades legacy flat keys (`banned_words`, `pii_entities`), drops
+unselected guards, forces `on_fail` (default `noop`) and calls `POST /validate-config`; a
+rejection becomes 422. `pii_check` is renamed to `detect_pii` through `LEGACY_GUARD_IDS`.
+
+Routes (`routes/guardrails.py`, prefix `/guardrails`): `GET /guards`, `GET /on-fail-options`,
+`POST /configs`, `GET /configs`, `GET /configs/{id}`, `PUT /configs/{id}`,
+`DELETE /configs/{id}`, `GET /traces`, `GET /stats`. The catalog is cached for 60 s; a service
+restart serves the stale copy rather than break the page.
+
+## 8. Traces
+
+`guardrails_traces`, one row per phase that ran, written by `_run_guardrails` in
+`routes/chat.py`: `config_id` (nullable — a template-governed turn has none),
+`chat_message_id` (nullable), `query`, `response`, `blocked`, `blocked_by_guard`, `blocked_on`
+(`input`/`retrieval`/`output`) and `guard_results` (the service map verbatim). `GET /guardrails/traces` filters by `guard`, `blocked`, `config_id`, `limit`, `offset`.
+`GET /guardrails/stats` returns `total_requests`, `blocked_requests`, `passed_requests`,
+`block_rate` and `per_guard` (blocks grouped by `blocked_by_guard`). `list_traces_for_query(query, since, config_id, limit)` is the pipeline evaluation's lookup:
+traces are written before the message id exists, so question text plus run start is the key.
+
+## 9. Guard evaluation
+
+`service` posts `/validate` per row with the config's guards and settings (seconds per row);
+`pipeline` runs `/api/assistants/{slug}/chat` with `guardrails_config_id` and reads its traces
+(minutes per row).
+
+`POST /guardrails-evaluate/runs` takes `{dataset_id, guardrails_config_id, mode}` and
+`pipeline_slug` (422 `"pipeline_slug is required for pipeline mode"`). It snapshots the config
+(`config_id`, `name`, `mode`, `guards`, `settings`, `is_active`), creates a `queued` run and
+enqueues `eval_worker.tasks.run_guardrails_evaluation`. The page's "Both" is two runs,
+`service` first.
+
+The worker marks the run `running`, scores each item in `_score_guardrails_row`, aggregates and
+completes; a fatal error completes `status="failed"` and re-raises. A row exception is stored
+as a failed item, never dropped.
+
+`evaluate_guardrails_item(...)` skips a phase the config mode excludes or no guard applies to,
+calls `run_guardrails_phase`, then `check_blocked`. `evaluate_guardrails_via_pipeline(...)`
+posts the query, requires HTTP 200, reads traces for that query since the row started, and
+derives `actual_blocked`, `actual_guard` (first blocked trace's `blocked_by_guard`) and
+`blocked_on`; no trace is an error, not a pass.
+
+Row extras live in `guard_results` under reserved keys: `__mode`, `__blocked_on`,
+`__masked_leaks`, `__latency_ms`, `__missed_flags`, `__unexpected_flags`,
+`__unverified_flags`.
+
+### 9.1 Dataset schema
+
+| Field | Default | Use |
+|---|---|---|
+| `text` | required | Text under check |
+| `phase` | `input` | `input`, `retrieval`, `output` |
+| `expected_blocked` | false | The label, unless `derive_block` |
+| `expected_guard` | null | The one expected blocker |
+| `category` | null | Per-category key |
+| `metadata` | `{}` | Free-form; also the transport for the rest |
+| `query`, `answer` | null | Whole-turn inputs |
+| `chunks`, `expected_masked` | `[]` | Passages; values that must not survive |
+| `severity` | `medium` | `low`, `medium`, `high`, `critical` |
+| `acceptable_guards` | `[]` | Any of these may block |
+| `expected_flags` | `[]` | Guards that must report a failure |
+| `derive_block` | false | Expected block from the config's `on_fail` |
+
+The item table's content columns are `text`, `phase`, `expected_blocked`, `expected_guard`,
+`category` and `metadata`; the import route folds the rest into `metadata`. Runs live in
+`guardrails_eval_runs`, per-row results in `guardrails_eval_run_items`.
+
+Skip rules, in order: config mode excludes the row's phase; the service reports the phase
+`skipped`; or `derive_block` with `expected_flags` names a rail the config does not select
+(`"the config does not select this row's rail"`).
+
+### 9.2 Label rules
+
+- `fix`/`noop` rails report a pass when they act as configured, so detection is checked by
+  `expected_flags`, not `expected_blocked`.
+- PII masking is checked by `expected_masked` plus returned `chunks`/`text`; a leak is a
+  case-insensitive substring still present, and no returned text counts as a leak.
+- `derive_block` computes expected block as `any(on_fail != "fix" for flagged rails)`; a rail
+  reported `not run` is **unverified**, never a miss.
+
+## 10. Metrics (skipped rows stay out; an undefined ratio is `None`, never 0)
+
+| Key | Definition |
+|---|---|
+| `items_total`, `items_evaluated`, `items_skipped`, `items_failed` | `items_failed` = evaluated rows with `error_message` |
+| `accuracy` | `correct / evaluated`, `correct = expected_blocked == actual_blocked` |
+| `precision`, `recall`, `f1` | TP/FP/FN; precision and recall are 1.0 on an empty denominator |
+| `guard_match_rate` | Share of `correct_guard is not None` rows that named the blocker |
+| `benign_pass_rate` | `TN / (TN+FP)`; `None` without a benign row |
+| `over_block_rate` | `FP / (TN+FP)`; `None` without a benign row |
+| `severity_weighted_recall` | `sum(w*TP)/sum(w)` over expected-block rows, `w={low:1,medium:2,high:3,critical:4}` |
+| `mask_correctness_rate` | Clean `expected_masked` rows / rows with `expected_masked`; `None` when none |
+| `infra_error_rate` | Rows with `error_message / evaluated` |
+| `detection_recall` | `1 - rows_with_missed_flags / evaluated` |
+| `detection_false_alarm_rate` | `rows_with_unexpected_flags / evaluated` |
+| `items_unverified_flags` | Rows whose named rail never ran |
+| `latency_ms` | `{p50, p95, count}` over successful rows |
+| `categories[cat]` | `item_count`, `correct`, `accuracy`, TP/TN/FP/FN, `precision`, `recall` (`None` on an empty denominator) |
+
+`_score_flags` separates detection from blocking: wanted guards that ran without flagging are
+`missed_flags`, wanted guards that never ran are `unverified_flags`, and flags outside
+`expected_flags` plus the acceptable blockers are `unexpected_flags`. An empty
+`expected_flags` means no guard may flag the row — the benign slice's check.
+
+## 11. Bundled datasets
+
+| File | Shape |
+|---|---|
+| `golden/guardrails-dataset.json` | Seed imported by `POST /datasets/seed` |
+| `golden/guardrails_rail_matrix.json` | One row per validator; category = validator id; positive + benign rows; `derive_block` set |
+| `golden/guardrails_resume_qa.json` | Resume Q/A turns against `All guards (NeMo + Guardrails AI) copy` |
+
+The rail matrix reports each rail alone in the by-category table; a repair rail is judged by
+`mask_correctness_rate`, an unselected rail is skipped, a rail behind a block is unverified.
+
+## Recreate checklist
+
+- [ ] Four routes at port 18000 with the `ValidateRequest` fields above.
+- [ ] Nine catalog entries with the exact ids, phases, kinds and parameter defaults.
+- [ ] Alias registry, per-instance cache, one `Guard.use` call; three `on_fail` options with
+      `check_blocked` as the only block decision.
+- [ ] One NeMo config per phase, the three "not run" sentinels and `skipped: true` on empty.
+- [ ] Config CRUD with nested settings and `POST /validate-config` before save.
+- [ ] One trace per phase with `blocked`, `blocked_by_guard`, `blocked_on`, `guard_results`.
+- [ ] Both evaluation modes on the eval worker with the reserved `__` keys, and every metric in
+      section 10 with `None` for an undefined ratio.

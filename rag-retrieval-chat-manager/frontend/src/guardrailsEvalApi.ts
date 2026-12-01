@@ -38,6 +38,8 @@ export interface GuardrailsEvalRunResponse {
   dataset_id: string;
   config_id: string;
   status: string;
+  mode?: string;
+  pipeline_slug?: string | null;
   config_snapshot: {
     name?: string;
     mode?: string;
@@ -61,7 +63,29 @@ export interface GuardrailsEvalRunResponse {
     true_negatives?: number;
     false_positives?: number;
     false_negatives?: number;
-    categories?: Record<string, { item_count: number; correct: number; accuracy: number }>;
+    // Undefined when no row makes the score meaningful, e.g. a dataset with no benign row.
+    benign_pass_rate?: number | null;
+    over_block_rate?: number | null;
+    severity_weighted_recall?: number | null;
+    mask_correctness_rate?: number | null;
+    detection_recall?: number | null;
+    detection_false_alarm_rate?: number | null;
+    infra_error_rate?: number | null;
+    latency_ms?: { p50: number; p95: number; count: number } | null;
+    categories?: Record<
+      string,
+      {
+        item_count: number;
+        correct: number;
+        accuracy: number;
+        true_positives?: number;
+        true_negatives?: number;
+        false_positives?: number;
+        false_negatives?: number;
+        precision?: number | null;
+        recall?: number | null;
+      }
+    >;
   } | null;
   error_message: string | null;
   created_at: string | null;
@@ -114,6 +138,8 @@ export async function deleteGuardrailsGoldenDataset(datasetId: string): Promise<
 export async function createGuardrailsEvalRun(
   datasetId: string,
   guardrailsConfigId: string,
+  mode: "service" | "pipeline" = "service",
+  pipelineSlug?: string | null,
 ): Promise<{ run_id: string; status: string }> {
   return grEvalFetch("/guardrails-evaluate/runs", {
     method: "POST",
@@ -121,6 +147,8 @@ export async function createGuardrailsEvalRun(
     body: JSON.stringify({
       dataset_id: datasetId,
       guardrails_config_id: guardrailsConfigId,
+      mode,
+      pipeline_slug: mode === "pipeline" ? pipelineSlug ?? null : null,
     }),
   });
 }

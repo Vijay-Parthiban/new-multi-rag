@@ -39,11 +39,11 @@ class Settings(BaseSettings):
     # Served by the LiteLLM proxy. "nvidia-embed-passage" is not, which made every
     # embed call fall back to FastEmbed, whose 384 dimensions clash with any
     # configured vector_size.
-    embedding_model: str = "nvidia-embed-textonly"
+    embedding_model: str = "nvidia-embed-nemo3.5-1B-multimodal"
     # Embeds a rendered page image on the text_images path, where one page is one
     # record and no text chunking runs. The fanout derives the vector dimension
     # from its output.
-    multimodal_embedding_model: str = "nvidia-embed-multimodal"
+    multimodal_embedding_model: str = "nvidia-embed-nemo3.5-1B-multimodal"
     sparse_embedding_model: str = "Qdrant/bm25"
     embed_workers: int = 4
 

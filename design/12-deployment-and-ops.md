@@ -1,0 +1,259 @@
+# 12 — Deployment and Operations
+
+This document is the operator's view of the platform: what runs where, in which order it starts, every setting each process reads, and how each dependency fails.
+
+## 1. Topology
+
+Two backends, two frontends, one shared data tier. The ingestion project owns the data tier; the retrieval project is a pure consumer. The guardrails service and the scraper are separate applications; LiteLLM is external to this repository.
+
+| Unit | Runs as | Host port | Owns |
+|---|---|---|---|
+| Ingestion API | host process or container `api` | 8007 | Sources, products, profiles, fanout triggers |
+| Ingestion worker | host process or container `worker` | — | Sync, file-manager, pipeline and webscrape jobs |
+| Ingestion pathway worker | host process or container `pathway-worker` | — | Pathway and knowledge pollers |
+| Ingestion web | host process or container `web` | 5173 | React UI |
+| Retrieval API | host process or container `rag-api` | 8001 | Chat, assistants, guardrails, evaluation, datasets |
+| Retrieval eval worker | host process or container `eval-worker` | — | RAGAS metrics, offline runs, guard evaluation, synthesis |
+| Retrieval web | host process or container `web` | 5174 | React UI |
+| Guardrails service | container `guardrails-service` | 18000 | NeMo rails + Guardrails AI validators |
+| Web scraper API/worker | host process, or `scraper` profile | 8000 | Crawl, scrape, page render |
+| LiteLLM proxy | external container | 4000 | Every chat, embedding, rerank and judge call |
+| Postgres, Redis, Qdrant, MinIO, OpenSearch, OTel collector | containers | see §4 | The shared data tier and telemetry |
+
+The ingestion compose is the only file that declares infrastructure. The retrieval compose declares four services (`migrate`, `rag-api`, `eval-worker`, `web`) and joins the external network `rag-shared`.
+
+## 2. Compose services and roles
+
+`rag-ingestion-manager/docker-compose.yaml` declares 18 services:
+
+| Group | Services | Role |
+|---|---|---|
+| Application | `migrate`, `api`, `worker`, `pathway-worker`, `web` | The ingestion project's own code. `migrate` exits `0`. |
+| Data tier | `postgres`, `redis`, `qdrant`, `minio`, `opensearch`, `otel-collector` | Storage, queues, search, telemetry. Both projects read these. |
+| Guardrails | `guardrails-service` | Built from `../guardrails-service`; publishes 18000. |
+| Scraper (profile `scraper`) | `scraper-api`, `scraper-worker`, `scraper-migrate` | Container fallback for a deployment with no host checkout. |
+| Unused (profile `extras`) | `neo4j`, `nifi`, `opensearch-dashboards` | Declared, not needed by any current path. |
+
+`rag-retrieval-chat-manager/backend/docker-compose.yaml` declares four: `migrate`, `rag-api`, `eval-worker`, `web`. It owns no state; it reaches Postgres, Redis and Qdrant by service name over `rag-shared`, and everything else through `host.docker.internal`. The build contexts are the repository root because both Dockerfiles copy `shared-libs` and `shared-contracts`; compose builds one image per service, not per Dockerfile, so `api`, `migrate`, `worker` and `pathway-worker` become four images and must be rebuilt together.
+
+## 3. External containers
+
+Two services are not declared here: `litellm` on 4000 (the only model gateway; it requires `Authorization: Bearer sk-bot` unless the key changed) and `litellm_db` on 5433 (LiteLLM's own keys and spend). Start them from their own compose directory first. Qdrant is **not** external: one instance on 6333 holds `scrape_embeddings` and every `kp_*` collection.
+
+## 4. Port map
+
+| Port | Service | Notes |
+|---|---|---|
+| 8007 | Ingestion API | `GET /health` |
+| 8001 | Retrieval API | `GET /health` |
+| 5173 / 5174 | Ingestion / retrieval web | Open `127.0.0.1`, not `localhost` |
+| 8000 | Scraper API | Only with `scraper` profile or host run |
+| 18000 | Guardrails service | `GET /health-check`, `GET /catalog` |
+| 4000 | LiteLLM | `GET /v1/model/info` with a bearer key |
+| 5432 / 5433 | Postgres / LiteLLM DB | Databases `rag`, `ingestion`, `crawler` |
+| 6379 | Redis | Queues and session memory |
+| 6333 | Qdrant | Header `api-key: qdrant` |
+| 9000 / 9001, 9200 / 9600 | MinIO API/console, OpenSearch REST/performance | Root `minioadmin` / `minioadmin`; OpenSearch single node, security disabled |
+| 4317 / 4318 | OTel collector gRPC / HTTP | OTLP receivers |
+
+## 5. Start order
+
+LiteLLM and its database → infrastructure (`postgres redis qdrant minio opensearch otel-collector`) → guardrails service and the scraper → roles and both migrations → ingestion API, workers, frontend → retrieval API, eval worker, frontend. The retrieval service answers `503` on assistant routes while the ingestion API is down, because it resolves a pipeline by slug through `:8007`.
+
+## 6. `scripts/dev.sh`
+
+One foreground process per invocation. Read `.env` then `.env.local`; nothing is exported by the script.
+
+| Subcommand | Process | Port / behaviour |
+|---|---|---|
+| `deps` | `docker compose up -d` for `postgres redis qdrant minio opensearch otel-collector guardrails-service` | Starts the data tier |
+| `deps-stop` | `docker compose stop` for the same list | Keeps volumes |
+| `status` | `docker ps` plus a TCP probe of 5432, 6379, 6333, 9200, 9000, 4000, 18000, 8007, then 8007, 8000, 8001, 5173, 5174 | Human-readable table |
+| `ingestion-api` | `uv run ingestion-db-migrate`, then uvicorn on 8007 `--reload` | Migration runs first |
+| `ingestion-worker` | `uv run python -m apps.worker.main` | No reload |
+| `ingestion-web` | `node node_modules/vite/bin/vite.js --port 5173` | Hot reload |
+| `scraper-api` | `uv run crawler-db-migrate`, then uvicorn on 8000 `--reload` | Port 8000 must be free |
+| `scraper-worker` | `rq worker crawl scrape scrape-page --worker-class rq.worker.SimpleWorker` | Shared working directory |
+| `retrieval-api` | `uv run rag-db-migrate`, then uvicorn on 8001 `--reload` | Migration runs first |
+| `retrieval-worker` | `rq worker eval --worker-class rq.worker.SimpleWorker` | Exactly one |
+| `retrieval-web` | `node node_modules/vite/bin/vite.js --port 5174` | Hot reload |
+
+On Windows run `sh scripts/dev.sh`, never `bash scripts/dev.sh`: `bash` resolves to the WSL launcher, which has no Docker and no `uv`.
+
+## 7. The `uv sync` rule
+
+| Project | Command |
+|---|---|
+| Retrieval backend | `uv sync --all-packages --python 3.12` — the root project has no dependencies, and `ragas` 0.4 needs Python ≤ 3.13 |
+| Ingestion backend, scraper | `uv sync --all-packages` (scraper also runs `uv run playwright install chromium` once) |
+
+A plain `uv sync` installs the root project only and leaves every workspace member missing.
+
+## 8. Migrations
+
+| Project | Host command | Container | Head today |
+|---|---|---|---|
+| Ingestion | `uv run ingestion-db-migrate` | `migrate` service | `019_image_vision_strategy` |
+| Retrieval | `uv run rag-db-migrate` | `migrate` service | `016_guardrails_eval_mode` |
+
+Both wrappers run `alembic upgrade head`. Retrieval needs `016` for `guardrails_eval_runs.mode` and `pipeline_slug`. Do not run a host migration and then start a stale container: the image does not contain the new revision and the stack refuses to start. A migration written after the last build needs `--build` for every service sharing the Dockerfile.
+
+## 9. Settings matrix
+
+### 9.1 Ingestion backend (`src/shared/config/settings.py`)
+
+Reads `backend/.env` then `backend/.env.local`; a real environment variable wins. The compose services read `rag-ingestion-manager/.env` instead.
+
+| Setting(s) | Default(s) / deployment |
+|---|---|
+| `database_url` | `postgresql://ingestion:ingestion@localhost:5432/ingestion`; compose `postgres:5432/ingestion` |
+| `redis_url`, `file_manager_queue`, `pipeline_queue`, `sync_queue` | `redis://localhost:6379/0`, `file_manager:jobs`, `ingestion:pipeline:jobs`, `ingestion:sync:jobs`; compose `redis` |
+| `storage_path`, `chunk_size_bytes` | `./storage` (`/app/storage` in compose), `5242880` |
+| `qdrant_url`, `qdrant_api_key`, `qdrant_collection`, `qdrant_kp_url` | `http://localhost:6333` (compose `qdrant`), `qdrant`, `scrape_embeddings`, `""` falls back to `qdrant_url` |
+| `litellm_base_url`, `openai_api_key` | `http://host.docker.internal:4000`, `sk-bot` |
+| `embedding_model`, `multimodal_embedding_model` | **`nvidia-embed-nemo3.5-1B-multimodal` (2048)** for both; `.env` still names `nvidia-embed-textonly` / `nvidia-embed-multimodal`, both EOL |
+| `sparse_embedding_model`, `embed_workers` | `Qdrant/bm25`, `4` |
+| `sync_cron_year/month/day/week/dow`, `sync_cron_hour`, `sync_cron_minute`, `sync_cron_second` | `*`, `*/4`, `0`, `0` |
+| `minio_endpoint`, `minio_access_key`, `minio_secret_key`, `minio_use_ssl`, `minio_bucket_prefix`, `minio_region` | `minio:9000`, `minioadmin`, `minioadmin`, `"false"`, `source`, `us-east-1` |
+| `scraper_api_url`, `scraper_api_key`, `api_key` | `http://localhost:8000` (compose `scraper-api:8000`), `""`, `""` (auth off) |
+| `webscrape_poll_seconds`, `webscrape_job_timeout_seconds`, `webscrape_max_seeds`, `webscrape_reconcile_minutes`, `webscrape_queue` | `5`, `1800`, `50`, `10`, `ingestion:webscrape:jobs` |
+| `opensearch_url`, `opensearch_username`, `opensearch_password` | `http://opensearch:9200` (host `localhost:9200`), `""`, `""` |
+| `neo4j_bolt_uri`, `neo4j_http_url`, `neo4j_user`, `neo4j_password`, `neo4j_auth_disabled` | `bolt://neo4j:7687`, `http://neo4j:7474`, `neo4j`, `password`, `True`; unused |
+| `caption_model`, `summary_model` | `groq-vision`, `Gpt-oss-20b` (RAPTOR summaries) |
+
+### 9.2 Retrieval backend (`rag_shared/config.py`)
+
+Reads `backend/.env` then `backend/.env.local`. `.env` holds container hostnames; `.env.local` is required for a host run.
+
+| Setting(s) | Default(s) / deployment |
+|---|---|
+| `docker_network`, `database_url`, `redis_url` | `rag-shared`, `postgresql+psycopg://crawler:crawler@postgres:5432/rag` (host `localhost:5432/rag`), `redis://redis:6379/0` (host `localhost:6379/0`) |
+| `rq_default_timeout`, `rq_eval_queue` | `3600`, `eval` |
+| `qdrant_url`, `qdrant_api_key`, `qdrant_collection`, `qdrant_kp_url` | `http://qdrant:6333` (host `localhost:6333`), `qdrant`, `scrape_embeddings`, `""` falls back to `qdrant_url` |
+| `opensearch_url`, `opensearch_username`, `opensearch_password` | `http://localhost:9200`, `""`, `""` |
+| `ingestion_service_url`, `ingestion_database_url` | `http://localhost:8007` (container `host.docker.internal:8007`), `postgresql://ingestion:ingestion@localhost:5432/ingestion` |
+| `guardrails_url`, `guardrails_timeout_s`, `guardrails_golden_dataset_path` | `http://localhost:18000`, `15.0` (`.env` `40.0`), `../../golden/guardrails-dataset.json` |
+| `pipeline_base_url`, `rag_api_key` | `http://127.0.0.1:8001`, `""` |
+| `litellm_base_url`, `openai_api_key` | `http://host.docker.internal:4000` (host `localhost:4000`), `sk-bot` |
+| `embedding_model` | **`nvidia-embed-nemo3.5-1B-multimodal` (2048)**; `.env` still names `nvidia-embed-textonly`, EOL |
+| `sparse_embedding_model`, `default_retrieval_mode`, `retrieve_limit` | `Qdrant/bm25`, `hybrid`, `20` |
+| `reranker_enabled`, `reranker_model`, `rerank_top_k` | `True`, `nvidia-rerank` (**EOL; name a live model or disable**), `5` |
+| `relevance_threshold` | `0.5` |
+| `chat_model`, `vision_model`, `fusion_model` | `llama-3.3-70b-versatile`, `groq-vision`, `llama-3.3-70b-versatile`; `.env` uses `Gpt-oss-120b`, `nemotron-vision-NVIDIA`, `Gpt-oss-120b`; a pipeline may override |
+| `chat_max_tokens`, `chat_temperature` | `1024`, `0.2` |
+| `ragas_judge_model`, `eval_row_concurrency` | `llama-3.3-70b-versatile` (`.env` `Gpt-oss-120b`; must be proxy-served), `2` |
+| `ragas_enabled`, `chat_metrics_async`, `eval_worker_concurrency`, `eval_default_k` | `True`, `True`, `2`, `5` |
+| `minio_endpoint`, `minio_access_key`, `minio_secret_key`, `minio_use_ssl`, `dataset_fabric_bucket` | `localhost:9000`, `minioadmin`, `minioadmin`, `False`, `dataset-fabric` |
+| `api_host`, `api_port`, `api_key` | `0.0.0.0`, `8001`, `""` (auth off; `/health` public) |
+| `otel_tracing_enabled`, `otel_service_name` | `True` (must stay true), `rag-platform` (compose `rag-api` / `eval-worker`) |
+| `otel_exporter_otlp_endpoint`, `otel_console_export` | `http://otel:4318` (host `localhost:4318`), `False` |
+
+### 9.3 Guardrails service (`guardrails-service/config.py`, read from `.env.guardrails`)
+
+| Setting | Default / deployment |
+|---|---|
+| `LITELLM_BASE_URL`, `LLM_API_KEY` | `http://host.docker.internal:4000`, `sk-bot` (falls back to `OPENAI_API_KEY`) |
+| `GUARDRAIL_LLM_MODEL`, `GUARDRAIL_LLM_MAX_TOKENS`, `GUARDRAIL_LLM_TIMEOUT_S` | `Gpt-oss-20b`, `2048`, `25`; `.env.guardrails` sets `cc-deepseek-v4-flash`, `2048`, `60` |
+| `HF_TOKEN` | none; a dummy value is enough because Hub packages are installed at build time |
+
+### 9.4 OTel collector (`otel/.env`)
+
+| Setting(s) | Purpose |
+|---|---|
+| `OTEL_LOG_LEVEL`, `OTEL_DEBUG_VERBOSITY` | Collector log level; `basic` logs accepted spans |
+| `OTEL_DEPLOYMENT_ENVIRONMENT`, `OTEL_SERVICE_NAMESPACE` | Resource attributes on every span |
+| `PHOENIX_OTLP_ENDPOINT`, `PHOENIX_AUTH_HEADER`, `PHOENIX_PROJECT_NAME` | Phoenix **base** URL (exporter appends `/v1/traces`), bearer token, `x-project-name` |
+| `LANGFUSE_OTLP_ENDPOINT`, `LANGFUSE_AUTH_HEADER` | Langfuse OTLP/HTTP endpoint and `Basic base64(public:secret)` |
+| `FEEDBACK_OTLP_ENDPOINT`, `FEEDBACK_API_KEY` | rag-api trace receiver; default `http://host.docker.internal:8001/otlp` |
+| `ARIZE_*`, `GRAFANA_*` | Disabled extension examples |
+
+### 9.5 Frontend
+
+| Variable(s) | Frontend | Default in `src/api.ts` |
+|---|---|---|
+| `VITE_API_URL` | both | retrieval `http://127.0.0.1:8007`; ingestion `""` (same origin) |
+| `VITE_RAG_API_URL`, `VITE_SCRAPER_URL` | both / ingestion | `http://127.0.0.1:8001` / `http://127.0.0.1:8000` |
+| `VITE_API_KEY`, `VITE_SCRAPER_API_KEY`, `VITE_RAG_API_KEY` | both | `""`; the last two fall back to `VITE_API_KEY` |
+| `VITE_LANGFUSE_TRACES_URL`, `VITE_PHOENIX_URL` | both / retrieval | Langfuse project trace URL / Phoenix app URL |
+
+`VITE_API_URL` and `VITE_RAG_API_URL` are not interchangeable. Vite reads them at dev-server start, so set them in `environment:` or the shell, not at build time.
+
+## 10. MinIO bucket rules
+
+| Bucket / prefix | Created by | Rule |
+|---|---|---|
+| `source-<name>-<id8>` | Ingestion, on source create | One bucket per source, derived from `minio_bucket_prefix`. Delete source → empty and remove the bucket. |
+| `local-<folder>` | Ingestion, legacy local source | Filesystem, not MinIO |
+| `_pages/` prefix | Ingestion fanout | Rendered page images inside the source bucket; never a separate bucket |
+| `dataset-fabric` | Retrieval eval-core, on first dataset write | Every uploaded, synthetic and validator dataset. Key `datasets/<kp>/<profile>/v<n>/<kind>/<file>` |
+
+Never write a dataset into a source bucket: the ingestion service lists a product bucket whole, so the file would be parsed, chunked and fanned out. No source lists `dataset-fabric`.
+
+## 11. Worker rules
+
+| Worker | Queues | Rule |
+|---|---|---|
+| Ingestion worker | `file_manager:jobs`, `ingestion:pipeline:jobs`, `ingestion:sync:jobs`, `ingestion:webscrape:jobs` | One worker process per deployment; no hot reload; restart to pick up code |
+| Ingestion pathway worker | Pathway/knowledge pollers | Same |
+| Retrieval eval worker | `eval` | Exactly one. Several workers with different code versions produce inconsistent numbers. `--worker-class rq.worker.SimpleWorker` on Windows. |
+| Scraper worker | `crawl`, `scrape`, `scrape-page` | `SimpleWorker` on Windows; API and worker must share a working directory because `SCRAPE_DATA_DIR` is relative |
+
+Windows has no `os.fork()`. The default RQ worker dies on the first job; `SimpleWorker` is mandatory for both RQ workers.
+
+## 12. Observability
+
+The retrieval API and the eval worker export OTLP/HTTP to the collector on 4318 (`rag_shared.tracing.init_tracing`). The ingestion backend does not export traces. The collector (`otel/otel-collector-config.yaml`) applies `memory_limiter`, resource attributes and `batch`, then fans out:
+
+- `traces`: `memory_limiter`, `resource`, `batch` → `debug`, Phoenix, Langfuse.
+- `traces/feedback`: `memory_limiter`, `filter/rag_turns`, `batch` → rag-api `POST /otlp/v1/traces`.
+- `metrics` and `logs`: `memory_limiter`, `resource`, `batch` → `debug`.
+
+The feedback pipeline keeps only spans named `rag.chat` and `rag.chat.stream`. Phoenix requires a base URL and the explicit `User-Agent: rag-platform-otel/1.0`; Langfuse accepts OTLP/HTTP only, never gRPC.
+
+Trace modes: `normalize_trace_mode` maps anything other than `test` to `prod`. The turn spans carry `deployment.environment` and `rag.trace_mode`, plus tags from `turn_tags` (test tag and session-memory tag). A `test` turn and a `prod` turn are separated in both backends by these attributes.
+
+Tracing is silent when `OTEL_TRACING_ENABLED=false` or the endpoint is unreachable; nothing logs an error. On a host run the endpoint must be `http://localhost:4318`, not `http://otel:4318`.
+
+## 13. Health checks
+
+| Target | Check | Expected |
+|---|---|---|
+| Ingestion and retrieval APIs | `curl -s http://127.0.0.1:8007/health`, `:8001/health` | `{"status":"ok"}` both |
+| Guardrails | `curl -s http://127.0.0.1:18000/health-check`; `/catalog` | `{"status":"ok"}`; the installed guards |
+| LiteLLM | `curl -s -H 'Authorization: Bearer sk-bot' http://localhost:4000/v1/model/info` | Served models |
+| Qdrant, OpenSearch | `curl -s -H 'api-key: qdrant' http://localhost:6333/collections`; `curl -s http://localhost:9200/_cluster/health` | Collections (`401` without header); status green/yellow |
+| MinIO, Postgres, Redis | `/minio/health/live`; `pg_isready -U ingestion -d ingestion`; `redis-cli ping` | `200`; accepting; `PONG` |
+| All host processes | `sh scripts/dev.sh status` | Containers up, listed ports open |
+
+The retrieval container probe `scripts/check_deps.py` reads the resolved `Settings` and connects for real; a `401` from LiteLLM counts as reachable.
+
+## 14. Backup and reset
+
+| Store | Backup | Reset |
+|---|---|---|
+| Postgres | `pg_dump` each of `rag`, `ingestion`, `crawler` | Drop and recreate, then migrate |
+| MinIO, Qdrant, OpenSearch | `mc mirror` the source buckets and `dataset-fabric`; Qdrant snapshots; OpenSearch snapshots | Remove buckets or delete `kp_*` collections/indexes, then re-sync |
+
+`docker compose down` keeps named volumes (`pg_data`, `minio_data`, `qdrant_data`, `opensearch_data`, `file_storage`). `down -v` erases them. After an empty volume, `docker/postgres/init-crawler-db.sql` runs once and creates `rag` and `crawler`; `vector` is created by the fanout on first use. `rag-shared` is external and must be created once with `docker network create rag-shared`.
+
+## 15. Failure modes
+
+| Failure | Symptom | Detection | Response |
+|---|---|---|---|
+| Embedding model EOL | `Invalid model name`, or a Qdrant dimension error (`expected 384, got 2048`) when a fallback model is used | LiteLLM model list; fanout error | Set `EMBEDDING_MODEL` and `MULTIMODAL_EMBEDDING_MODEL` to `nvidia-embed-nemo3.5-1B-multimodal` (2048). A collection built with another size needs a new product or a rebuild. |
+| Rerank model EOL | Every rerank fails with a proxy 4xx; chat still answers if rerank is skipped | `RERANKER_ENABLED`, `RERANKER_MODEL` | Set `RERANKER_ENABLED=false` or a live proxy model |
+| Proxy quota | A wave of `500`/`503`; chat and metrics fail together; guard judge times out | LiteLLM logs; metrics stay `pending` | Wait for the provider quota to reset, or switch chat/judge models; reduce `eval_row_concurrency` |
+| Ingestion timeout / unreachable | Assistant routes `503`; a scrape job exceeds 1800 s; an RQ job exceeds 3600 s | `INGESTION_SERVICE_URL`; `webscrape_job_timeout_seconds`; `rq_default_timeout` | Restore `:8007`; raise the timeout only with a reason; re-queue the job |
+| Guardrails unreachable | Guards silently pass; traces show `error` per guard; guard evaluation `infra_error_rate` rises | `:18000/health-check`; trace error fields | Restore the service. The design fails open by intention, so "no block" is not proof the guards ran. |
+| Eval worker down | `metrics_status` stays `pending`; offline and guard runs stay `queued` | `rq` queue depth | Start exactly one worker with `SimpleWorker` on Windows |
+
+## Recreate checklist
+
+- [ ] `rag-ingestion-manager` compose declares the data tier, guardrails, and the two optional profiles; retrieval compose declares only its four services and joins `rag-shared`.
+- [ ] Ports match the table: 8007, 8001, 5173, 5174, 8000, 18000, 4000, 5432, 6379, 6333, 9000/9001, 9200/9600, 4317/4318.
+- [ ] `scripts/dev.sh` exposes `deps`, `deps-stop`, `status`, `ingestion-api`, `ingestion-worker`, `ingestion-web`, `scraper-api`, `scraper-worker`, `retrieval-api`, `retrieval-worker`, `retrieval-web`.
+- [ ] Both `.env` files are read before `.env.local`; every default in §9 matches the two `Settings` classes.
+- [ ] Migration heads are `019_image_vision_strategy` and `016_guardrails_eval_mode`.
+- [ ] Source buckets are `source-<name>-<id8>`; dataset files go only to `dataset-fabric`.
+- [ ] Both RQ workers use `rq.worker.SimpleWorker` on Windows, and only one `eval` worker runs.
+- [ ] The collector exports traces to Phoenix and Langfuse, and chat spans to `/otlp/v1/traces`, with `test`/`prod` trace modes preserved.

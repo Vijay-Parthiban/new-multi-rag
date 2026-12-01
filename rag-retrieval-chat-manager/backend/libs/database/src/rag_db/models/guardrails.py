@@ -78,6 +78,8 @@ class GuardrailsEvalRun(Base):
     dataset_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("guardrails_golden_datasets.id", ondelete="CASCADE"), nullable=False)
     config_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("guardrails_configs.id", ondelete="CASCADE"), nullable=False)
     status: Mapped[str] = mapped_column(String, default="pending")
+    mode: Mapped[str] = mapped_column(String, default="service")
+    pipeline_slug: Mapped[str | None] = mapped_column(String, nullable=True)
     config_snapshot: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     aggregate_metrics: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)

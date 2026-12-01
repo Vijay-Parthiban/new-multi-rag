@@ -495,7 +495,7 @@ def _run_guardrails(
             return False, None, {}, None, None
 
         results = outcome["results"]
-        is_blocked, blocking_guard = check_blocked(results)
+        is_blocked, blocking_guard = check_blocked(results, guard_settings)
 
         repo.record_trace(
             # A template-governed turn has no config row, and the column is nullable.

@@ -84,15 +84,30 @@ class GuardrailsEvaluationRepository:
         dataset_id: uuid.UUID,
         config_id: uuid.UUID,
         config_snapshot: dict[str, Any] | None = None,
+        mode: str = "service",
+        pipeline_slug: str | None = None,
+        status: str = "running",
     ) -> GuardrailsEvalRun:
         run = GuardrailsEvalRun(
             dataset_id=dataset_id,
             config_id=config_id,
             config_snapshot=config_snapshot,
-            status="running",
-            started_at=datetime.now(timezone.utc),
+            status=status,
+            mode=mode,
+            pipeline_slug=pipeline_slug,
+            # A queued run has not started. The worker stamps the time it picks the run up.
+            started_at=datetime.now(timezone.utc) if status == "running" else None,
         )
         self._session.add(run)
+        self._session.flush()
+        return run
+
+    def mark_running(self, run_id: uuid.UUID) -> GuardrailsEvalRun | None:
+        run = self._session.get(GuardrailsEvalRun, run_id)
+        if not run:
+            return None
+        run.status = "running"
+        run.started_at = datetime.now(timezone.utc)
         self._session.flush()
         return run
 
@@ -154,7 +169,9 @@ class GuardrailsEvaluationRepository:
     def list_runs_for_dataset(
         self, dataset_id: uuid.UUID, skip: int = 0, limit: int = 20
     ) -> tuple[list[GuardrailsEvalRun], int]:
-        stmt = select(GuardrailsEvalRun).where(GuardrailsGoldenDataset.id == dataset_id)
+        # The run row carries the dataset id. Filtering on the dataset table instead returned
+        # every run in the table, because the dataset row is a single row to join against.
+        stmt = select(GuardrailsEvalRun).where(GuardrailsEvalRun.dataset_id == dataset_id)
         count_stmt = select(func.count()).select_from(stmt.subquery())
         total = self._session.scalar(count_stmt) or 0
 

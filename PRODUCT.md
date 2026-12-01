@@ -66,7 +66,7 @@ Open decision, recorded rather than assumed: no single audience is designated pr
 
 - Real corpora are loaded and used for demonstration: SBI policy documents, TCS and ABC insurance policy documents, and résumé sets. Their Knowledge Products and Qdrant collections exist in the dev deployment.
 - Reference datasets live in `golden/` (`dataset.json`, `guardrails-dataset.json`).
-- Architecture and operational truth live in `vijay-docs/`, `design/software-design.md`, and `PROJECT_OVERVIEW.md`.
+- Architecture and operational truth live in `vijay-docs/` (per-page), `design/` (SDD, ADRs, agent instructions), and `PROJECT_OVERVIEW.md`.
 
 Absent, and future work must not invent: public testimonials, customer logos, published benchmarks, pricing, or licence claims.
 

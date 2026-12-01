@@ -128,8 +128,8 @@ DEFAULT_CHUNK_STRATEGY = "recursive"
 # proxy serves; the fanout derives the vector dimension from its output.
 # DEFAULT_IMAGE_EMBEDDING_MODEL names the multimodal model that embeds a rendered
 # page image on the text_images path.
-DEFAULT_TEXT_EMBEDDING_MODEL = "nvidia-embed-textonly"
-DEFAULT_IMAGE_EMBEDDING_MODEL = "nvidia-embed-multimodal"
+DEFAULT_TEXT_EMBEDDING_MODEL = "nvidia-embed-nemo3.5-1B-multimodal"
+DEFAULT_IMAGE_EMBEDDING_MODEL = "nvidia-embed-nemo3.5-1B-multimodal"
 DEFAULT_MODALITY_MODE = "text"
 
 

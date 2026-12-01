@@ -226,15 +226,34 @@ curl -s -H 'Authorization: Bearer sk-bot' http://localhost:4000/v1/model/info | 
 
 The proxy requires the key. It is the same value the backends send as `OPENAI_API_KEY`.
 
-| Purpose | Setting | Value used today |
+| Purpose | Setting | Value used today (2026-12-01) |
 |---|---|---|
-| Dense embeddings | `EMBEDDING_MODEL` | `nvidia-embed-textonly` — returns 2048 dimensions, the size the fanout writes |
-| Page-image embeddings | `MULTIMODAL_EMBEDDING_MODEL` | `nvidia-embed-multimodal` — embeds one rendered page image on a `text_images` profile |
-| Rerank | `RERANKER_MODEL` | `nvidia-rerank` |
-| Chat | the pipeline's `chat_model` | `Gpt-oss-120b` or `Gpt-oss-20b` |
+| Dense embeddings | `EMBEDDING_MODEL` | `nvidia-embed-nemo3.5-1B-multimodal` — 2048 dimensions, the size the existing collections carry |
+| Page-image embeddings | `MULTIMODAL_EMBEDDING_MODEL` | `nvidia-embed-nemo3.5-1B-multimodal` — one rendered page image on a `text_images` profile |
+| Rerank | `RERANKER_MODEL` | `nvidia-rerank` is end of life; keep rerank off or name a live model |
+| Chat | the pipeline's `chat_model` | `cc-deepseek-v4-flash` (the local resume pipeline), or `Gpt-oss-120b` |
+| Guardrail judge | `GUARDRAIL_LLM_MODEL` | `cc-deepseek-v4-flash`; `GUARDRAIL_LLM_MAX_TOKENS=2048`, `GUARDRAIL_LLM_TIMEOUT_S=60` |
 
-Do not set `EMBEDDING_MODEL` to `nvidia-embed-passage`. The proxy does not serve it, and the fanout then
-falls back to a local model whose vector size does not match the collection.
+The old names `nvidia-embed-textonly` and `nvidia-embed-multimodal` reached end of life on
+2026-11-23 and are no longer served. Do not set `EMBEDDING_MODEL` to `nvidia-embed-passage`
+either: the fanout then falls back to a local model whose vector size does not match the
+collection. The 8B nemotron model returns 4096 dimensions, so it needs a new collection; the
+existing corpus is 2048.
+
+### 3.5 Current state (2026-12-01)
+
+- Guard evaluation runs are queued on the `eval` queue, not executed in the request: a run stores
+  `mode` (`service` or `pipeline`) and `pipeline_slug`, and the page polls it. Run exactly one
+  `retrieval-worker`; two workers with different code versions produce inconsistent numbers.
+- Guardrails judge: `.env.guardrails` sets `GUARDRAIL_LLM_MODEL=cc-deepseek-v4-flash`,
+  `GUARDRAIL_LLM_MAX_TOKENS=2048` and `GUARDRAIL_LLM_TIMEOUT_S=60`. Each guard can also carry its
+  own `model` in the Guard Config settings.
+- Datasets (uploaded, synthetic, validator output) live in the `dataset-fabric` bucket and never in
+  a source bucket; the ingestion fanout never reads them.
+- The retrieval database needs migration `016` (`guardrails_eval_runs.mode`,
+  `pipeline_slug`): `uv run rag-db-migrate` before starting the retrieval API.
+- The web scraper is optional for this documentation set: it feeds the legacy scrape collection,
+  not a Knowledge Product.
 
 ---
 
@@ -591,7 +610,7 @@ export OPENSEARCH_URL="http://localhost:9200"
 export INGESTION_SERVICE_URL="http://localhost:8007"
 export GUARDRAILS_URL="http://localhost:18000"
 export LITELLM_BASE_URL="http://localhost:4000"
-export EMBEDDING_MODEL="nvidia-embed-textonly"
+export EMBEDDING_MODEL="nvidia-embed-nemo3.5-1B-multimodal"
 export OTEL_TRACING_ENABLED=true
 export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"
 
@@ -1266,13 +1285,13 @@ npx vite build
 | 422 `CHAT_MODEL_REQUIRED` | No `chat_model` on the pipeline | Set it in the `Pipelines` page or through `PATCH /api/pipelines/{id}` |
 | The `Hybrid` option is missing from the strategy list | Only one of the Qdrant and OpenSearch destinations is enabled | Enable both on the product |
 | Guardrails never block | `GUARDRAILS_URL` is wrong, or the config selects no validator that can block | Check `GUARDRAILS_URL` on 18000 and `curl -s http://localhost:18000/health-check` |
-| An LLM-backed guard reports `timed out` or `Judge returned no JSON` | Those guards call LiteLLM on the host and need about a second each | Check `LITELLM_BASE_URL`, `LLM_API_KEY` and `GUARDRAIL_LLM_MODEL` in `.env.guardrails`. `Gpt-oss-20b` needs `GUARDRAIL_LLM_MAX_TOKENS=512`: with a smaller budget the reasoning model returns an empty body |
+| An LLM-backed guard reports `timed out` or `Judge returned no JSON` | Those guards call LiteLLM on the host; a reasoning model can spend the whole budget before it answers | Check `LITELLM_BASE_URL`, `LLM_API_KEY`, `GUARDRAIL_LLM_MODEL`, `GUARDRAIL_LLM_MAX_TOKENS=2048` and `GUARDRAIL_LLM_TIMEOUT_S=60` in `.env.guardrails` |
 | A guard is reported as `is not installed` | The service image is older than `guardrails-service/pyproject.toml` | Rebuild it with `docker compose build guardrails-service`, then `up -d` |
 | `metrics_status` stays `pending` | The RQ worker is not running, or it died on `os.fork()` | Start it, and add `--worker-class rq.worker.SimpleWorker` on Windows |
 | Every metrics job fails, and the reason mentions `ragas.metrics.collections` or `llm_factory(client=…)` | The venv was built on a Python newer than 3.13, so `uv` fell back to `ragas` 0.3.x. The evaluation code needs the 0.4 API | Rebuild with `uv sync --all-packages --python 3.12`. Section 4.4 explains it |
 | A metrics job fails with `unknown async library, or not in async context` | Same cause as the row above: `ragas` 0.3.x drives its own event loop and rejects the driver in `compute_chat_pipeline_metrics` | See the row above |
 | Every retrieval page logs a CORS error, and `/guardrails/traces` answers 500 | A trace row has no `config_id` (the chat turn ran without a guardrails config), and the response model declared that field as required | Fixed: `TraceResponse.config_id` is optional and the name reads `No config`. A 500 escapes the CORS middleware, which is why the browser reports CORS rather than the real error |
-| Every embedding fails with `Invalid model name` | `EMBEDDING_MODEL` names a model the proxy does not serve | Use `nvidia-embed-textonly`, or any model from `GET /v1/models` |
+| Every embedding fails with `Invalid model name` | `EMBEDDING_MODEL` or the profile's `image_embedding_model` names a model the proxy does not serve | Use `nvidia-embed-nemo3.5-1B-multimodal`, or any model from `GET /v1/models`; check both columns on the profile |
 | `/v1/models` answers `401` | The LiteLLM key is missing | Add `-H 'Authorization: Bearer <OPENAI_API_KEY>'` |
 | A Qdrant call answers `401` | The API key header is missing | Add `-H 'api-key: qdrant'` |
 | The fanout rejects a Qdrant write over the vector size | The embedding model changed after the collection was created | Use one model per product, or re-sync the product into a new collection |

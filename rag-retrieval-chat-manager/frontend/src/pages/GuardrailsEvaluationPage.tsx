@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import PageHeader from "../components/PageHeader";
-import { RAG_API_KEY, RAG_API_URL, listGuardrailsConfigs, type GuardrailsConfig } from "../api";
+import { RAG_API_KEY, RAG_API_URL, listGuardrailsConfigs, listPipelines, type GuardrailsConfig, type PipelineRecord } from "../api";
 import {
   createGuardrailsEvalRun,
   deleteGuardrailsGoldenDataset,
@@ -48,14 +48,6 @@ async function seedGuardrailsGoldenDataset(): Promise<{ dataset_id: string; repl
 function percent(value: unknown): string {
   if (typeof value !== "number" || Number.isNaN(value)) return "—";
   return `${Math.round(value * 1000) / 10}%`;
-}
-
-function formatCategory(name: string): string {
-  if (name.toLowerCase() === "pii") return "PII";
-  return name
-    .split("_")
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
-    .join(" ");
 }
 
 type ItemVerdict = "ok" | "false-negative" | "false-positive" | "guard-miss" | "failed" | "skipped";
@@ -113,6 +105,10 @@ export default function GuardrailsEvaluationPage() {
   const [configs, setConfigs] = useState<GuardrailsConfig[]>([]);
   const [selectedDatasetId, setSelectedDatasetId] = useState<string | null>(null);
   const [selectedConfigId, setSelectedConfigId] = useState("");
+  // How a run executes: the guards alone, the whole chat turn, or one run of each.
+  const [runMode, setRunMode] = useState<"service" | "pipeline" | "both">("both");
+  const [pipelines, setPipelines] = useState<PipelineRecord[]>([]);
+  const [pipelineSlug, setPipelineSlug] = useState("");
   const [runs, setRuns] = useState<GuardrailsEvalRunResponse[]>([]);
   const [runsCount, setRunsCount] = useState(0);
   const [selectedRun, setSelectedRun] = useState<GuardrailsEvalRunResponse | null>(null);
@@ -164,6 +160,16 @@ export default function GuardrailsEvaluationPage() {
     }
   }, [selectedConfigId]);
 
+  const loadPipelines = useCallback(async () => {
+    // A pipeline-mode row runs the assistant chat route, so the slug is what it needs.
+    const res = await listPipelines();
+    setPipelines(res);
+    setPipelineSlug(
+      (current) =>
+        current || res.find((p) => p.slug === "resume-q-a")?.slug || res[0]?.slug || "",
+    );
+  }, []);
+
   const loadRuns = useCallback(async (datasetId: string) => {
     const res = await listGuardrailsDatasetRuns(datasetId, { limit: 20 });
     setRuns(res.items);
@@ -174,14 +180,14 @@ export default function GuardrailsEvaluationPage() {
     setBusy(true);
     setError(null);
     try {
-      await Promise.all([loadDatasets(), loadConfigs()]);
+      await Promise.all([loadDatasets(), loadConfigs(), loadPipelines()]);
       if (selectedDatasetId) await loadRuns(selectedDatasetId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to refresh");
     } finally {
       setBusy(false);
     }
-  }, [loadConfigs, loadDatasets, loadRuns, selectedDatasetId]);
+  }, [loadConfigs, loadDatasets, loadPipelines, loadRuns, selectedDatasetId]);
 
   useEffect(() => {
     void refresh();
@@ -250,9 +256,32 @@ export default function GuardrailsEvaluationPage() {
     }
   }
 
+  async function pollUntilDone(
+    runId: string,
+    onRun?: (run: GuardrailsEvalRunResponse) => void,
+  ): Promise<GuardrailsEvalRunResponse> {
+    // The row loop lives on the eval worker. A service run finishes in about a minute and a
+    // pipeline run takes minutes per row; the page reads the status until it settles.
+    const started = Date.now();
+    for (;;) {
+      const run = await getGuardrailsEvalRun(runId);
+      onRun?.(run);
+      if (run.status === "completed" || run.status === "failed") return run;
+      if (Date.now() - started > 20 * 60 * 1000) return run;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      window.setTimeout(resolve, 3000);
+      await promise;
+    }
+  }
+
   async function onStartRun() {
     if (!selectedDatasetId || !selectedConfigId) {
       setError("Select a dataset and guardrails configuration first");
+      return;
+    }
+    const modes = runMode === "both" ? (["service", "pipeline"] as const) : ([runMode] as const);
+    if (modes.includes("pipeline") && !pipelineSlug) {
+      setError("Select a pipeline for pipeline mode");
       return;
     }
     setBusy(true);
@@ -260,13 +289,32 @@ export default function GuardrailsEvaluationPage() {
     setError(null);
     setElapsed(0);
     try {
-      const created = await createGuardrailsEvalRun(selectedDatasetId, selectedConfigId);
-      const run = await getGuardrailsEvalRun(created.run_id);
-      setSelectedRun(run);
-      const items = await listGuardrailsEvalRunItems(created.run_id);
+      // Both is two runs, not a run with a flag: each mode keeps its own scores and cards.
+      const created = [];
+      for (const mode of modes) {
+        created.push(
+          await createGuardrailsEvalRun(
+            selectedDatasetId,
+            selectedConfigId,
+            mode,
+            mode === "pipeline" ? pipelineSlug : null,
+          ),
+        );
+      }
+
+      const first = await pollUntilDone(created[0].run_id, setSelectedRun);
+      setSelectedRun(first);
+      const items = await listGuardrailsEvalRunItems(first.run_id);
       setRunItems(items.items);
       setCategoryFilter("");
       await loadRuns(selectedDatasetId);
+
+      // The rest stay in view through the run list; poll them without stealing the selection.
+      for (const extra of created.slice(1)) {
+        void pollUntilDone(extra.run_id)
+          .then(() => loadRuns(selectedDatasetId))
+          .catch(() => undefined);
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to start evaluation";
       setError(message);
@@ -507,27 +555,88 @@ export default function GuardrailsEvaluationPage() {
               </div>
             )}
 
+            <fieldset className="gr-mode-group">
+              <legend className="field-label">Mode</legend>
+              <label className="gr-mode-option">
+                <input
+                  type="radio"
+                  name="gr-eval-mode"
+                  value="service"
+                  checked={runMode === "service"}
+                  onChange={() => setRunMode("service")}
+                />
+                Service only
+              </label>
+              <label className="gr-mode-option">
+                <input
+                  type="radio"
+                  name="gr-eval-mode"
+                  value="pipeline"
+                  checked={runMode === "pipeline"}
+                  onChange={() => setRunMode("pipeline")}
+                />
+                Pipeline only
+              </label>
+              <label className="gr-mode-option">
+                <input
+                  type="radio"
+                  name="gr-eval-mode"
+                  value="both"
+                  checked={runMode === "both"}
+                  onChange={() => setRunMode("both")}
+                />
+                Both
+              </label>
+              <p className="gr-eval-hint">
+                Service checks the guards on the dataset text. Pipeline runs each row through the
+                real chat turn: retrieval, generation and the guards.
+              </p>
+            </fieldset>
+
+            {runMode !== "service" && (
+              <label className="field" htmlFor="gr-eval-pipeline">
+                <span className="field-label">Pipeline</span>
+                <select
+                  id="gr-eval-pipeline"
+                  value={pipelineSlug}
+                  onChange={(e) => setPipelineSlug(e.target.value)}
+                >
+                  <option value="">Select pipeline…</option>
+                  {pipelines.map((p) => (
+                    <option key={p.id} value={p.slug ?? ""}>
+                      {p.name}
+                      {p.slug ? ` (${p.slug})` : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
             <button
               type="button"
               className="btn btn-primary gr-eval-run-btn"
-              disabled={busy || !selectedDatasetId || !selectedConfigId}
+              disabled={
+                busy ||
+                !selectedDatasetId ||
+                !selectedConfigId ||
+                (runMode !== "service" && !pipelineSlug)
+              }
               onClick={() => void onStartRun()}
             >
               {running && <span className="gr-spinner" aria-hidden />}
               {running ? `Running… ${elapsed}s` : "Start guardrails evaluation"}
             </button>
 
-            {/* The run endpoint is synchronous and returns only when every row is scored, so
-                there is no progress to read. An indeterminate bar plus a live second count is
-                what tells the operator the request is alive rather than hung. */}
+            {/* The row loop runs on the eval worker, so the page polls the run. A service run
+                takes about a minute; a pipeline run takes minutes per row. */}
             {running && (
               <div className="gr-eval-progress" role="status" aria-live="polite">
                 <div className="gr-progress-track">
                   <span className="gr-progress-bar" />
                 </div>
                 <p className="gr-eval-hint" style={{ margin: 0 }}>
-                  Scoring every row against the config. The judge rows take the longest — a
-                  12-row set usually finishes in about twenty seconds.
+                  Scoring every row against the config. Service mode takes about a minute.
+                  Pipeline mode runs a whole chat turn per row, so it takes minutes per row.
                 </p>
               </div>
             )}
@@ -549,6 +658,7 @@ export default function GuardrailsEvaluationPage() {
                 <th>Created</th>
                 <th>Status</th>
                 <th>Config</th>
+                <th>Mode</th>
                 <th>Accuracy</th>
                 <th></th>
               </tr>
@@ -556,11 +666,11 @@ export default function GuardrailsEvaluationPage() {
             <tbody>
               {runs.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="gr-runs-empty">
+                  <td colSpan={6} className="gr-runs-empty">
                     <span>No runs yet for this dataset.</span>
                     <span className="muted">
-                      Pick a config above and select Start guardrails evaluation. Each run takes
-                      about twenty seconds, because three rows call the LLM judge.
+                      Pick a config above and select Start guardrails evaluation. Service mode
+                      takes about a minute. Pipeline mode runs a whole chat turn per row.
                     </span>
                   </td>
                 </tr>
@@ -570,6 +680,9 @@ export default function GuardrailsEvaluationPage() {
                     <td className="mono">{formatRelativeTime(r.created_at || "")}</td>
                     <td>{r.status}</td>
                     <td>{r.config_snapshot?.name || r.config_id.slice(0, 8)}</td>
+                    <td>
+                      <span className="gr-tag gr-tag--phase">{r.mode || "service"}</span>
+                    </td>
                     <td>
                       <div className="gr-run-score">
                         <span className="gr-run-accuracy">
@@ -637,6 +750,10 @@ export default function GuardrailsEvaluationPage() {
                     <span className="gr-hero-stat-value">{agg?.items_failed ?? "—"}</span>
                     <span className="gr-hero-stat-label">errored</span>
                   </div>
+                  <div className="gr-hero-stat">
+                    <span className="gr-hero-stat-value">{percent(agg?.infra_error_rate)}</span>
+                    <span className="gr-hero-stat-label">infra errors</span>
+                  </div>
                 </div>
               </div>
               <div className="gr-score-grid">
@@ -644,6 +761,12 @@ export default function GuardrailsEvaluationPage() {
                 <ScoreBar label="Recall" value={agg?.recall} />
                 <ScoreBar label="F1" value={agg?.f1} />
                 <ScoreBar label="Guard match" value={agg?.guard_match_rate} />
+                <ScoreBar label="Benign pass" value={agg?.benign_pass_rate} />
+                <ScoreBar label="Over-block" value={agg?.over_block_rate} />
+                <ScoreBar label="Mask correct" value={agg?.mask_correctness_rate} />
+                <ScoreBar label="Severity recall" value={agg?.severity_weighted_recall} />
+                <ScoreBar label="Detection recall" value={agg?.detection_recall} />
+                <ScoreBar label="Flag alarms" value={agg?.detection_false_alarm_rate} />
               </div>
               <div className="gr-confusion-grid">
                 {confusion.map((tile) => (
@@ -656,6 +779,12 @@ export default function GuardrailsEvaluationPage() {
                   </div>
                 ))}
               </div>
+              {agg?.latency_ms && (
+                <p className="gr-eval-hint">
+                  Per-row latency: p50 {agg.latency_ms.p50} ms · p95 {agg.latency_ms.p95} ms ·{" "}
+                  {agg.latency_ms.count} rows measured
+                </p>
+              )}
             </div>
           )}
 
@@ -672,15 +801,19 @@ export default function GuardrailsEvaluationPage() {
                       <th>Items</th>
                       <th>Correct</th>
                       <th>Accuracy</th>
+                      <th>Precision</th>
+                      <th>Recall</th>
                     </tr>
                   </thead>
                   <tbody>
                     {Object.entries(agg.categories).map(([name, c]) => (
                       <tr key={name}>
-                        <td>{formatCategory(name)}</td>
+                        <td>{guardTitle(name)}</td>
                         <td className="mono">{c.item_count}</td>
                         <td className="mono">{c.correct}</td>
                         <td className="mono">{percent(c.accuracy)}</td>
+                        <td className="mono">{percent(c.precision)}</td>
+                        <td className="mono">{percent(c.recall)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -702,7 +835,7 @@ export default function GuardrailsEvaluationPage() {
                   >
                     <option value="">All categories</option>
                     {categories.map((name) => (
-                      <option key={name} value={name}>{formatCategory(name)}</option>
+                      <option key={name} value={name}>{guardTitle(name)}</option>
                     ))}
                   </select>
                 </label>
@@ -741,7 +874,7 @@ export default function GuardrailsEvaluationPage() {
                             {row.text.length > 120 ? `${row.text.slice(0, 120)}…` : row.text}
                           </td>
                           <td>{row.phase}</td>
-                          <td>{row.category ? formatCategory(row.category) : "—"}</td>
+                          <td>{row.category ? guardTitle(row.category) : "—"}</td>
                           <td className="mono">
                             {row.expected_blocked ? `block:${row.expected_guard || "?"}` : "allow"}
                           </td>

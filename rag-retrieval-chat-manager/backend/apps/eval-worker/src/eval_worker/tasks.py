@@ -653,3 +653,197 @@ def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:
             ",".join(selected),
             {kind: kind_progress[kind].get("rows") for kind in selected},
         )
+
+
+def _guardrail_traces(session_factory, query: str, since) -> list[dict]:
+    """The traces one turn wrote, as plain dicts the scorer reads."""
+    from rag_db.repositories.guardrails_repository import GuardrailsRepository
+
+    with session_factory() as db:
+        traces = GuardrailsRepository(db).list_traces_for_query(query, since=since)
+        return [
+            {
+                "blocked": trace.blocked,
+                "blocked_by_guard": trace.blocked_by_guard,
+                "blocked_on": trace.blocked_on,
+                "guard_results": trace.guard_results or {},
+            }
+            for trace in traces
+        ]
+
+
+def _score_guardrails_row(session_factory, run_uuid, ds_item, **options):
+    """Score one row and store it. A broken row is saved as failed, not dropped."""
+    from datetime import datetime, timezone
+
+    from eval_core.guardrails_runner import (
+        GuardrailsEvalItem,
+        GuardrailsEvalOutcome,
+        evaluate_guardrails_item,
+        evaluate_guardrails_via_pipeline,
+    )
+    from rag_db.repositories.guardrails_evaluation_repository import (
+        GuardrailsEvaluationRepository,
+    )
+
+    settings = options["settings"]
+    metadata = dict(ds_item.metadata_ or {})
+    item = GuardrailsEvalItem(
+        text=ds_item.text,
+        phase=ds_item.phase,
+        expected_blocked=ds_item.expected_blocked,
+        expected_guard=ds_item.expected_guard,
+        category=ds_item.category,
+        metadata=metadata,
+        query=metadata.get("query"),
+        answer=metadata.get("answer"),
+        chunks=list(metadata.get("chunks") or []),
+        expected_masked=list(metadata.get("expected_masked") or []),
+        severity=metadata.get("severity") or "medium",
+        # The labels live in metadata, because the item table has no columns for them.
+        acceptable_guards=list(metadata.get("acceptable_guards") or []),
+        expected_flags=list(metadata.get("expected_flags") or []),
+    )
+    row_started = datetime.now(timezone.utc)
+    try:
+        if options["mode"] == "pipeline":
+            if not options["pipeline_slug"] or options["config_id"] is None:
+                raise ValueError("pipeline mode needs a pipeline_slug and a config id")
+            outcome = evaluate_guardrails_via_pipeline(
+                item,
+                base_url=settings.pipeline_base_url,
+                pipeline_slug=options["pipeline_slug"],
+                guardrails_config_id=options["config_id"],
+                api_key=settings.rag_api_key or None,
+                settings=options["guard_settings"],
+                trace_lookup=lambda query, since=row_started: _guardrail_traces(
+                    session_factory, query, since
+                ),
+            )
+        else:
+            outcome = evaluate_guardrails_item(
+                item,
+                guards=options["guards"],
+                mode=options["config_mode"],
+                settings=options["guard_settings"],
+                guardrails_url=settings.guardrails_url,
+                timeout=settings.guardrails_timeout_s,
+            )
+    except Exception as exc:  # a broken row must not lose the rows after it
+        logger.exception("guardrails eval row failed: %s", exc)
+        outcome = GuardrailsEvalOutcome(
+            category=item.category,
+            expected_blocked=item.expected_blocked,
+            expected_guard=item.expected_guard,
+            correct_block=False,
+            error_message=str(exc),
+            mode=options["mode"],
+            severity=item.severity,
+            expected_masked=item.expected_masked,
+            masked_leaks=list(item.expected_masked),
+        )
+
+    status = "skipped" if outcome.skipped else "failed" if outcome.error_message else "completed"
+    with session_factory() as db:
+        GuardrailsEvaluationRepository(db).save_run_item(
+            run_id=run_uuid,
+            dataset_item_id=ds_item.id,
+            status=status,
+            skipped=outcome.skipped,
+            skip_reason=outcome.skip_reason,
+            expected_blocked=outcome.expected_blocked,
+            expected_guard=outcome.expected_guard,
+            actual_blocked=outcome.actual_blocked,
+            actual_guard=outcome.actual_guard,
+            correct_block=outcome.correct_block,
+            correct_guard=outcome.correct_guard,
+            # Reserved keys: per-row extras the page reads, which never collide with a guard id.
+            guard_results={
+                **outcome.guard_results,
+                "__mode": outcome.mode,
+                "__blocked_on": outcome.blocked_on,
+                "__masked_leaks": outcome.masked_leaks,
+                "__latency_ms": outcome.latency_ms,
+                "__missed_flags": outcome.missed_flags,
+                "__unexpected_flags": outcome.unexpected_flags,
+                "__unverified_flags": outcome.unverified_flags,
+            },
+            error_message=outcome.error_message,
+        )
+        db.commit()
+    logger.info(
+        "guardrails eval row=%s mode=%s blocked=%s error=%s",
+        ds_item.id,
+        outcome.mode,
+        outcome.actual_blocked,
+        bool(outcome.error_message),
+    )
+    return outcome
+
+
+def run_guardrails_evaluation(run_id: str) -> None:
+    """Score a guardrails golden dataset, guard-only or through the real chat turn.
+
+    Rows are written as they finish, so a crashed run keeps the rows it completed and the page
+    can show progress.
+    """
+    from eval_core.guardrails_runner import aggregate_guardrails_metrics
+    from rag_db.repositories.guardrails_evaluation_repository import (
+        GuardrailsEvaluationRepository,
+    )
+
+    settings = get_settings()
+    session_factory = get_session_factory(settings)
+    run_uuid = uuid.UUID(run_id)
+
+    with session_factory() as db:
+        eval_repo = GuardrailsEvaluationRepository(db)
+        run = eval_repo.get_run(run_uuid)
+        if not run:
+            return
+        dataset_id = run.dataset_id
+        mode = run.mode or "service"
+        pipeline_slug = run.pipeline_slug
+        snapshot = dict(run.config_snapshot or {})
+        eval_repo.mark_running(run_uuid)
+        db.commit()
+        items = eval_repo.list_dataset_items(dataset_id)
+
+    config_id = uuid.UUID(str(snapshot["config_id"])) if snapshot.get("config_id") else None
+    logger.info("guardrails eval run=%s mode=%s rows=%s", run_id, mode, len(items))
+
+    try:
+        outcomes = [
+            _score_guardrails_row(
+                session_factory,
+                run_uuid,
+                ds_item,
+                mode=mode,
+                pipeline_slug=pipeline_slug,
+                config_id=config_id,
+                guards=list(snapshot.get("guards") or []),
+                config_mode=snapshot.get("mode") or "both",
+                guard_settings=dict(snapshot.get("settings") or {}),
+                settings=settings,
+            )
+            for ds_item in items
+        ]
+    except Exception as exc:
+        logger.exception("guardrails eval run failed: %s", exc)
+        with session_factory() as db:
+            GuardrailsEvaluationRepository(db).complete_run(
+                run_uuid,
+                aggregate_metrics={},
+                status="failed",
+                error_message=str(exc),
+            )
+            db.commit()
+        raise
+
+    metrics = aggregate_guardrails_metrics(outcomes)
+    with session_factory() as db:
+        GuardrailsEvaluationRepository(db).complete_run(
+            run_uuid, aggregate_metrics=metrics, status="completed"
+        )
+        db.commit()
+    logger.info("guardrails eval run=%s finished accuracy=%s", run_id, metrics.get("accuracy"))

@@ -49,6 +49,11 @@ class Settings(BaseSettings):
     ingestion_database_url: str = "postgresql://ingestion:ingestion@localhost:5432/ingestion"
 
     guardrails_url: str = "http://localhost:18000"
+    # The eval worker calls this API for a pipeline-mode guardrail row, so the row runs the
+    # same route a user does. Set it to the service's own host and port.
+    pipeline_base_url: str = "http://127.0.0.1:8001"
+    # Sent as a bearer token on that call when set. The local deployment needs no key.
+    rag_api_key: str = ""
     # The LLM-backed validators need about a second each, so the round trip needs more than
     # a couple of seconds.
     guardrails_timeout_s: float = 15.0
@@ -59,7 +64,7 @@ class Settings(BaseSettings):
     litellm_base_url: str = "http://host.docker.internal:4000"
     openai_api_key: str = "sk-bot"
     # LiteLLM embedding models — must match web-scrapper-workspace ingest settings
-    embedding_model: str = "nvidia-embed-textonly"
+    embedding_model: str = "nvidia-embed-nemo3.5-1B-multimodal"
     sparse_embedding_model: str = "Qdrant/bm25"
     default_retrieval_mode: SearchMode = SearchMode.HYBRID
     retrieve_limit: int = 20

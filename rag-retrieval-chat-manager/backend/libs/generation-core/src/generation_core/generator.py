@@ -134,7 +134,22 @@ class Generator:
                 max_tokens=max_tokens, temperature=temperature, top_p=top_p, top_k=top_k
             ),
         )
-        return response.choices[0].message.content or ""
+        choice = response.choices[0]
+        content = choice.message.content or ""
+        if not content:
+            # A reasoning model that spends the whole budget on thinking returns an empty
+            # string, which the caller cannot tell apart from "no passages were relevant".
+            # Name it in the log so the budget, not retrieval, is the thing that gets fixed.
+            usage = getattr(response, "usage", None)
+            details = getattr(usage, "completion_tokens_details", None)
+            logger.warning(
+                "empty completion model=%s finish_reason=%s max_tokens=%s reasoning_tokens=%s",
+                model or self._settings.chat_model,
+                choice.finish_reason,
+                max_tokens,
+                getattr(details, "reasoning_tokens", None),
+            )
+        return content
 
     def _generate_vision(
         self,

@@ -1,0 +1,240 @@
+# 08 — Retrieval and Chat Specification
+
+This file specifies how the retrieval service resolves an assistant, retrieves and reranks, builds the prompt, generates and streams, runs guardrails, keeps session memory, persists a turn and computes metrics.
+
+## 1. Process and libraries
+
+`rag-api` (`apps/rag-api/src/rag_api`) listens on `8001` and builds `RAGPipeline`, `Retriever` and `Generator` in its lifespan. `eval-worker` consumes the RQ queue `eval`. Eight workspace libraries carry the logic.
+
+| Library | Responsibility |
+|---|---|
+| `retrieval-core` | `KpRetriever`, legacy `Retriever` |
+| `vector-core` | Qdrant/OpenSearch clients, RRF, embedding and sparse clients |
+| `reranker-core` | `LiteLLMReranker`, `NoopReranker` |
+| `generation-core` | prompt builder, `Generator`, `VisionGenerator` |
+| `rag-core` | `RAGPipeline`, schemas, session memory, reflection graders, assistant helpers |
+| `eval-core` | dataset schema/storage, metrics, runner, synthesis, guardrails runner |
+| `rag_shared` | settings, auth, guardrails client, tracing, chunk shape helpers |
+| `rag_db` | models and repositories |
+
+Database access is synchronous (`psycopg`). Redis carries the `eval` queue and per-session chat memory. Model traffic goes only to LiteLLM (`LITELLM_BASE_URL`, default `http://host.docker.internal:4000`).
+
+## 2. Assistant resolution
+
+`routes/assistants.py::_resolve_assistant(request, slug)`:
+
+1. `GET {ingestion_service_url}/api/pipelines/by-slug/{slug}` with a 10 s timeout and `X-API-Key` when `api_key` is set.
+2. Transport error → `503 INGESTION_SERVICE_UNAVAILABLE`.
+3. 404 → `404 ASSISTANT_NOT_FOUND`; any other non-200 → that status with `INGESTION_SERVICE_ERROR`.
+4. `is_assistant` false → `422 NOT_AN_ASSISTANT`.
+5. `stores_for_product(product.destinations)` builds `KpStores` from destination configs: `collection_name`, `index_name`, `schema_name`, `table_name`.
+6. `resolve_strategy(strategy, stores)` raises `422 RAG_STRATEGY_UNAVAILABLE` with `missing_destinations`.
+7. `strategies_for_product` and `session_memory_for_product` fill `_strategies` and `_session_memory`.
+
+A `text_images` product serves exactly `image_vision`; every other product serves the strategies its enabled destinations can support:
+
+| Enabled destinations | Strategies |
+|---|---|
+| `vector_qdrant` | `vector`, `self_rag`, `corrective` |
+| `lexical_opensearch` | `lexical`, `self_rag`, `corrective` |
+| both | `vector`, `lexical`, `hybrid`, `self_rag`, `corrective` |
+| `text_images` product | `image_vision` only |
+
+`cache_redisvl` serves no retrieval strategy; it enables session memory.
+
+## 3. Retrieval modes
+
+`KpRetriever.retrieve(query, strategy=..., stores=..., limit=..., embedding_model=...)` reads the product's stores. It never reads `retrieval_mode`; the pipeline `strategy` is authoritative. The request vocabulary `dense` / `sparse` / `hybrid` maps to the product strategies `vector` / `lexical` / `hybrid`; the two reasoning patterns wrap whichever base mode the stores allow.
+
+| Strategy | Store read / step | Needs |
+|---|---|---|
+| `vector` | Qdrant dense search against the product collection | `vector_qdrant` |
+| `lexical` | OpenSearch `multi_match` BM25 | `lexical_opensearch` |
+| `hybrid` | both, then reciprocal rank fusion | both |
+| `self_rag` | base mode retrieval, then passage grading, then one grounding review | any retrieval store |
+| `corrective` | base mode retrieval, then passage grading, abstain when none pass | any retrieval store |
+| `image_vision` | dense search with the image embedding model; answer from page images | `vector_qdrant` |
+
+`_base_mode_for(stores)` chooses hybrid when both stores exist, else vector, else lexical, else raises. `AGENTIC_STRATEGIES` are `self_rag` and `corrective`; the pattern only needs chunks, so it runs on either base mode.
+
+Dense search always uses `mode="dense"`; a fanout collection is written with `enable_sparse=False`, so no product collection has sparse vectors. A Qdrant 404 (collection not created yet) is treated as no hits. Lexical search treats a 404 or a timeout as no hits, so a cold index degrades rather than failing the turn.
+
+### Reciprocal rank fusion
+
+`reciprocal_rank_fusion(ranked_lists, k=60, limit=20)`:
+
+- Each list contributes `1 / (k + rank + 1)` per chunk, ranks being zero-based.
+- A chunk seen in both lists accumulates both contributions.
+- The hit retained for a key is the one with the best original `score`; the fused score replaces it.
+- Results are sorted descending and cut to `limit`.
+
+The hybrid path asks each store for the same `limit`, so neither ranking wins by being longer.
+
+## 4. Reranking
+
+`RAGPipeline.with_reranker(enabled, model)` calls `build_reranker(settings, enabled=..., model=model)`. Disabled returns `NoopReranker`; enabled returns `LiteLLMReranker`.
+
+| Item | Behaviour |
+|---|---|
+| Endpoint | `POST {litellm_base_url}/v1/rerank` through the OpenAI SDK |
+| Default alias | `DEFAULT_RERANKER_MODEL = "nvidia-rerank"`; `settings.reranker_model` defaults to the same |
+| EOL constraint | `nvidia-rerank` is end-of-life at the proxy. The code keeps the name only as the historical default; a deployment must set `RERANKER_MODEL` to a live alias. A dead alias fails the rerank call, so chat and offline evaluation both fail until it is repointed |
+| Request body | `{model, query, documents}`; `top_n` is added only when `supports_upstream_top_n(model)` |
+| `top_n` rule | `is_vl_rerank_model` matches `nvidia-rerank`, `nemotron`, `rerank-vl`; those NVIDIA NIM models score every document and reject `top_n` |
+| Documents | plain text; an image chunk is its caption, or `{text, image}` for a VL reranker |
+| Response parsing | `rankings[]` with `index`/`logit`, `results[]`/`data[]` with `index`/`relevance_score`, `scores[]`, or a bare list |
+| Ranking | sort by score descending, cut to `top_k`, copy each chunk with `rerank_score` |
+| Noop | keep input order, `rerank_score = retrieval_score`, cut to the supplied `top_k` (the pipeline's `effective_top_k()`) |
+
+The cut count is `PipelineConfig.effective_top_k()`: `top_k` when reranking is on, `retrieve_limit` when off. With reranking off every retrieved chunk reaches the prompt, which is why the Chat page says "rerank off, all of them reach the prompt".
+
+## 5. Prompt builder
+
+`generation_core/prompt_builder.py::build_rag_prompt(query, chunks, *, system_prompt=None, history=None)` returns OpenAI-style messages.
+
+- System message is `system_prompt` or `RAG_SYSTEM_PROMPT`; a prompt template is the whole system message. There are no `{context}` or `{question}` placeholders.
+- Context is `[n] Source: <source_locator>\n<chunk.content>` blocks joined by blank lines; with no chunks it is `(No sources were retrieved for this question.)`.
+- The final user message is `Context:\n<context>\n\nQuestion: <query>`.
+- With `history`, the turns sit between the system message and the context message, and the system message gains the conversation clause: earlier turns explain the final question, but the numbered passages remain the only source for document facts.
+
+Constants:
+
+| Constant | Text / role |
+|---|---|
+| `RAG_SYSTEM_PROMPT` | answer only from numbered passages, admit missing information, cite the source number |
+| `FUSION_SYSTEM_PROMPT` | merge partial answers, prefer supported facts, note conflict, admit when neither has an answer |
+| `NO_SOURCES_ANSWER` | `I could not find any relevant sources in the knowledge base to answer this question.` |
+| `build_query_rewrite_prompt` | system `QUERY_REWRITE_SYSTEM_PROMPT`, user transcript + follow-up + `Standalone question:` |
+| `build_fusion_prompt` | text-source answer and image-source answer blocks + final question |
+
+The prompt template is also the behaviour NeMo enforces as `template_scope`. This is why a pipeline with a template and no guardrails config is still governed by the input phase.
+
+## 6. Generation, vision and streaming
+
+`Generator.generate(query, chunks, *, model, vision_model, fusion_model, sampling..., system_prompt, history)`:
+
+1. `split_chunks` into text and image chunks.
+2. Text chunks → `_generate_text` with `build_rag_prompt`, model `model or settings.chat_model`.
+3. Image chunks → `_generate_vision` through `VisionGenerator`, model `vision_model or settings.vision_model`; it sends the page images plus the question.
+4. Both answers → `_fuse_answers` with `build_fusion_prompt`, model `fusion_model or settings.fusion_model`.
+5. Only one answer → that answer. Neither → `NO_SOURCES_ANSWER`.
+
+Sampling: `max_tokens` and `temperature` always sent; `top_p` and `top_k` only when set, because many OpenAI-compatible providers reject an unknown `top_k`. The vision pass takes only `max_tokens` and `temperature`.
+
+Latency keys: `generate_text`, `generate_vision`, `generate_fusion`, `generate_total`. The pipeline copies `generate_total` into `generate` and adds `retrieve`, `rerank`, `total`.
+
+`generate_stream`:
+
+- Image chunks present → one blocking `generate` call, yielded as a single token event. Vision and fusion report no progress, so token streaming is not possible.
+- Text chunks only → `chat.completions.create(..., stream=True)`, yielding each `delta.content`.
+- No text chunks → yields nothing; the caller still emits a done event with `NO_SOURCES_ANSWER`.
+
+`self_rag` cannot token-stream: the grounding check needs the finished draft. `stream_chat` writes the answer, reviews it, then emits one token event after the status `Checking the answer against the passages`. Other strategies emit `Retrieving context`, then `Generating answer`.
+
+## 7. Guardrail integration in `chat.py`
+
+`_governed(body)` is true when the turn carries a `guardrails_config_id`, a resolved `system_prompt`, or a `prompt_template_id`. A pipeline with a prompt template is always governed, because the template is the `template_scope` policy.
+
+`_template_policy` resolves the template text: an explicit `system_prompt` wins; otherwise `prompt_template_id` is read from `prompt_templates`. The assistant route resolves the pipeline's template into `system_prompt`; the Chat page sends the id.
+
+Three phases run in this order:
+
+| Phase | Text | Where it runs |
+|---|---|---|
+| `input` | `body.query` | before `pipeline.chat()` |
+| `retrieval` | the reranked passage texts joined `\n\n`, with `chunks=texts` | inside `pipeline.chat` as `chunk_filter`, after rerank, before grading/generation |
+| `output` | the answer, with `response=answer` and `chunks=reranked texts` as fact-check evidence | after generation |
+
+Rules:
+
+- The retrieval phase runs only when `body.guardrails_config_id` is set; the `_retrieval_guardrail` filter is passed only in that case.
+- `_run_guardrails` merges the config's guards with template-added guards, de-duplicates, and returns immediately when no guard belongs to the phase.
+- The input and output phases honour config `mode` (`input`, `output`, `both`). Retrieval runs whenever a retrieval rail is named, independent of `mode`.
+- A retrieval `fix` masks passage text in place and keeps citation order; a retrieval block raises `GuardrailBlocked`.
+- A blocked phase answers with `GUARD_BLOCK_COPY[guard][phase]` (fallback `"{Phase} blocked by guardrail: <guard>."`), writes `latency_ms = {route:"blocked", blocked:true, blocked_by_guard, blocked_on}`, persists the turn with `save_trace=True` and `enqueue_metrics=False`, and writes one `guardrails_traces` row.
+- An output `fix` replaces the answer with the repaired text; a block replaces it with the blocked copy.
+- A blocked turn is not appended to session memory; replaying the canned block would poison the conversation.
+- A transport or configuration failure is recorded as `validation_passed: true` plus `error` and does not block.
+
+## 8. Session memory and query rewrite
+
+`session_memory_for_product(destinations)` returns `(index_prefix, ttl_seconds)` when the product has an enabled `cache_redisvl` destination with an `index_prefix`; otherwise `None`. Every assistant over that product then has memory. Default TTL is 86400 s (`DEFAULT_TTL_S`).
+
+`SessionMemory`:
+
+- Key: `{prefix}:memory:{session_id}` (`memory_key`), one Redis LIST.
+- `load` returns `SessionTurn[]`; a Redis failure returns an empty list.
+- `append` `RPUSH`es the exchange and refreshes the TTL.
+- `_trim` keeps the newest `2 * DEFAULT_MAX_TURNS` entries, i.e. the last 10 exchanges (20 messages).
+- `clear` `DEL`s the key; only this operation raises `SessionMemoryUnavailable`.
+- `inspect` returns `{session_id, exists, turns, ttl_seconds, history[]}`.
+
+Turn flow: resolve `session_id` (`body.session_id` or a fresh UUID), load history into `config.history`, rewrite the follow-up if history exists, retrieve and generate with history replayed, persist the turn, append the exchange and refresh the TTL.
+
+`RAGPipeline._effective_query`: no history → return the query unchanged; with history → `Generator.rewrite_query(query, history, model=generation_model)`. The rewrite is discarded and the original returned when the call fails, the reply is empty, or the reply exceeds `len(question) * _REWRITE_GROWTH_FACTOR + _REWRITE_SLACK_CHARS`; a runaway rewrite is an answer, not a question. `effective_query` is returned only when it differs.
+
+## 9. Chat persistence and metrics
+
+`_persist_chat_turn` opens one session and writes:
+
+| Table | Write |
+|---|---|
+| `chat_sessions` | create when the id does not exist |
+| `chat_messages` | one `user` row with the query, one `assistant` row with the answer |
+| `chat_pipeline_traces` | one row per assistant message: query, retrieval mode, retrieve limit, rerank settings, generation model, retrieved/reranked chunks, `latency_ms`, `trace_mode`, OTel ids |
+| `chat_message_metrics` | `pending` row when `ragas_enabled` and `chat_metrics_async` |
+
+It then enqueues `eval_worker.tasks.compute_chat_metrics(message_id)` and returns `(session_id, assistant_message_id, trace_id, metrics_status)`. Blocked turns save the trace and skip the metrics row, so they never appear on Real Time Monitoring.
+
+The worker computes retrieval (`context_precision`, `context_recall` using the generated answer as reference), reranker (`kendall_tau`, `mrr`, `ndcg` from a token-overlap pseudo-reference), and generation (`faithfulness`, `answer_relevancy`) scores, stores them, and emits `rag.pipeline.metrics` parented under the turn's span.
+
+Custom offline metrics (`eval_core/custom_metrics.py`):
+
+| Metric | Definition |
+|---|---|
+| `behavior_match` | 1.0 when an answer matches `metadata.expected_behavior`; `refuse_or_abstain` wants an abstention, every other value wants a real answer |
+| `keypoint_coverage` | fraction of `metadata.keypoints_covered` values present; absent when the row lists bare tags |
+| `factual_correctness`, `bleu`, `rouge`, `chrf` | reference-based generation checks |
+| `context_relevance`, `response_groundedness`, `answer_relevancy` | RAG triad |
+| `mrr`, `map`, `precision_at_k`, `recall_at_k`, `hit_at_k`, `ndcg_at_k` | retrieval formula metrics |
+| `kendall_tau`, `mrr_before`, `mrr_after`, `mrr_delta`, `ndcg` | rerank metrics |
+
+A metric with no input is absent with a skip reason, never zero.
+
+## 10. Streaming and endpoint behaviour
+
+`/chat` is synchronous (`def`) because retrieval and generation take seconds; the assistant route runs it in `run_in_executor`. `/chat/stream` returns `StreamingResponse` with `text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
+
+Frames:
+
+| Type | Emitted when |
+|---|---|
+| `status` | `Checking guardrails...` (governed), `Resolving the question against the session`, `Retrieving context`, `Generating answer`, `Checking the answer against the passages` |
+| `token` | each text delta, or one whole answer for vision / `self_rag` |
+| `session` | after persistence, before the stream ends |
+| `done` | final metadata |
+| `blocked` | a guardrail stopped the turn |
+| `error` | a pipeline exception |
+
+`GET /api/assistants/{slug}` returns the resolved configuration and endpoint block. `POST /v1/assistants/{slug}/chat/completions` takes the last text user message, accepts `session_id` or a UUID `user` as the memory key, rejects a non-UUID `session_id` with `422 INVALID_SESSION_ID`, and translates native frames into OpenAI chunks. A missing user message returns `MISSING_USER_MESSAGE` with HTTP 200.
+
+## 11. Tracing
+
+`rag_shared/tracing.py` configures an OTLP HTTP exporter (`OTEL_EXPORTER_OTLP_ENDPOINT`, default `http://otel:4318`). Spans emitted by application code: `rag.chat`, `rag.chat.stream`, `rag.pipeline.metrics`, `rag.session`, `rag.chat.turn`.
+
+- Trace mode: `X-RAG-Trace-Mode: test` marks a Chat-page turn; anything else is `prod`. Stored on the trace row and as span attributes.
+- Session trace: with Redis memory, `trace_id = session_uuid.bytes` and `root_id = session_uuid.bytes[:8]`, so every turn of one conversation lands in one trace without shared state.
+- Ending a session exports one `rag.session` root with one `rag.chat.turn` child per exchange, plus `rag.session.turns` and `rag.session.transcript`, then deletes the Redis key. Closing twice answers 200.
+- A stateless close exports nothing (`trace.emitted: false`).
+- `HTTPXClientInstrumentor` nests LiteLLM, Qdrant and OpenSearch calls under the active span. No sampler is configured. A missing collector costs traces, not answers.
+
+## Recreate checklist
+
+- [ ] Resolve `slug` through `GET /api/pipelines/by-slug/{slug}`, build `KpStores`, and return the coded errors.
+- [ ] Implement `KpRetriever` with vector/lexical/hybrid/agentic/image_vision and RRF `k=60` over `1/(k+rank+1)`; build the reranker through LiteLLM `/v1/rerank`, omit `top_n` for NVIDIA models, and cut to `effective_top_k()`.
+- [ ] Use `build_rag_prompt` with the template as the whole system message, numbered context, optional history and no placeholders.
+- [ ] Generate text, vision and fusion separately, key the latencies, and stream text only.
+- [ ] Run input/retrieval/output guardrails in that order; mask on `fix`, block on `noop`/`exception`, and persist one trace row per phase.
+- [ ] Gate session memory on `cache_redisvl`, keep `{prefix}:memory:{id}`, trim to 20 messages, and rewrite follow-ups with the growth guard.
+- [ ] Persist sessions, messages, traces and pending metrics; enqueue `compute_chat_metrics`; never enqueue for blocked turns.
+- [ ] Emit the `rag.*` spans with the session trace ids and the `test`/`prod` mode.

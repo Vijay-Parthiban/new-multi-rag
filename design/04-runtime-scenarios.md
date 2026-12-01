@@ -1,0 +1,260 @@
+# 04 — Runtime Scenarios
+
+Purpose: trace the six flows that move the system, step by step, with the function and table each
+step touches.
+
+## 1. Source sync → parse → chunk → embed → fanout
+
+Trigger: a source connector poller or the APScheduler cron (`sync_all_enabled_sources`) syncs a
+connector into the source's MinIO bucket, then kicks the product poller.
+
+```
+connector (Drive/NiFi/Airbyte)
+  │ sync_source_from_pathway → adapter
+  ▼
+MinIO source-<name>-<id8>              sources, source_connectors
+  │ _trigger_pipeline_syncs
+  ├─▶ enqueue_sync_run → sync_pipeline (legacy single Qdrant)
+  └─▶ sync_knowledge_product → Redis lock knowledge:sync:lock:<product>
+        ▼
+    execute_universal_fanout_sync
+      ├─ list_objects, diff etag/size       knowledge_product_files
+      ├─ iter_file_pages                    (parse)
+      ├─ _chunk_pages / chunk_text          (chunk)
+      ├─ _embed_records / _embed_image_records
+      └─ _fanout_to_destination × enabled destinations
+           ├─ _write_qdrant      kp_<slug>_<id8>
+           ├─ _write_opensearch  kp_<slug>_<id8>
+           ├─ _write_postgres    schema kp_<slug>_<id8>, table chunks
+           └─ _write_redis       kp:<slug>:<id8>
+```
+
+| # | Step | Function / route | Table or store |
+|---|---|---|---|
+| 1 | Poll sources due now | `sync_all_enabled_sources` (`clients/source_sync.py`) | `sources`, `source_connectors` |
+| 2 | Pull connector output into the source bucket | `sync_source_from_pathway` → `_do_sync_source_from_pathway` → `gdrive_sync` / `nifi_sync` / `airbyte_connector` | MinIO `source-<name>-<id8>` |
+| 3 | Kick linked products and pipelines | `_trigger_pipeline_syncs` → `enqueue_sync_run` and `sync_knowledge_product` | `pipeline_sources`, `knowledge_product_sources`, Redis list `ingestion:sync:jobs` |
+| 4 | Take the product lock and mark status | `sync_knowledge_product` (`core/knowledge_sync.py`) | Redis `knowledge:sync:lock:<product>`; `knowledge_products.status = syncing` |
+| 5 | Diff bucket objects by ETag and size | `execute_universal_fanout_sync` (`core/universal_fanout.py`) | `knowledge_product_files` (`file_key`, `etag`, `size_bytes`, `destinations_synced`) |
+| 6 | Purge a changed file from stores that already hold it | `_PURGERS[dest_type]` → `_purge_qdrant` / `_purge_opensearch` / `_purge_postgres` / `_purge_redis` | Qdrant, OpenSearch, Postgres, Redis |
+| 7 | Parse the bytes into pages | `iter_file_pages` (`core/page_yielder.py`); `_page_image_records` for `text_images` writes `_pages/<file_key>/page-00000.png` | source bucket `_pages/` |
+| 8 | Resolve chunk settings from the profile | `_resolve_chunking`, `_resolve_chunk_strategy`, `_resolve_chunk_config` | `knowledge_products.ingestion_profile_id` → `ingestion_profiles` |
+| 9 | Chunk | `_chunk_pages` → `chunk_text`, `chunk_textual`, `chunk_parent_child`, `chunk_sentence_window`, `chunk_page` | `ingestion_profiles.chunk_config` |
+| 10 | Embed what a destination needs | `_embed_records` (text model), `_embed_image_records` (multimodal model) | LiteLLM embeddings |
+| 11 | Fan out concurrently | `_fanout_to_destination` → `_sync_fanout_to_destination` → `_WRITERS[dest_type]` | `knowledge_product_destinations.config` |
+| 12 | Record per-store results and close the tick | `row.destinations_synced`, `row.status`, `publish("destination_done"/"file_failed")`; `product.status = idle`, `publish("tick_done")` | `knowledge_product_files`, `knowledge_product_destinations`, `knowledge_products` |
+| 13 | Delete objects that left the bucket | delete sweep in `execute_universal_fanout_sync` → `_PURGERS` | `knowledge_product_files` row deleted |
+
+The legacy Pipeline path (`sync_pipeline`, `run_pipeline_job`, `FileIndexer.index_file`) writes one
+Qdrant collection named by `pipelines.qdrant_collection` and records hashes in `indexed_files`. It
+runs alongside the product fanout but does not share its ledger.
+
+## 2. Chat turn
+
+Trigger: `POST /chat`, `POST /chat/stream`, `POST /api/assistants/{slug}/chat`, or the
+OpenAI-compatible `/v1/assistants/{slug}/chat/completions`.
+
+```
+client → chat(): _session_memory → SessionMemory.load
+  │ pipeline.from_request → PipelineConfig; rag_pipeline_span("rag.chat")
+  ├─ _run_guardrails(phase="input") ─▶ /validate ─▶ guardrails_traces
+  │    blocked → _persist_chat_turn(_blocked_answer) → return
+  ▼
+RAGPipeline.chat
+  ├─ _effective_query → Generator.rewrite_query
+  ├─ Retriever.retrieve → KpRetriever (vector/lexical/relational/RRF)
+  ├─ build_reranker().rerank
+  ├─ _retrieval_guardrail (mask or GuardrailBlocked)
+  ├─ _grade_passages (self_rag / corrective)
+  ├─ Generator.generate; _review_answer (self_rag)
+  ▼
+_run_guardrails(phase="output") → block or repaired answer
+  ▼
+_persist_chat_turn: chat_sessions, chat_messages, chat_pipeline_traces,
+                    chat_message_metrics + queue eval_worker.tasks.compute_chat_metrics
+memory.append(user, assistant)
+```
+
+| # | Step | Function | Table |
+|---|---|---|---|
+| 1 | Resolve assistant (assistant routes only) | `_resolve_assistant` → `GET /api/pipelines/by-slug/{slug}`; `stores_for_product`, `resolve_strategy` | `pipelines`, `knowledge_products` (ingestion DB, read) |
+| 2 | Build config and load history | `RAGPipeline.from_request`, `PipelineRequest.to_config`; `SessionMemory.load` → `{prefix}:memory:{session_id}` | Redis list |
+| 3 | Input rail | `_run_guardrails` → `run_guardrails_phase` → `/validate`; `check_blocked` | `guardrails_configs` read, `guardrails_traces` write |
+| 4 | Resolve follow-up | `RAGPipeline._effective_query` → `Generator.rewrite_query` | none |
+| 5 | Retrieve | `Retriever.retrieve` → `KpRetriever.retrieve`; `search_scrape_chunks` for legacy | Qdrant `kp_*`, OpenSearch `kp_*`, Postgres schema `kp_*` |
+| 6 | Rerank | `build_reranker` → `LiteLLMReranker.rerank` or `NoopReranker` | none |
+| 7 | Retrieval rail | `_retrieval_guardrail._filter` → `_run_guardrails(phase="retrieval")`; `chunk.model_copy(update={"content": masked})` | `guardrails_traces` |
+| 8 | Agentic grading | `_grade_passages` → `rag_core.reflection.grade_relevance` | none |
+| 9 | Generate | `Generator.generate` → `build_rag_prompt` → LiteLLM chat | none |
+| 10 | Self-reflective review | `_review_answer` → `answer_is_grounded`, then one regenerate | none |
+| 11 | Output rail | `_run_guardrails(phase="output")` with `chunks` for `self_check_facts` | `guardrails_traces` |
+| 12 | Persist | `_persist_chat_turn` → `ChatRepository.create_session`, `add_message`, `save_pipeline_trace`, `create_pending_metrics` | `chat_sessions`, `chat_messages`, `chat_pipeline_traces`, `chat_message_metrics` |
+| 13 | Queue metrics and remember | `queue.enqueue("eval_worker.tasks.compute_chat_metrics", message_id)`; `SessionMemory.append` | Redis queue `eval`, Redis list TTL 86400 s |
+| 14 | Online metrics and collected turn | `compute_chat_metrics` → `compute_chat_pipeline_metrics`, `emit_otel_synthetic_trace`; collector `POST /otlp/v1/traces` → `ConversationTurnRepository.insert_turns` | `chat_message_metrics`, `conversation_turns` |
+
+A blocked turn skips generation and stores no memory. `chat_stream` runs the same pipeline through
+`RAGPipeline.stream_chat` and yields tokens; it persists once at the end.
+
+## 3. Offline evaluation run
+
+Trigger: `POST /evaluate/runs` with `dataset_id` and `EvalRunConfig`.
+
+```
+POST /evaluate/runs → create_eval_run
+  │ validate strategy; resolve defaults + session memory
+  │ EvaluationRepository.create_run(config)      evaluation_runs (queued)
+  │ queue.enqueue("eval_worker.tasks.run_evaluation", run_id)
+  ▼
+run_evaluation
+  ├─ mark_run_running; list_dataset_items(_sample by sample_size/seed)
+  └─ per row (ThreadPool, row_concurrency):
+       create_run_item                           evaluation_run_items
+       GoldenItemEvaluator.evaluate_item
+         ├─ RAGPipeline.chat (the live path)
+         ├─ compute_retrieval_metrics / compute_rerank_metrics
+         ├─ compute_row_metrics: RAGAS + DeepEval, one event loop
+         └─ compute_custom_metrics
+       save_run_item_result; emit_otel_synthetic_trace
+  ▼
+aggregate_run_metrics → mark_run_completed         evaluation_runs
+```
+
+| # | Step | Function | Table |
+|---|---|---|---|
+| 1 | Create and enqueue the run | `create_eval_run` (`routes/evaluate.py`); `queue.enqueue("eval_worker.tasks.run_evaluation", run_id)` | `evaluation_runs` (`status=queued`, `config`); Redis queue `eval` |
+| 2 | Start | `run_evaluation` → `mark_run_running` | `evaluation_runs` |
+| 3 | Load rows and sample | `list_dataset_items`, `_sample` | `golden_datasets`, `golden_dataset_items` |
+| 4 | Optional multi-turn replay | `GoldenItemEvaluator._run_conversation`; `SessionMemory.load/append/clear` | Redis session list |
+| 5 | Run the pipeline | `GoldenItemEvaluator.evaluate_item` → `RAGPipeline.chat` | Qdrant / OpenSearch / Postgres read |
+| 6 | Score retrieval | `compute_retrieval_metrics` (precision, recall, hit, MRR, MAP, nDCG) | none |
+| 7 | Score rerank | `compute_rerank_metrics` (MRR before/after, nDCG, Kendall tau) | none |
+| 8 | Judge wave | `compute_row_metrics` → `calculate_row_metrics_async` gathers `calculate_retrieval_ragas_async`, `calculate_generation_ragas_async`, `calculate_triad_async` | none |
+| 9 | Dataset-specific checks | `compute_custom_metrics` (behavior match, keypoint coverage) | `golden_dataset_items.metadata` |
+| 10 | Record and trace the row | `save_run_item_result`; `emit_otel_synthetic_trace` → collector | `evaluation_run_items`; OTel → Phoenix/Langfuse |
+| 11 | Aggregate and close | `aggregate_run_metrics`, `mark_run_completed` (or `mark_run_failed`) | `evaluation_runs` |
+| 12 | Read on the page | `GET /evaluate/runs/{run_id}` → `get_run_progress`, `list_run_item_metrics`, `_run_diagnosis` | `evaluation_runs`, `evaluation_run_items` |
+
+A missing input never becomes a zero: `runner._score` writes `skipped: {metric: reason}` into each
+metric block, and `aggregate_run_metrics` reports coverage beside each mean.
+
+## 4. Guard evaluation run
+
+Trigger: `POST /guardrails-evaluate/runs` with `dataset_id`, `guardrails_config_id`,
+`mode = service | pipeline`, and `pipeline_slug` for pipeline mode.
+
+```
+POST /guardrails-evaluate/runs → create_guardrails_eval_run
+  │ snapshot config; create_run(mode, pipeline_slug)   guardrails_eval_runs
+  │ queue.enqueue("eval_worker.tasks.run_guardrails_evaluation", run_id)
+  ▼
+run_guardrails_evaluation: mark_running; per row _score_guardrails_row
+  ├─ service  → evaluate_guardrails_item → /validate
+  └─ pipeline → evaluate_guardrails_via_pipeline
+                 POST /api/assistants/{slug}/chat
+                 _guardrail_traces → list_traces_for_query
+  ▼
+save_run_item → aggregate_guardrails_metrics → complete_run
+```
+
+| # | Step | Function | Table |
+|---|---|---|---|
+| 1 | Validate and create the run | `create_guardrails_eval_run` → snapshot `guardrails_configs`; `GuardrailsEvaluationRepository.create_run(mode, pipeline_slug)`; enqueue on `eval` | `guardrails_golden_datasets`, `guardrails_eval_runs` |
+| 2 | Start | `run_guardrails_evaluation` → `mark_running`, `list_dataset_items` | `guardrails_eval_runs`, `guardrails_golden_dataset_items` |
+| 3 | Expand a row from metadata | `_score_guardrails_row` → `GuardrailsEvalItem` (`query`, `answer`, `chunks`, `expected_masked`, `severity`) | item `metadata` JSONB |
+| 4 | Service mode | `evaluate_guardrails_item` → `run_guardrails_phase` → `POST /validate`; `check_blocked`; `_leaks`; `_score_flags` | `guardrails_traces` not written in service mode |
+| 5 | Pipeline mode | `evaluate_guardrails_via_pipeline` → `httpx.post(f"{base_url}/api/assistants/{slug}/chat")`; `trace_lookup` → `_guardrail_traces` → `list_traces_for_query` | `chat_sessions`, `chat_messages`, `guardrails_traces` |
+| 6 | Write the row | `save_run_item` with `__mode`, `__blocked_on`, `__masked_leaks`, `__latency_ms`, `__missed_flags`, `__unexpected_flags`, `__unverified_flags` in `guard_results` | `guardrails_eval_run_items` |
+| 7 | Aggregate and close | `aggregate_guardrails_metrics`; `complete_run(status="completed" or "failed")` | `guardrails_eval_runs` |
+| 8 | Read on the page | `GET /guardrails-evaluate/runs/{run_id}` and `/runs/{run_id}/items` | both run tables |
+
+A row the config does not select is saved `skipped` with `skip_reason`; a rail hidden behind an
+earlier block is `unverified`, never a miss. A transport failure is `status="failed"` with
+`error_message`, so `infra_error_rate` names it.
+
+## 5. Dataset upload → version → evaluable dataset
+
+Trigger: `POST /api/uploaded-datasets/versions/{version_id}/datasets` (multipart `file` + `kind`).
+The shortcut `POST /evaluate/datasets/upload` writes `golden_datasets` directly, without a version.
+
+```
+POST /api/uploaded-datasets/versions/{id}/datasets   multipart file + kind
+  ▼
+upload_version_dataset
+  ├─ parse_golden_dataset_file → GoldenDatasetPayload (kind must match)
+  ├─ _manual_version; resolve_bucket = "dataset-fabric"
+  ├─ versioned_key(kp, profile, vN, kind, file) → put_dataset
+  ├─ delete_dataset(previous) + delete previous object
+  ├─ create_dataset(profile_id, bucket, key, row_count)   golden_datasets
+  ├─ add_dataset_item × N                                golden_dataset_items
+  └─ update_version(status="completed", row_count_*)     synthetic_dataset_versions
+  ▼
+Offline Evaluation: GET /evaluate/datasets, POST /evaluate/runs
+```
+
+| # | Step | Function | Table / store |
+|---|---|---|---|
+| 1 | Create profile and version | `create_profile`; `create_version` (no dataset yet) | `synthetic_dataset_profiles` (`source="manual"`), `synthetic_dataset_versions` (`status=queued`) |
+| 2 | Upload kind | `upload_version_dataset` → `parse_golden_dataset_file` | none |
+| 3 | Store bytes | `resolve_bucket`, `versioned_key`, `put_dataset` | MinIO `dataset-fabric`, key `datasets/<kp>/<profile>/v<n>/<kind>/<file>` |
+| 4 | Replace previous kind | `_dataset_of`, `EvaluationRepository.delete_dataset`, `delete_stored_file` | `golden_datasets`, `golden_dataset_items` |
+| 5 | Create the evaluable dataset | `EvaluationRepository.create_dataset` | `golden_datasets` (`profile_id`, `version_id`, `storage_*`, `row_count`) |
+| 6 | Insert rows | `add_dataset_item` per item; `turns` JSONB for multi-turn | `golden_dataset_items` |
+| 7 | Close the version | `update_version(status="completed", row_count_single or row_count_multi)` | `synthetic_dataset_versions` |
+| 8 | Select in evaluation | Dataset Fabric list → `GET /evaluate/datasets`; the run reads DB rows, never MinIO | `golden_datasets`, `golden_dataset_items` |
+
+Synthetic authoring (scenario 6) writes the same two tables, so the evaluator needs no branch on
+where a dataset came from. Dataset files never enter a source bucket: `resolve_bucket` returns
+`settings.dataset_fabric_bucket`, which no source lists.
+
+## 6. Synthetic generation run
+
+Trigger: `POST /api/synthetic-datasets/profiles/{id}/versions` (or `/regenerate` on one kind).
+
+```
+create_version
+  │  _version_config → kinds + per-kind config
+  │  create_version(status="queued", config, progress)
+  │  _create_dataset_row per kind                   golden_datasets (row_count=0)
+  │  _enqueue → queue.enqueue("eval_worker.tasks.run_synthesis", version_id, [kind], timeout)
+  ▼
+run_synthesis(version_id, kinds)
+  │  get_version, get_profile, datasets_for_version
+  │  update_version(status="running", started_at)
+  │  chunks_for_product (Qdrant kp_* collection, limit 5000)
+  │  build_contexts(chunks, chunks_per_context)
+  │  LiteLlmModel + build_synthesizer
+  │  synthesize_single / synthesize_multi
+  │       on_progress → add_dataset_item, row_count, progress.kinds
+  │  dataset_items_to_jsonl → versioned_key → put_dataset (dataset-fabric)
+  │  update_version(status="completed"|"failed", row_count_single/multi)
+```
+
+| # | Step | Function | Table / store |
+|---|---|---|---|
+| 1 | Create version and dataset slots | `create_version`, `_create_dataset_row`; profile resolves `qdrant_collection` | `synthetic_dataset_versions`, `golden_datasets`, `synthetic_dataset_profiles` |
+| 2 | Enqueue one job per kind | `_enqueue` → RQ `eval_worker.tasks.run_synthesis` | Redis queue `eval` |
+| 3 | Start and mark progress | `run_synthesis` → `update_version`, `save_progress` | `synthetic_dataset_versions.progress` |
+| 4 | Build contexts | `chunks_for_product` (cached per run), `build_contexts` | Qdrant read |
+| 5 | Build the generator | `LiteLlmModel`, `build_synthesizer` (DeepEval Synthesizer) | LiteLLM |
+| 6 | Generate rows | `synthesize_single` / `synthesize_multi`; callback `add_dataset_item` | `golden_dataset_items` |
+| 7 | Store the canonical file | `dataset_items_to_jsonl`, `versioned_key`, `put_dataset` | MinIO `dataset-fabric` |
+| 8 | Close the version | `repo.update_version(status, row_count_*, completed_at)` | `synthetic_dataset_versions`, `golden_datasets` |
+| 9 | Consume | Offline Evaluation selects the version's active datasets | `golden_datasets.version_id` |
+
+Each kind is its own job, so one failure marks only that kind. A re-run clears the kind's rows
+first (`clear_dataset_items`) and resets its object fields, so a redelivered job cannot duplicate
+rows. Progress is merged JSONB, because two workers may hold one version.
+
+## Recreate checklist
+
+- [ ] Ingestion enumerates the source bucket, diffs on ETag/size, and writes only the destinations
+      that are missing.
+- [ ] A chunk reaches Qdrant, OpenSearch, the Postgres `chunks` table and the Redis prefix in one
+      tick, each under `kp_<slug>_<id8>`.
+- [ ] Chat runs input, retrieval and output rails in that order and stores a trace per phase.
+- [ ] A chat turn persists session, messages, trace and a pending metrics row, then enqueues.
+- [ ] Offline evaluation runs rows through `RAGPipeline.chat`, not a re-implemented pipeline.
+- [ ] Guard evaluation supports service and pipeline modes and stores per-row mode and phase.
+- [ ] An uploaded dataset is a `golden_datasets` row plus items, addressed by `version_id`.
+- [ ] Synthetic generation reads the product's Qdrant collection and writes `dataset-fabric`.
+- [ ] Every long flow writes a queued row, enqueues, and returns; no request blocks on a run.

@@ -1,0 +1,162 @@
+# 12 — Synthetic Datasets
+
+**Sidebar label:** Synthetic Datasets · **Route:** `/synthetic-datasets` · **Component:** `frontend/src/pages/SyntheticDatasetPage.tsx`
+**API:** `backend/apps/rag-api/src/rag_api/routes/synthetic_datasets.py` (prefix `/api/synthetic-datasets`)
+**Worker:** `eval_worker.tasks.run_synthesis`
+
+## 1. Purpose and route
+
+The page authors datasets from a Knowledge Product's own text chunks with the DeepEval
+**Synthesizer**. A synthetic profile belongs to one Knowledge Product and holds numbered versions;
+each version carries two independent configurations, one for the single-turn dataset and one for the
+multi-turn dataset, and generates each as a separate `golden_datasets` row.
+
+The page is a generation surface, not an upload surface. Uploaded files belong to the Uploaded
+Datasets page; approved trace rows belong to the Dataset Validator.
+
+`AppLayout.tsx` mounts the page for `path === "/synthetic-datasets"` (`isSyntheticDatasets`).
+Requests go to `RAG_API_URL` (port `8001`); the Knowledge Product and chat-model lists come from the
+ingestion API on `8007`.
+
+## 2. UI layout and sections
+
+```
++-------------------------------------------------------------------------------------+
+| Synthetic Datasets                                               [Refresh]            |
+| "Pick a Knowledge Product, then keep one active version in each synthetic profile.   |
+|  Each version holds a single-turn dataset and a multi-turn dataset, each with its    |
+|  own settings."                                                                     |
++-------------------------------------------------------------------------------------+
+| Knowledge Product [select]                                                          |
++-------------------------------------------------------------------------------------+
+| Synthetic profiles                                       [New profile]               |
+|  card: name, description, Fabric profile, version count, Open                        |
+|  new-profile form: Name, Description, Create                                         |
++-------------------------------------------------------------------------------------+
+| Workspace: profile name        [New version]                                         |
+|  version rail: v<n>, description, status, per-kind phase/rows, Activate, Delete      |
+|  two slots: Single-turn dataset | Multi-turn dataset                                 |
+|    rows, turns, evolutions, filtration, model                                        |
+|    [View rows] [Edit settings] [Regenerate] [Delete]                                 |
+|    empty slot: [Create single/multi dataset]                                         |
+|  settings editor: the fields below, then [Create and generate] / [Save and regenerate]|
++-------------------------------------------------------------------------------------+
+```
+
+Generation status is polled while a version is generating: per-kind phases are
+`reading_chunks`, `generating_single`, `generating_multi`, `saving`, plus progress counters for
+contexts and rows. A version whose run produced fewer rows than asked carries a
+`contexts exhausted` warning.
+
+## 3. Generation settings
+
+Each dataset kind carries one `KindConfig`:
+
+| Field | Default | Range / values | Meaning |
+|---|---|---|---|
+| `rows` | 7 | 1–100 | Target row count |
+| `turns` | 2 | 2–6 (multi-turn only) | User turns per conversation |
+| `chunks_per_context` | 4 | 1–10 | Chunks grouped into one synthesis context |
+| `max_goldens_per_context` | 2 | 1–5 | Goldens drawn from one context |
+| `evolutions` | the four RAG-safe names | see below | Evolution strategies and their shares |
+| `num_evolutions` | 1 | 1–3 | Evolutions applied per input |
+| `filtration.enabled` | true | bool | Enable the Synthesizer's quality filtration |
+| `filtration.threshold` | 0.5 | 0–1 | Synthetic-input quality threshold |
+| `filtration.max_retries` | 3 | >= 1 | Quality retries |
+| `styling` | empty | `task`, `scenario`, `input_format`, `expected_output_format` | Single-turn style |
+| `conversational_styling` | empty | `scenario_context`, `conversational_task`, `participant_roles` | Multi-turn style |
+
+Evolution names: `reasoning`, `multicontext`, `concretizing`, `constrained`, `comparative`,
+`hypothetical`, `in_breadth`. The default set is the four that leave a question answerable from the
+same context — `multicontext`, `concretizing`, `constrained`, `comparative` — because `reasoning`,
+`hypothetical` and `in_breadth` drift away from the corpus and yield rows with no source in the
+product.
+
+A version also names the **chat model** used for generation; the request is refused with
+`422 MODEL_NOT_CONFIGURED` when no model is set, and the worker needs `OPENAI_API_KEY` for the
+LiteLLM proxy.
+
+## 4. API endpoints used
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/synthetic-datasets/profiles` | Profiles |
+| `POST` | `/api/synthetic-datasets/profiles` | Create (`name`, `description`, `knowledge_product_id`) |
+| `PATCH` | `/api/synthetic-datasets/profiles/{id}` | Rename or re-describe |
+| `GET` | `/api/synthetic-datasets/profiles/{id}` | Profile with versions and datasets |
+| `DELETE` | `/api/synthetic-datasets/profiles/{id}` | Delete profile, versions, datasets and objects |
+| `POST` | `/api/synthetic-datasets/profiles/{id}/versions` | Create version (`kinds`, `single`, `multi`, `model`) |
+| `GET` | `/api/synthetic-datasets/versions/{id}` | One version with progress |
+| `POST` | `/api/synthetic-datasets/versions/{id}/activate` | Make active |
+| `DELETE` | `/api/synthetic-datasets/versions/{id}` | Delete version |
+| `POST` | `/api/synthetic-datasets/versions/{id}/datasets` | Add a kind and generate |
+| `PATCH` | `/api/synthetic-datasets/versions/{id}/datasets/{kind}` | Save settings and regenerate |
+| `POST` | `/api/synthetic-datasets/versions/{id}/datasets/{kind}/regenerate` | Re-run one kind |
+| `DELETE` | `/api/synthetic-datasets/versions/{id}/datasets/{kind}` | Delete one kind and its rows |
+| `GET` | `/api/synthetic-datasets/versions/{id}/items?kind=&limit=&offset=` | Generated rows |
+| `GET` | `/api/knowledge-products/config/litellm-models?model_kind=chat` | Model list (`8007`) |
+
+Client functions in `api.ts`: `listSyntheticProfiles`, `createSyntheticProfile`,
+`updateSyntheticProfile`, `getSyntheticProfile`, `deleteSyntheticProfile`, `createSyntheticVersion`,
+`getSyntheticVersion`, `activateSyntheticVersion`, `deleteSyntheticVersion`, `addSyntheticDataset`,
+`updateSyntheticDataset`, `regenerateSyntheticDataset`, `deleteSyntheticDataset`,
+`listSyntheticVersionItems`.
+
+## 5. Backend behaviour
+
+**Validation.** `rows` 1–100, `turns` 2–6 for multi-turn, at least one evolution and no unknown
+name, `num_evolutions` 1–3, `chunks_per_context` 1–10, `max_goldens_per_context` 1–5. A version must
+name at least one kind and supply that kind's config; the chat model is required.
+
+**Queue.** `_enqueue` pushes one `eval_worker.tasks.run_synthesis` job **per kind** with a 7200 s
+timeout, so a slow multi-turn run cannot hold the single-turn one and two workers can run them side
+by side.
+
+**Worker.** `run_synthesis(version_id, kinds)`:
+
+1. Marks the version `running` and merges per-kind progress into `version.progress` (two jobs write
+   to different keys, so neither overwrites the other).
+2. Reads the Knowledge Product's text chunks from its Qdrant collection
+   (`chunks_for_product`, filter `type = "text"`, `qdrant_kp_url or qdrant_url`), caches them for the
+   run, and groups them into contexts of `chunks_per_context`.
+3. Builds a `Synthesizer` with the selected evolutions (equal shares), `num_evolutions`, filtration
+   and styling, using a LiteLLM adapter and `async_mode=True`.
+4. Single-turn: `synthesize_single`; multi-turn: `synthesize_multi`, which also returns the number
+   of conversations skipped for a malformed turn payload.
+5. Writes rows through `add_dataset_item` as they arrive, updates `row_count` and progress, and sets
+   a `contexts exhausted` warning when fewer rows were produced than requested.
+6. Saves the rows to the `dataset-fabric` bucket under
+   `datasets/<kp>/<profile>/v<version>/<kind>/<file>` and marks the version `completed` or `failed`
+   per kind.
+
+**Row shape.** A single-turn row is `question`, `ground_truth_answer`, `expected_sources =
+[file_key]`, `turns = null`. A multi-turn row stores user turns only, with the question and ground
+truth taken from the last user turn, plus `metadata.expected_turns`, `scenario` and
+`expected_outcome`. Both carry `metadata.source = "synthetic"`, `model`, `evolutions`,
+`context_quality`, `synthetic_input_quality`, `source_contexts`, `synthetic_profile_id` and
+`synthetic_version_id`.
+
+**Regeneration.** `run_synthesis` clears the dataset's items before it runs, so a re-delivered job or
+a `Regenerate` click cannot append a second set. One kind failing marks only that kind failed; the
+other keeps its rows.
+
+## 6. Data and configuration touched
+
+| Item | Read | Written |
+|---|---|---|
+| Synthetic profile rows (+ Fabric profile link) | yes | create, update, delete |
+| `synthetic_dataset_versions` (config, progress, status, active flag) | yes | create, activate, delete |
+| `golden_datasets` / `golden_dataset_items` | yes | create, clear and repopulate, delete |
+| Knowledge Product Qdrant text chunks | yes | no |
+| MinIO `dataset-fabric` objects | — | write on completion, delete |
+
+## 7. Limits and notes
+
+- Generation time is dominated by the model and by the number of contexts; the job cap is two hours.
+- The Synthesizer reads chunks, not documents, so a Knowledge Product with no ingested text chunks
+  fails with `No text chunks in this Knowledge Product's Qdrant collection.`
+- The four RAG-safe evolutions are the default because the other three produce rows with no source
+  in the product; switching them on trades retrieval measurability for variety.
+- `filtration.max_retries` is clamped to at least 1: the installed DeepEval reads `score` after a
+  retry loop, so a count of 0 raises `UnboundLocalError`.
+- The page polls the version while a kind is generating and stops when every kind is terminal.

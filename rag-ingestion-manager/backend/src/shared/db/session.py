@@ -135,11 +135,11 @@ def _ensure_sqlite_columns(sqlite_path) -> None:
             ("knowledge_products", "pipeline_fingerprint VARCHAR(64)"),
             ("ingestion_profiles", "modality_mode TEXT DEFAULT 'text'"),
             ("ingestion_profiles", "chunk_strategy TEXT DEFAULT 'recursive'"),
-            ("ingestion_profiles", "text_embedding_model TEXT DEFAULT 'nvidia-embed-textonly'"),
+            ("ingestion_profiles", "text_embedding_model TEXT DEFAULT 'nvidia-embed-nemo3.5-1B-multimodal'"),
             ("ingestion_profiles", "chunk_config TEXT DEFAULT '{}'"),
             (
                 "ingestion_profiles",
-                "image_embedding_model TEXT DEFAULT 'nvidia-embed-multimodal'",
+                "image_embedding_model TEXT DEFAULT 'nvidia-embed-nemo3.5-1B-multimodal'",
             ),
             ("pipelines", "model_settings JSON"),
             ("pipelines", "retrieve_limit INTEGER NOT NULL DEFAULT 20"),

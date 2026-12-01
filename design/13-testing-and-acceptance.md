@@ -1,0 +1,173 @@
+# 13 — Testing and Acceptance
+
+This document defines where tests live, how to run them, the current baseline, and one acceptance check per feature and page.
+
+## 1. Test layout
+
+| Project | Location | Kind |
+|---|---|---|
+| Retrieval backend | `backend/tests/unit/` | 39 files, pytest, no live services |
+| Retrieval backend | `backend/tests/integration/` | 3 files, 13 tests, skipped unless `DATABASE_URL` / `QDRANT_URL` is set |
+| Retrieval backend | `backend/scripts/e2e_*.py` | Live-stack scripts against 8001 / 8007 / 18000 / 6379 |
+| Ingestion backend | `backend/tests/` | 11 pytest files, no live services |
+| Ingestion backend | `backend/scripts/e2e_*.py` | Live-stack scripts against 8007 and the destination stores |
+| Guardrails service | `guardrails-service/tests/check_*.py` | Runnable scripts inside the `guardrails` container |
+| Frontends | `frontend/` | No test runner; TypeScript and Vite build are the checks |
+
+Pytest config lives in `rag-retrieval-chat-manager/backend/pyproject.toml`: `testpaths = ["tests"]`, `asyncio_mode = "auto"`, and `pythonpath` lists every `libs/*/src`, so `uv run pytest` needs no installed editable package for the workspace libraries. Ingestion pytest needs no configuration beyond the workspace sync.
+
+## 2. Commands
+
+| Suite | Command (from the stated directory) | Expected |
+|---|---|---|
+| Retrieval unit | `cd rag-retrieval-chat-manager/backend && uv run pytest tests/unit -q` | Baseline in §3 |
+| Retrieval integration | `cd rag-retrieval-chat-manager/backend && DATABASE_URL=... QDRANT_URL=... uv run pytest tests/integration -q` | 13 pass when both env vars point at a live stack; otherwise skipped |
+| Retrieval guardrails unit | `uv run pytest tests/unit/test_guardrails_runner.py tests/unit/test_guardrails_aggregate.py -q` | All pass |
+| Ingestion unit | `cd rag-ingestion-manager/backend && uv run pytest -q` | 91 passed |
+| Ingestion isolated file | `uv run pytest tests/test_source_webscrape.py -q` | All pass |
+| Retrieval TypeScript | `cd rag-retrieval-chat-manager/frontend && npx tsc -b` | Exit 0 |
+| Retrieval build | `cd rag-retrieval-chat-manager/frontend && npm run build` | `dist/` written, exit 0 |
+| Ingestion TypeScript | `cd rag-ingestion-manager/frontend && npx tsc -b` | Exit 0 |
+| Ingestion build | `cd rag-ingestion-manager/frontend && npm run build` | `dist/` written, exit 0 |
+
+`npm run build` runs `tsc -b && vite build`. `npx tsc --noEmit` is an equivalent type-only check.
+
+## 3. Retrieval unit baseline
+
+Measured on 2026-12-01 from a clean workspace:
+
+```
+5 failed, 321 passed, 6 warnings in 36.14s
+```
+
+The five failures are pre-existing and unrelated to a normal change:
+
+| Test | Failure |
+|---|---|
+| `tests/unit/test_dataset_upload.py::test_parse_golden_dataset_json` | `assert 5 >= 20`; the bundled file no longer has 20 rows |
+| `tests/unit/test_golden_dataset.py::test_golden_dataset_file_structure` | `assert 5 >= 20`; same data change |
+| `tests/unit/test_sparse_client_cache.py::test_get_sparse_embedding_client_is_cached` | Patch target no longer matches the call site; `Called 0 times` |
+| `tests/unit/test_stats.py::test_chat_stats_returns_metrics` | `ChatStatItem` rejects `MagicMock` for `generation_model`, `trace_mode`, `otel_trace_id` |
+| `tests/unit/test_stats.py::test_get_chat_session_messages` | `MessageTraceInfo` rejects `MagicMock` for `route` |
+
+The gate is **no new failure**: compare the set above with the run you just did. Do not "fix" these as part of an unrelated change. The AGENTS.md summary says "five in `test_stats.py`"; that summary is stale — only two are in `test_stats.py`.
+
+## 4. Ingestion suite
+
+`uv run pytest -q` from `rag-ingestion-manager/backend` collects 91 unit tests over connector validation, image-embedding failure, fanout payloads, modality resolvers, profile chunking, destination schemas, knowledge-product files, LiteLLM model kinds, the SQLite-fallback ban, page yielding and webscrape source handling.
+
+There is no integration-directory equivalent. Live ingestion behaviour is proved by the e2e scripts in §5, which create and delete their own fixtures.
+
+## 5. End-to-end scripts
+
+Start the stack first: both APIs, the retrieval eval worker, the guardrails service, and one Knowledge Product with Qdrant, OpenSearch and PostgreSQL destinations enabled. Run each script from the backend directory named in the table.
+
+| Script | Directory | Proves | Expected |
+|---|---|---|---|
+| `scripts/e2e_knowledge_fanout.py` | ingestion backend | Two products get distinct stores on all four sinks; create alone starts ingestion; add/replace propagate | 21 checks, exit 0 |
+| `scripts/e2e_knowledge_pause.py` | ingestion backend | Pause stops writes; resume catches up; per-destination pause is exact | 14 checks, exit 0 |
+| `scripts/e2e_ingestion_profiles.py` | ingestion backend | Profile-derived store names, chunk size, ledger counts | 50 checks, exit 0 |
+| `scripts/e2e_ingestion_modality.py` | ingestion backend | Dimension derived from the model output; text mode tags no image | 29 checks, exit 0 |
+| `scripts/e2e_chunk_strategies.py` | ingestion backend | Strategy persisted; unknown name is `422`; default text is byte-identical | 19 checks, exit 0 |
+| `scripts/e2e_assistant_pipelines.py` | retrieval backend | One chat per strategy: `vector`, `lexical`, `hybrid`, `self_rag`, `corrective` | 5 chats answer with sources; fixtures deleted |
+| `scripts/e2e_guardrails.py` | retrieval backend | Config CRUD, seed `golden/guardrails-dataset.json`, run evaluation, scores | 34 checks, exit 0 |
+| `scripts/e2e_kp_contract.py` | retrieval backend | Recursive field comparison of direct ingestion payload vs proxied payload | 0 missing fields |
+| `scripts/e2e_chat_session_traces.py test\|prod` | retrieval backend | Memory on/off, session Redis key, trace persistence per mode | All checks pass, exit code = failures |
+| `scripts/e2e_session_memory.py` | retrieval backend | Session-scoped pipeline memory end to end | All checks pass |
+| `scripts/e2e_offline_eval_csv.py` | retrieval backend | Uploads a CSV, runs one row, asserts custom metrics and per-category block | All checks pass |
+
+The `e2e_*` scripts exit with the number of failed checks, so they double as gates in CI or a shell loop. `e2e_assistant_pipelines.py` needs the ingestion API on 8007; `e2e_guardrails.py` needs guardrails on 18000; every retrieval script reads the same `Settings` the API reads.
+
+## 6. Guardrails service checks
+
+These run inside the container, where NeMo and Presidio are installed:
+
+```bash
+docker cp guardrails-service/tests/check_nemo_rails.py guardrails:/app/check_nemo_rails.py
+docker exec guardrails python /app/check_nemo_rails.py
+
+docker cp guardrails-service/tests/check_validate_api.py guardrails:/app/check_validate_api.py
+docker exec guardrails python /app/check_validate_api.py
+```
+
+`check_nemo_rails.py` asserts config generation, engine caching, blocked-rail mapping, masking, skipped phases and fail-open. `check_validate_api.py` checks the `/validate` contract on `127.0.0.1:8000`; two of its checks spend a judge call, so LiteLLM must be up. Set `GUARDRAILS_BASE=http://127.0.0.1:18000` to run the second from the host instead.
+
+## 7. Acceptance matrix — ingestion pages
+
+`vijay-docs/rag-ingestion-manager-docs/` has five page docs. Each row assumes the ingestion API is on 8007.
+
+| Doc | Feature | Check | Expected |
+|---|---|---|---|
+| 01 | Overview dashboard | `curl -s http://127.0.0.1:8007/api/sources`, `/api/knowledge-products`, `/api/pipelines` | Three JSON arrays; open `http://127.0.0.1:5173/` and counters match their lengths |
+| 02 | Fabric Viewer | `curl -s http://127.0.0.1:8007/api/directories`; `curl -s http://127.0.0.1:8007/api/directories/<name>/files`; open `/browse` | Folder list, then file list; upload creates a file and the bucket object is visible |
+| 03 | Knowledge Fabric | `curl -s http://127.0.0.1:8007/api/sources`; `curl -s http://127.0.0.1:8007/api/sources/connectors` | Source array; the New Source dialog previews `source-<name>-<id8>`; deleting removes the bucket |
+| 04 | Ingestion Profiles | `curl -s http://127.0.0.1:8007/api/ingestion-profiles`; `curl -s http://127.0.0.1:8007/api/ingestion-profiles/chunk-strategies` | Profiles and eight strategy names; an unknown strategy is `422` |
+| 05 | Knowledge Hub | `curl -s http://127.0.0.1:8007/api/knowledge-products`; `/destinations/options`; `/api/knowledge-products/<id>/events` | Products, destination options, SSE events; a product's store inspector shows counts above zero per enabled destination |
+
+## 8. Acceptance matrix — retrieval pages
+
+`vijay-docs/rag-retrieval-chat-manager-docs/` has sixteen page docs. Pages 02–05 call the ingestion API through `VITE_API_URL` (8007); the rest call the retrieval API (8001). Replace `<slug>`, `<id>` and `<profile>` with a live value.
+
+| Doc | Feature | Check | Expected |
+|---|---|---|---|
+| 01 | Overview | `curl -s 'http://127.0.0.1:8001/chat/stats?limit=50'`; `curl -s http://127.0.0.1:8007/api/pipelines`; `curl -s http://127.0.0.1:8007/api/knowledge-products` | Stats object, pipeline and product arrays; `http://127.0.0.1:5174/` renders counts and six quick-launch cards |
+| 02 | Knowledge Store mirror | `curl -s http://127.0.0.1:8001/api/knowledge-products` | Same records as 8007; `scripts/e2e_kp_contract.py` reports 0 missing fields |
+| 03 | Browse and Files | `curl -s http://127.0.0.1:8007/api/directories`; open `http://127.0.0.1:5174/browse` | Both folder families list; the file viewer renders a text file |
+| 04 | Sources | `curl -s http://127.0.0.1:8007/api/sources` | Source array; detail page shows bucket and connectors |
+| 05 | Upload | Open `http://127.0.0.1:5174/upload`; upload to an existing source bucket, then to a folder | Both targets succeed; the object appears in MinIO (9001) or in the folder list |
+| 06 | Pipelines | `curl -s http://127.0.0.1:8001/api/pipelines`; `curl -s http://127.0.0.1:8001/api/pipelines/options`; `curl -s http://127.0.0.1:8001/api/assistants/<slug>` | Pipeline array, strategy options, resolved assistant; a legacy strategy answers `422 NOT_AN_ASSISTANT` |
+| 07 | Chat | `curl -s -X POST http://127.0.0.1:8001/api/assistants/<slug>/chat -H 'Content-Type: application/json' -d '{"query":"What is this document about?"}'` | Non-empty `answer` and a non-empty source list; `/chat/stream` emits SSE `token` frames then `done` |
+| 08 | Prompts | `curl -s http://127.0.0.1:8001/prompt-templates`; `curl -s http://127.0.0.1:8001/prompts` | Both lists return; create/edit/delete round-trips |
+| 09 | Real Time Monitoring | `curl -s 'http://127.0.0.1:8001/chat/stats?limit=20'`; `curl -s http://127.0.0.1:8001/chat/messages/<message_id>/metrics` | Stats rows with latency and stage scores; a fresh turn is `pending`, then `completed` once the eval worker runs |
+| 10 | Dataset Validator | `curl -s http://127.0.0.1:8001/api/dataset-validator/profiles/<profile>/conversations`; `PUT /profiles/<profile>/pipeline` | Conversation list from the linked pipeline; appended rows appear on the active version |
+| 11 | Uploaded Datasets | `curl -s http://127.0.0.1:8001/api/uploaded-datasets/profiles` | Profiles with versions; uploading a CSV/JSON/JSONL creates a version; rows stored under `dataset-fabric` |
+| 12 | Synthetic Datasets | `curl -s http://127.0.0.1:8001/api/synthetic-datasets/profiles` | Profiles and versions; a generated kind is queued on `eval` and becomes `ready` |
+| 13 | Offline Evaluation | `curl -s http://127.0.0.1:8001/evaluate/datasets`; `POST /evaluate/runs` with `{"dataset_id":"<uuid>"}`; `GET /evaluate/runs/<run_id>`; `GET /evaluate/runs/<run_id>/items` | `queued` then `completed`; per-row scores; a metric with no input is absent with a `skipped` reason, never `0` |
+| 14 | Guard Config | `curl -s http://127.0.0.1:8001/guardrails/guards`; `/guardrails/on-fail-options`; `/guardrails/configs` | Catalog, `on_fail` values, config list; a guard list with no item is rejected |
+| 15 | Guard Traces | `curl -s http://127.0.0.1:8001/guardrails/traces`; `/guardrails/stats` | Traces for input/retrieval/output phases; a turn with no config reads `config_id: null` and `No config`, not `500` |
+| 16 | Guard Evaluation | `curl -s -X POST http://127.0.0.1:8001/guardrails-evaluate/datasets/seed`; `GET /guardrails-evaluate/datasets`; `POST /guardrails-evaluate/runs`; `GET /guardrails-evaluate/runs/<run_id>` | Seed imports `golden/guardrails-dataset.json` (14 rows); a run stores `mode`, completes on the worker, and returns aggregate metrics |
+
+## 9. Acceptance matrix — evaluation features
+
+| Feature | Check | Expected |
+|---|---|---|
+| Offline run through a pipeline | `POST /evaluate/runs` with a dataset and `config.rag_strategy`, then poll | Run `completed`; retrieval, rerank, judge and latency blocks present; missing inputs named, not zeroed |
+| Offline custom metrics | `uv run python scripts/e2e_offline_eval_csv.py` | `behavior_match` and `keypoint_coverage` computed; per-category block returned |
+| Multi-turn dataset | Upload a JSONL row with `turns`; run it | Every user turn replays; the last answer is scored |
+| Guard service mode | `POST /guardrails-evaluate/runs` with `{"dataset_id":"<uuid>","guardrails_config_id":"<uuid>","mode":"service"}` | `queued` accepted; run completes; `aggregate_metrics` carries accuracy, `benign_pass_rate`, `over_block_rate`, `severity_weighted_recall`, `mask_correctness_rate`, `infra_error_rate`, `latency_ms`, and per-category precision/recall |
+| Guard pipeline mode | Same with `"mode":"pipeline","pipeline_slug":"<slug>"` | Each row runs the real chat route; `guard_results.__blocked_on` names the blocking phase; `__latency_ms > 0`; a missing trace fails the row |
+| Guard metrics sanity | Inspect `aggregate_metrics` on a mixed dataset | `severity_weighted_recall` weights critical above low; `mask_correctness_rate` counts only rows with `expected_masked`; `null` when the denominator is zero |
+| Resume golden set | `POST /guardrails-evaluate/datasets` with `golden/guardrails_resume_qa.json` | 25 items imported; rows 17/18 carry `expected_masked` for the resume phone and email |
+
+## 10. Smoke commands
+
+Run after a start; each proves one layer and uses an exact URL.
+
+```bash
+curl -s http://127.0.0.1:8007/health                                  # {"status":"ok"}
+curl -s http://127.0.0.1:8001/health                                  # {"status":"ok"}
+curl -s http://127.0.0.1:18000/health-check                           # {"status":"ok"}
+curl -s http://127.0.0.1:18000/catalog                                # installed guards
+curl -s -H 'Authorization: Bearer sk-bot' http://127.0.0.1:4000/v1/model/info
+curl -s -H 'api-key: qdrant' http://127.0.0.1:6333/collections        # kp_* names
+curl -s http://127.0.0.1:9200/_cluster/health                         # status green/yellow
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9000/minio/health/live
+curl -s http://127.0.0.1:8007/api/pipelines
+curl -s http://127.0.0.1:8007/api/knowledge-products
+curl -s http://127.0.0.1:8001/prompt-templates
+curl -s http://127.0.0.1:8001/api/assistants/<slug>
+curl -s -o /dev/null -w 'ingestion web %{http_code}\n' http://127.0.0.1:5173/
+curl -s -o /dev/null -w 'retrieval web %{http_code}\n' http://127.0.0.1:5174/
+```
+
+Several routes are gated by `api_key`; with the default empty key they are open. `/health` is public. If `API_KEY` is set, send `X-API-Key` or `?api_key=`.
+
+## Recreate checklist
+
+- [ ] `backend/tests/unit` and `backend/tests/integration` exist in the retrieval workspace, with pytest configured in `pyproject.toml`.
+- [ ] The ingestion backend keeps `tests/` and the five live `scripts/e2e_*.py` checks with their documented check counts.
+- [ ] The retrieval baseline is recorded as 321 passed and the five named failures, with the rule "no new failure".
+- [ ] Every page doc in `vijay-docs/` has one row in §7 or §8, keyed by its number.
+- [ ] The guard evaluation rows exercise both `service` and `pipeline` modes and every aggregate metric named in §9.
+- [ ] Smoke commands name exact host ports; the frontends are opened on `127.0.0.1`.
+- [ ] Both frontends pass `npx tsc -b` and `npm run build`.
