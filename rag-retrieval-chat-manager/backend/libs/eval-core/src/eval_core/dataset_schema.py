@@ -27,10 +27,20 @@ class GoldenDatasetItemPayload(BaseModel):
     question: str
     ground_truth_answer: str | None = None
     expected_sources: list[Any] = Field(default_factory=list)
+    # The gold passages the row is scored against without a judge (RAGAS's
+    # `reference_contexts`). Empty on rows written before this field existed.
+    reference_contexts: list[str] = Field(default_factory=list)
     # A conversation's user turns, in order. None on a single-turn row, which is every row
     # of every dataset written before this field existed.
     turns: list[GoldenTurnPayload] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("reference_contexts", mode="before")
+    @classmethod
+    def contexts_from_any_shape(cls, value: Any) -> list[str]:
+        # The marker a CSV row uses for "there is no reference" is not a passage. Filtering
+        # here covers every caller, including one that validates a row directly.
+        return [context for context in _as_contexts(value) if not _has_no_reference(context)]
 
     @field_validator("question")
     @classmethod
@@ -154,7 +164,7 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
         "expected_output",
         "expected_outcome",
     ),
-    "reference_context": ("reference_context", "reference_contexts", "context"),
+    "reference_contexts": ("reference_contexts", "reference_context", "context"),
     "source_doc_id": ("source_doc_id", "expected_sources", "source"),
     "turns": ("turns", "conversation", "messages"),
 }
@@ -182,12 +192,33 @@ def _resolve_columns(names: Iterable[str]) -> dict[str, str | None]:
     }
 
 
-def _as_text(value: Any) -> str:
+def _as_contexts(value: Any) -> list[str]:
+    """The gold passages of a row, from a list, a JSON string, or one string.
+
+    A blank line separates two passages, which is how a single CSV cell carried more than
+    one before the field existed. A single passage stays one entry.
+    """
     if value is None:
-        return ""
-    if isinstance(value, list):
-        return "\n\n".join(str(part).strip() for part in value if str(part).strip())
-    return str(value).strip()
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                return _as_contexts(parsed)
+        return [part.strip() for part in text.split("\n\n") if part.strip()]
+    if isinstance(value, (list, tuple)):
+        out: list[str] = []
+        for entry in value:
+            out.extend(_as_contexts(entry))
+        return out
+    text = str(value).strip()
+    return [text] if text else []
 
 
 def _parse_turns(raw: Any) -> list[GoldenTurnPayload] | None:
@@ -291,14 +322,19 @@ def _normalize_item(raw_item: dict[str, Any]) -> dict[str, Any]:
             continue
         if isinstance(value, (str, int, float, bool)):
             metadata.setdefault(lowered, value)
-    context = _as_text(value_of("reference_context"))
-    if context and not _has_no_reference(context):
-        metadata[_CSV_REFERENCE_CONTEXT] = context
+    contexts = [
+        context
+        for context in _as_contexts(value_of("reference_contexts"))
+        if not _has_no_reference(context)
+    ]
+    if contexts:
+        metadata[_CSV_REFERENCE_CONTEXT] = "\n\n".join(contexts)
 
     return {
         "question": question,
         "ground_truth_answer": answer,
         "expected_sources": _normalize_sources(value_of("source_doc_id")),
+        "reference_contexts": contexts,
         "turns": turns,
         "metadata": metadata,
     }
@@ -356,6 +392,8 @@ def dataset_items_to_jsonl(items: Iterable[dict[str, Any]]) -> bytes:
             "expected_sources": item.get("expected_sources") or [],
             "metadata": item.get("metadata") or {},
         }
+        if item.get("reference_contexts"):
+            row["reference_contexts"] = item["reference_contexts"]
         if item.get("turns"):
             row["turns"] = item["turns"]
         lines.append(json.dumps(row, ensure_ascii=False, default=str))
@@ -431,7 +469,7 @@ def parse_golden_dataset_csv(raw: str | bytes, *, name: str | None = None) -> Go
 
     answer_key = resolved["ground_truth_answer"]
     sources_key = resolved["source_doc_id"]
-    reference_key = resolved["reference_context"]
+    reference_key = resolved["reference_contexts"]
     turns_key = resolved["turns"]
 
     reserved = set(resolved.values()) - {None}
@@ -483,15 +521,20 @@ def parse_golden_dataset_csv(raw: str | bytes, *, name: str | None = None) -> Go
                 metadata[header] = text_value
 
         ground_truth = str(row.get(answer_key) or "").strip() if answer_key else ""
-        reference_context = str(row.get(reference_key) or "").strip() if reference_key else ""
-        if reference_context and not _has_no_reference(reference_context):
-            metadata[_CSV_REFERENCE_CONTEXT] = reference_context
+        contexts = [
+            context
+            for context in _as_contexts(row.get(reference_key) if reference_key else None)
+            if not _has_no_reference(context)
+        ]
+        if contexts:
+            metadata[_CSV_REFERENCE_CONTEXT] = "\n\n".join(contexts)
 
         items.append(
             GoldenDatasetItemPayload(
                 question=question,
                 ground_truth_answer=ground_truth or None,
                 expected_sources=_split_sources(row.get(sources_key) or "") if sources_key else [],
+                reference_contexts=contexts,
                 turns=turns,
                 metadata=metadata,
             )

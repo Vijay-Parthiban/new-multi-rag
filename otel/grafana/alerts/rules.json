@@ -1,0 +1,76 @@
+{
+  "rule_group": "rag-platform",
+  "interval_seconds": 60,
+  "rules": [
+    {
+      "uid": "rag-chat-p95-latency-warning",
+      "title": "RAG chat p95 latency above 20s",
+      "expr": "histogram_quantile(0.95, sum by (le) (rate(rag_chat_duration_milliseconds_bucket[5m])))",
+      "threshold": 20000,
+      "for": "10m",
+      "severity": "warning",
+      "summary": "Chat p95 latency is above 20 seconds.",
+      "description": "The 95th-percentile turn latency has been above 20s for 10 minutes. Check the generate stage and the LiteLLM proxy; a reasoning model spending its budget on thinking is the usual cause."
+    },
+    {
+      "uid": "rag-chat-p95-latency-critical",
+      "title": "RAG chat p95 latency above 45s",
+      "expr": "histogram_quantile(0.95, sum by (le) (rate(rag_chat_duration_milliseconds_bucket[5m])))",
+      "threshold": 45000,
+      "for": "5m",
+      "severity": "critical",
+      "summary": "Chat p95 latency is above 45 seconds.",
+      "description": "Turns are effectively timing out for users. Check guardrails, retrieval and the model gateway; see rag.stage.duration for the stage that owns the time."
+    },
+    {
+      "uid": "rag-llm-error-spike",
+      "title": "LLM errors above 5 in 10 minutes",
+      "expr": "sum(increase(rag_llm_errors_total[10m]))",
+      "threshold": 5,
+      "for": "5m",
+      "severity": "warning",
+      "summary": "The LLM completion path is failing repeatedly.",
+      "description": "More than 5 completion failures in 10 minutes. Split by kind: `empty_completion` means the model returned no content (budget spent on reasoning); other kinds point at the gateway."
+    },
+    {
+      "uid": "rag-guardrail-block-spike",
+      "title": "Guardrail blocks above 20 in 15 minutes",
+      "expr": "sum(increase(rag_guardrail_blocks_total[15m]))",
+      "threshold": 20,
+      "for": "10m",
+      "severity": "warning",
+      "summary": "Guardrails are blocking an unusual number of turns.",
+      "description": "A spike can be an attack, a prompt-template change, or an over-broad rail. Check the phase/guard split and the recent Guard Traces page."
+    },
+    {
+      "uid": "genai-p95-operation-duration",
+      "title": "GenAI p95 operation duration above 60s",
+      "expr": "histogram_quantile(0.95, sum by (le) (rate(gen_ai_client_operation_duration_seconds_bucket[5m])))",
+      "threshold": 60,
+      "for": "10m",
+      "severity": "warning",
+      "summary": "Model completions are taking over a minute at p95.",
+      "description": "The completion path itself is slow (seconds, GenAI convention), separately from the whole turn. Check the model gateway and the per-model split."
+    },
+    {
+      "uid": "rag-eval-rows-failed",
+      "title": "Offline evaluation failed a row",
+      "expr": "sum(increase(eval_rows_failed_total[30m]))",
+      "threshold": 0,
+      "for": "5m",
+      "severity": "warning",
+      "summary": "An offline evaluation run lost at least one row.",
+      "description": "A row failed to score (pipeline error, judge failure or an unparseable answer). Open the run detail; each item records its error, and the aggregate carries the failure count and standard error."
+    },
+    {
+      "uid": "rag-eval-judge-failures",
+      "title": "Offline evaluation judge failures above 3 in 30 minutes",
+      "expr": "sum(increase(eval_judge_failures_total[30m]))",
+      "threshold": 3,
+      "for": "10m",
+      "severity": "warning",
+      "summary": "Judge calls are timing out or erroring during evaluation.",
+      "description": "Split by metric and reason (`judge_timeout`, `judge_error`). A failed judge shrinks the scored set rather than producing a zero; the run's judge_error_rate carries the share."
+    }
+  ]
+}

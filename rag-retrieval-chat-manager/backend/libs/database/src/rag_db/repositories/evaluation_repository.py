@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import uuid
 from datetime import datetime, timezone
-from statistics import mean
+from statistics import mean, stdev
 from types import SimpleNamespace
 
 from sqlalchemy.orm import Session
@@ -24,13 +24,71 @@ def _percentile(ordered: list[float], q: float) -> float:
 
 
 def _mean_coverage_percentiles(values: list[float], key: str) -> dict[str, float]:
-    """One key's mean, plus p50 and p95 when the key is a timing."""
-    block = {f"mean_{key}": mean(values)}
+    """One key's mean, plus p50/p95 when the key is a timing, and the mean's uncertainty.
+
+    A mean over three rows is not a measurement of the pipeline, it is a measurement of
+    three rows. The standard error and the 95 % interval make that visible, which is the
+    difference between "0.62" and "0.62, 95 % CI 0.31-0.93".
+    """
+    block: dict[str, float] = {f"mean_{key}": mean(values)}
+    if len(values) > 1:
+        error = stdev(values) / math.sqrt(len(values))
+        block[f"stderr_{key}"] = error
+        block[f"ci95_low_{key}"] = block[f"mean_{key}"] - 1.96 * error
+        block[f"ci95_high_{key}"] = block[f"mean_{key}"] + 1.96 * error
     if key.endswith("_ms"):
         ordered = sorted(values)
         block[f"p50_{key}"] = _percentile(ordered, 0.5)
         block[f"p95_{key}"] = _percentile(ordered, 0.95)
     return block
+
+
+# The keys a judge model produces. They are the only ones whose absence can mean "the
+# judge failed" rather than "the row did not carry the input".
+JUDGE_METRIC_KEYS = frozenset(
+    {
+        "context_precision",
+        "context_recall",
+        "context_entity_recall",
+        "faithfulness",
+        "answer_correctness",
+        "accuracy",
+        "semantic_similarity",
+        "factual_correctness",
+        "bleu",
+        "rouge",
+        "chrf",
+        "answer_relevancy",
+        "context_relevance",
+        "response_groundedness",
+    }
+)
+
+
+def judge_health(items: list, coverage: dict[str, dict[str, int]]) -> dict[str, object]:
+    """How many judge calls failed, and the share of judge metrics that failed.
+
+    A failed call is stored as `judge_timeout`/`judge_error` in a row's `skipped` map. The
+    rate divides them by the judge metrics that did score plus those that failed, so a run
+    where half the judge graded silently disappeared reads as 0.5 instead of looking clean.
+    """
+    failures = 0
+    for item in items:
+        for attr in ("retrieval_metrics", "rerank_metrics", "generation_metrics"):
+            for reason in ((getattr(item, attr) or {}).get("skipped") or {}).values():
+                if str(reason).startswith("judge_"):
+                    failures += 1
+    scored = sum(
+        count
+        for stage in coverage.values()
+        for key, count in stage.items()
+        if key in JUDGE_METRIC_KEYS
+    )
+    total = failures + scored
+    return {
+        "judge_failures": failures,
+        "judge_error_rate": (failures / total) if total else None,
+    }
 
 
 class EvaluationRepository:
@@ -178,6 +236,7 @@ class EvaluationRepository:
                 question=item["question"],
                 ground_truth_answer=item.get("ground_truth_answer"),
                 expected_sources=item.get("expected_sources") or [],
+                reference_contexts=item.get("reference_contexts") or [],
                 turns=item.get("turns") or None,
                 metadata=item.get("metadata") or {},
             )
@@ -318,6 +377,8 @@ class EvaluationRepository:
                 "generation": {},
                 "categories": {},
                 "item_count": 0,
+                "judge_failures": 0,
+                "judge_error_rate": None,
                 "config": (run.config if run else {}) or {},
             }
 
@@ -403,6 +464,7 @@ class EvaluationRepository:
             "coverage": coverage,
             "categories": categories,
             "item_count": len(items),
+            **judge_health(items, coverage),
             "config": (run.config if run else {}) or {},
         }
 
@@ -462,6 +524,7 @@ class EvaluationRepository:
         question: str,
         ground_truth_answer: str | None,
         expected_sources: list,
+        reference_contexts: list | None = None,
         turns: list | None = None,
         metadata: dict | None = None,
     ) -> GoldenDatasetItem:
@@ -470,6 +533,7 @@ class EvaluationRepository:
             question=question,
             ground_truth_answer=ground_truth_answer,
             expected_sources=expected_sources,
+            reference_contexts=reference_contexts or [],
             turns=turns,
             metadata_=metadata or {},
             # One transaction gives every row the same `now()`, which leaves the order

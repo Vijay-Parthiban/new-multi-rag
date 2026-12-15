@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -52,6 +52,11 @@ class GoldenDatasetItem(Base):
     question: Mapped[str] = mapped_column(Text, nullable=False)
     ground_truth_answer: Mapped[str | None] = mapped_column(Text, nullable=True)
     expected_sources: Mapped[list] = mapped_column(JSONB, default=list)
+    # The gold passages scored without a judge (RAGAS's `reference_contexts`). Empty on
+    # rows written before the dataset carried them.
+    reference_contexts: Mapped[list] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
     # The user turns of a conversation, in order, or NULL on a single-turn row. The
     # evaluator replays them; the assistant turns live in `metadata.expected_turns`.
     turns: Mapped[list | None] = mapped_column(JSONB, nullable=True)

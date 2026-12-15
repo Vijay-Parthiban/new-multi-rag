@@ -349,6 +349,7 @@ async def upload_version_dataset(
                     question=item.question,
                     ground_truth_answer=item.ground_truth_answer,
                     expected_sources=item.expected_sources,
+                    reference_contexts=item.reference_contexts,
                     turns=([turn.model_dump() for turn in item.turns] if item.turns else None),
                     metadata=item.metadata,
                 )

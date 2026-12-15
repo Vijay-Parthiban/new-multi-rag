@@ -5,6 +5,12 @@ today. Three gaps decide the answer, all verifiable in the scorer: the gold cont
 stored but never scored, a synthetic row names one source file and no page, and a multi-turn row
 is graded on its last answer only.
 
+**Re-verified 2026-12-01** against the current tree: `runner.py` still gates on
+`no_expected_sources` / `no_reference` / `no_contexts`; `reference_context` still has no reader
+outside the parser; `synthesis.py` still writes `expected_sources: [group.file_key]` with no page;
+`_run_conversation` still scores only the final result. The design set records the same state in
+`design/10-evaluation-spec.md`.
+
 ## What the evaluator needs, per metric family
 
 | Metric family | Needs | Where it comes from |
@@ -39,6 +45,39 @@ each score used.
 `[group.file_key]`, the file the context came from (`synthesis.py:359, 387`). At k=10 with ten
 retrieved passages, `precision@10` counts every other relevant file as a miss because the row
 names one. Recall of that one file is correct.
+
+## Measured in the running deployment (2026-12-01)
+
+| Dataset source | Run | Retrieval coverage | Result |
+|---|---|---|---|
+| Synthetic single-turn (`Résumé synthetic smoke v6 · single`, 3 rows) | completed | 3 rows per retrieval metric | `hit_at_1 = 1.0`, `map = 0.736`, generation block populated |
+| Uploaded CSV (`Résumé manual set v1 · single-turn`, 1 row) | completed | 0 rows: every retrieval metric `no_expected_sources` | Only the judge and latency blocks scored; the row's `expected_sources` is `[]` |
+| Uploaded multi-turn (`Résumé manual set v1 · multi-turn`, 4 rows) | completed | none | No retrieval keys; the final answer is scored |
+
+The uploaded CSV shows the failure mode in the wild: a file that looks complete, whose gold
+sources were never filled, produces a run with no retrieval or rerank score at all. The aggregate
+still reports `retrieve_ms` coverage, because latency is a numeric key in the same block; per-metric
+coverage separates the two.
+
+### After the gold-passage change (2026-12-09)
+
+`GET /evaluate/datasets/a888476c…/coverage` on the 2-row *Coverage check 2026-12-01* set (each row
+has `{name: "resume3.pdf", page: 1}` and one or two gold passages) returned
+`rows_with_expected_sources = 2`, `rows_with_reference_contexts = 2`, `predicted = {retrieval:
+full, rerank: full, context_llm: full, context_nonllm: full, generation_reference: full, custom:
+none}`, no warnings.
+
+Run `ccd28989-1bea-4339-b092-fceb6da3d190` on that set (`pipeline_slug: resume-q-a`,
+`rerank_enabled: false`, `sample_size: 2`, `seed: 7`) completed 2/2 rows. The retrieval block now
+carries `mean_nonllm_context_recall = 0.0` and `mean_nonllm_context_precision = 0.0` at
+`coverage.retrieval = 2` for each, and neither item has a context skip. The zeros are a retrieval
+miss, not a metric failure: the gold awards passage is absent from the 20 returned passages, and the
+same pair scores 1.0/1.0 when the gold passages are used as the retrieved list.
+
+On the uploaded *Résumé manual set v1 · single-turn* set (1 row, no sources, no gold passages) the
+same endpoint returns `predicted = {retrieval: none, rerank: none, context_nonllm: none,
+context_llm: full, generation_reference: full, custom: none}` with the no-sources and
+no-reference-contexts warnings; the page renders both under the kind radios.
 
 ## The three gaps, with evidence
 

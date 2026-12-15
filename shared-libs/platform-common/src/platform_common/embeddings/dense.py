@@ -32,6 +32,8 @@ class EmbeddingClient:
             model=self._model,
             input=[text],
             extra_body={"input_type": "passage", "truncate": "END"},
+            # NVIDIA NIM rejects its own default and demands one of these two.
+            encoding_format="float",
         )
         vector = response.data[0].embedding
         logger.info(
@@ -57,6 +59,8 @@ class EmbeddingClient:
                 model=self._model,
                 input=batch,
                 extra_body={"input_type": "passage", "truncate": "END"},
+            # NVIDIA NIM rejects its own default and demands one of these two.
+            encoding_format="float",
             )
             vectors.extend(item.embedding for item in response.data)
             logger.info(
@@ -78,6 +82,7 @@ class EmbeddingClient:
             model=self._model,
             input=[text],
             extra_body={"input_type": "query", "truncate": "END"},
+            encoding_format="float",
         )
         vector = response.data[0].embedding
         logger.info(
@@ -94,6 +99,8 @@ class EmbeddingClient:
             model=self._model,
             input=[data_url],
             extra_body={"input_type": "passage", "truncate": "END"},
+            # NVIDIA NIM rejects its own default and demands one of these two.
+            encoding_format="float",
         )
         vector = response.data[0].embedding
         logger.info(

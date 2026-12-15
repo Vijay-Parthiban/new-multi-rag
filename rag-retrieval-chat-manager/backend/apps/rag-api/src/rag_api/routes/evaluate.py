@@ -12,6 +12,14 @@ from eval_core.attribution import (
     dominant_stage,
     stage_counts,
 )
+from eval_core.coverage import preview_coverage
+from eval_core.model_catalog import (
+    CHAT,
+    FALLBACK_CHAT_MODEL,
+    FALLBACK_RERANK_MODEL,
+    RERANK,
+    resolve_model,
+)
 from eval_core.dataset_schema import (
     GoldenDatasetItemPayload,
     GoldenDatasetPayload,
@@ -76,6 +84,14 @@ class EvalRunConfig(BaseModel):
     # The LLM-as-judge for the RAGAS metrics. Empty means the service default
     # (`settings.ragas_judge_model`), so an existing caller keeps today's behaviour.
     judge_model: str | None = None
+    # The name a run replaced because the LiteLLM catalog does not serve it for its role
+    # (`nvidia-rerank` after its end of life, for example). Stored so the run explains the
+    # model it actually used.
+    judge_model_replaced: str | None = None
+    rerank_model_replaced: str | None = None
+    # The deployment switch, pinned into the run: a run with the judge off is not comparable
+    # with one that scored judge metrics.
+    ragas_enabled: bool | None = None
     # The pipeline whose session memory this run drives. The page sends the slug; the route
     # resolves the handle, so the Redis namespace never leaves the server.
     pipeline_slug: str | None = None
@@ -154,6 +170,19 @@ class DatasetSummary(BaseModel):
     kind: str = "single_turn"
     item_count: int
     created_at: str | None = None
+
+
+class DatasetCoverageResponse(BaseModel):
+    """What a dataset's rows can score, before a run spends minutes on it."""
+
+    dataset_id: uuid.UUID
+    items_total: int
+    rows_with_ground_truth: int
+    rows_with_expected_sources: int
+    rows_with_reference_contexts: int
+    rows_with_turns: int
+    predicted: dict[str, str]
+    warnings: list[str]
 
 
 class CreateDatasetResponse(BaseModel):
@@ -442,6 +471,33 @@ def get_dataset(dataset_id: uuid.UUID, settings: Settings = Depends(get_settings
         )
 
 
+@router.get("/datasets/{dataset_id}/coverage", response_model=DatasetCoverageResponse)
+def get_dataset_coverage(
+    dataset_id: uuid.UUID, settings: Settings = Depends(get_settings)
+) -> DatasetCoverageResponse:
+    """What the dataset's rows can score, computed from the rows themselves."""
+    from rag_db.repositories.evaluation_repository import EvaluationRepository
+    from rag_db.services.database import get_session_factory
+
+    session_factory = get_session_factory(settings)
+    with session_factory() as db:
+        repo = EvaluationRepository(db)
+        dataset = repo.get_dataset(dataset_id)
+        if not dataset:
+            raise HTTPException(status_code=404, detail="Dataset not found")
+        rows = [
+            {
+                "ground_truth_answer": item.ground_truth_answer,
+                "expected_sources": item.expected_sources,
+                "reference_contexts": item.reference_contexts,
+                "turns": item.turns,
+                "metadata": item.metadata_ or {},
+            }
+            for item in repo.list_dataset_items(dataset_id)
+        ]
+    return DatasetCoverageResponse(dataset_id=dataset_id, **preview_coverage(rows))
+
+
 @router.delete("/datasets/{dataset_id}")
 def delete_dataset(dataset_id: uuid.UUID, settings: Settings = Depends(get_settings)) -> Response:
     from rag_db.repositories.evaluation_repository import EvaluationRepository
@@ -571,22 +627,37 @@ def list_eval_run_items(
 
 
 @router.get("/pipeline-defaults", response_model=PipelineDefaultsResponse)
-def get_pipeline_defaults(request: Request) -> PipelineDefaultsResponse:
+async def get_pipeline_defaults(request: Request) -> PipelineDefaultsResponse:
     """The retrieval settings an evaluation run uses.
 
     The page shows them beside the selected pipeline, because a run measures that
     pipeline and offers no retrieval options. They are deployment values and not
     run options: the assistant route resolves the same ones for a live turn, so a
     run of a pipeline and a chat turn through it read the same stores the same way.
+
+    The reranker and judge names are resolved against LiteLLM's own catalog, so a model
+    retired from the proxy is replaced before the page offers it.
     """
     settings: Settings = request.app.state.settings
+    rerank_model, _ = await resolve_model(
+        settings,
+        requested=settings.reranker_model,
+        mode=RERANK,
+        fallback=FALLBACK_RERANK_MODEL,
+    )
+    judge_model, _ = await resolve_model(
+        settings,
+        requested=settings.ragas_judge_model,
+        mode=CHAT,
+        fallback=FALLBACK_CHAT_MODEL,
+    )
     return PipelineDefaultsResponse(
         retrieval_mode=DEFAULT_RETRIEVAL_MODE,
         retrieve_limit=settings.retrieve_limit,
         rerank_enabled=settings.reranker_enabled,
-        rerank_model=settings.reranker_model,
+        rerank_model=rerank_model,
         top_k=settings.rerank_top_k,
-        judge_model=settings.ragas_judge_model,
+        judge_model=judge_model,
     )
 
 
@@ -636,6 +707,33 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
         memory = pipeline.get("_session_memory")
         if memory:
             updates["session_memory_prefix"], updates["session_memory_ttl_s"] = memory
+        # A pipeline that pins its encoder must be measured with it: the Knowledge
+        # Product's vectors were written by that model, not by the deployment default.
+        if pipeline.get("embedding_model"):
+            updates["embedding_model"] = pipeline["embedding_model"]
+        if pipeline.get("sparse_embedding_model"):
+            updates["sparse_embedding_model"] = pipeline["sparse_embedding_model"]
+
+    # Resolve the two roles the proxy can outlive. A pipeline that still pins `nvidia-rerank`
+    # or a deployment whose judge was retired would otherwise fail after retrieval, which
+    # reads as an evaluator bug. The replaced name is stored with the run.
+    judge_model, judge_replaced = await resolve_model(
+        settings,
+        requested=body.config.judge_model or settings.ragas_judge_model,
+        mode=CHAT,
+        fallback=FALLBACK_CHAT_MODEL,
+    )
+    rerank_model, rerank_replaced = await resolve_model(
+        settings,
+        requested=updates["rerank_model"],
+        mode=RERANK,
+        fallback=FALLBACK_RERANK_MODEL,
+    )
+    updates["judge_model"] = judge_model
+    updates["judge_model_replaced"] = judge_replaced
+    updates["rerank_model"] = rerank_model
+    updates["rerank_model_replaced"] = rerank_replaced
+    updates["ragas_enabled"] = settings.ragas_enabled
 
     config = body.config.model_copy(update=updates)
 

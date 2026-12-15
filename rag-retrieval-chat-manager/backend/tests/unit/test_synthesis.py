@@ -47,12 +47,16 @@ def test_build_contexts_groups_by_file_and_skips_parent_and_blank_text():
         ("a.pdf", ["a1a", "a1b"]),
         ("b.pdf", ["b0"]),
     ]
+    assert [g.pages for g in groups] == [(0, 0), (1, 1), (0,)]
+    # A source names the page it came from, so a retrieved chunk on another page does not
+    # count as the one the answer was written from.
+    assert groups[1].expected_sources() == [{"name": "a.pdf", "page": 2}]
 
 
 def test_build_contexts_dedupes_a_repeated_chunk():
     chunk = {"file_key": "a.pdf", "page_index": 0, "chunk_index": 0, "text": "a0"}
     groups = build_contexts([chunk, dict(chunk)], chunks_per_context=4)
-    assert groups == [ContextGroup(file_key="a.pdf", texts=["a0"])]
+    assert groups == [ContextGroup(file_key="a.pdf", texts=["a0"], pages=(0,))]
 
 
 def test_split_turns_returns_the_turns_in_order():
@@ -113,7 +117,8 @@ def test_multi_row_uses_the_last_turn_as_its_question():
     assert row["metadata"]["scenario"] == "Compare two candidates."
     assert row["metadata"]["expected_outcome"] == "A table."
     assert row["metadata"]["synthetic_version_id"] == "v"
-    assert row["expected_sources"] == ["a.pdf"]
+    assert row["expected_sources"] == [{"name": "a.pdf"}]
+    assert row["reference_contexts"] == ["ctx one"]
 
 
 def test_build_synthesizer_disables_filtration_and_normalises_evolution_weights():
@@ -185,3 +190,8 @@ def test_generate_retries_an_invalid_schema_reply_once():
 def test_generate_without_a_schema_returns_the_text():
     model, _ = _model_with(["plain answer"])
     assert model.generate("Ask something.") == "plain answer"
+
+
+def test_a_slice_that_spans_pages_keeps_one_named_source():
+    group = ContextGroup(file_key="dir/a.pdf", texts=["one", "two"], pages=(0, 1))
+    assert group.expected_sources() == [{"name": "a.pdf"}]

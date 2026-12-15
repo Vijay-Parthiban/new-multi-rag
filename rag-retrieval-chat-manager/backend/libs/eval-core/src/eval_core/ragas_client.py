@@ -13,6 +13,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# RAGAS's legacy metrics report usage from a background thread unless this is set. The
+# collections API the rest of this module uses does not, so only the non-LLM pair would
+# start outbound telemetry from the worker.
+os.environ.setdefault("RAGAS_DO_NOT_TRACK", "True")
+
 EVAL_LABELS = frozenset({"correct", "partially_correct", "incorrect"})
 SKIP_PRECISION_RECALL_CATEGORIES = frozenset({"out_of_corpus", "unanswerable"})
 
@@ -126,9 +131,34 @@ def _score_value(result: object, *, metric_name: str) -> float | None:
         numeric = float(value)
     except (TypeError, ValueError):
         return None
-    if math.isnan(numeric):
+    if not math.isfinite(numeric):
         return None
     return numeric
+
+
+# A judge call that raised is not the same as a metric that does not apply: the first is a
+# failed measurement, the second is a row without the input. The block carries the first as
+# `__failed__`, and the runner turns it into a skip reason (`judge_timeout`, `judge_error`)
+# so the aggregate can count judge health instead of silently shrinking the metric set.
+FAILURES_KEY = "__failed__"
+
+
+def _failure_reason(result: object) -> str:
+    if isinstance(result, (TimeoutError, asyncio.TimeoutError)):
+        return "judge_timeout"
+    if "timeout" in type(result).__name__.lower():
+        return "judge_timeout"
+    return "judge_error"
+
+
+def _merge_failures(output: dict, jobs: list[tuple[str, Any]], results: list[Any]) -> None:
+    failed = {
+        name: _failure_reason(result)
+        for (name, _), result in zip(jobs, results)
+        if isinstance(result, BaseException)
+    }
+    if failed:
+        output[FAILURES_KEY] = failed
 
 
 def _should_skip_precision_recall(*, label: str | None, category: str | None) -> bool:
@@ -229,14 +259,17 @@ async def calculate_retrieval_ragas_async(
                 llm, question=question, reference=reference, contexts=contexts
             ),
         ),
-        (
-            "context_entity_recall",
-            ContextEntityRecall(llm=llm).ascore(
-                reference=reference,
-                retrieved_contexts=contexts,
-            ),
-        ),
     ]
+    if settings.ragas_context_entity_recall_enabled:
+        jobs.append(
+            (
+                "context_entity_recall",
+                ContextEntityRecall(llm=llm).ascore(
+                    reference=reference,
+                    retrieved_contexts=contexts,
+                ),
+            )
+        )
     if include_context_recall:
         jobs.append(
             (
@@ -258,6 +291,7 @@ async def calculate_retrieval_ragas_async(
         value = _score_value(result, metric_name=name)
         if value is not None:
             scores[name] = value
+    _merge_failures(scores, jobs, results)
     return scores
 
 
@@ -384,6 +418,7 @@ async def calculate_generation_ragas_async(
             # Older readers (and the page's allowlist) use `accuracy`.
             output["accuracy"] = value
         output[name] = value
+    _merge_failures(output, jobs, results)
     return output
 
 
@@ -470,6 +505,7 @@ async def calculate_triad_async(
         value = _score_value(result, metric_name=name)
         if value is not None:
             output[name] = value
+    _merge_failures(output, list(calls.items()), results)
     return output
 
 
@@ -492,6 +528,60 @@ def compute_triad_metrics(
     )
 
 
+async def calculate_nonllm_context_async(
+    *,
+    question: str,
+    contexts: list[str],
+    reference_contexts: list[str],
+) -> dict[str, float]:
+    """Context recall and precision from text overlap: no judge, no proxy.
+
+    The legacy RAGAS classes are used because their score is a pure function of the two
+    lists, so they run even when the judge is disabled. They need rapidfuzz, which
+    eval-core depends on.
+    """
+    if not contexts or not reference_contexts:
+        return {}
+    try:
+        from ragas import SingleTurnSample
+        from ragas.metrics import NonLLMContextPrecisionWithReference, NonLLMContextRecall
+
+        sample = SingleTurnSample(
+            user_input=question,
+            retrieved_contexts=contexts,
+            reference_contexts=reference_contexts,
+        )
+        recall, precision = await asyncio.gather(
+            NonLLMContextRecall().single_turn_ascore(sample),
+            NonLLMContextPrecisionWithReference().single_turn_ascore(sample),
+            return_exceptions=True,
+        )
+        # A metric that is undefined for this row (an empty denominator yields NaN) is
+        # absent, the same rule every other metric follows; a NaN in the row JSONB would
+        # also break the aggregate means.
+        scores = {
+            name: value
+            for name, value in (
+                ("nonllm_context_recall", _score_value(recall, metric_name="nonllm_context_recall")),
+                (
+                    "nonllm_context_precision",
+                    _score_value(precision, metric_name="nonllm_context_precision"),
+                ),
+            )
+            if value is not None
+        }
+        return scores
+    except Exception:
+        # The metric is absent, not zero: the aggregate averages only the rows that scored.
+        logger.warning("Non-LLM context metrics failed", exc_info=True)
+        return {
+            FAILURES_KEY: {
+                "nonllm_context_recall": "nonllm_error",
+                "nonllm_context_precision": "nonllm_error",
+            }
+        }
+
+
 async def calculate_row_metrics_async(
     settings: "Settings",
     *,
@@ -499,17 +589,20 @@ async def calculate_row_metrics_async(
     answer: str,
     contexts: list[str],
     reference: str,
+    reference_contexts: list[str] | None = None,
     label: str | None = None,
     category: str | None = None,
     ground_truth: str | None = None,
     judge_model: str | None = None,
-) -> tuple[dict[str, float | None], dict[str, float | None], dict[str, float | None]]:
-    """Every judge call a row needs, in one event loop.
+) -> tuple[
+    dict[str, float | None], dict[str, float | None], dict[str, float | None], dict[str, str]
+]:
+    """Every call a row needs, in one event loop.
 
-    The three groups are independent. Run together, a row waits on its slowest judge call
-    instead of on the sum of three waves, which is most of a row's wall time.
+    The four groups are independent. Run together, a row waits on its slowest judge call
+    instead of on the sum of three waves and the non-LLM pair.
     """
-    retrieval, generation, triad = await asyncio.gather(
+    retrieval, generation, triad, nonllm = await asyncio.gather(
         calculate_retrieval_ragas_async(
             settings,
             question=question,
@@ -535,12 +628,25 @@ async def calculate_row_metrics_async(
             contexts=contexts,
             judge_model=judge_model,
         ),
+        calculate_nonllm_context_async(
+            question=question,
+            contexts=contexts,
+            reference_contexts=reference_contexts or [],
+        ),
     )
-    return retrieval, generation, triad
+    # The non-LLM pair lands in the retrieval block: it scores the same two objects from
+    # the dataset side, with no judge in the loop. A judge call that raised is pulled out
+    # of every group and returned separately, so the caller can record it as a failed
+    # measurement instead of letting the metric simply vanish.
+    failures: dict[str, str] = {}
+    for group in (retrieval, generation, triad, nonllm):
+        failures.update(group.pop(FAILURES_KEY, None) or {})
+    retrieval = {**retrieval, **nonllm}
+    return retrieval, generation, triad, failures
 
 
 def compute_row_metrics(settings: "Settings", **kwargs: Any) -> tuple[
-    dict[str, float | None], dict[str, float | None], dict[str, float | None]
+    dict[str, float | None], dict[str, float | None], dict[str, float | None], dict[str, str]
 ]:
     return asyncio.run(calculate_row_metrics_async(settings, **kwargs))
 
@@ -576,6 +682,8 @@ async def calculate_eval_metrics_async(
             ground_truth=ground_truth,
         ),
     )
+    retrieval_scores.pop(FAILURES_KEY, None)
+    generation_scores.pop(FAILURES_KEY, None)
     if _should_skip_precision_recall(label=label, category=category):
         return generation_scores
     return {**retrieval_scores, **generation_scores}

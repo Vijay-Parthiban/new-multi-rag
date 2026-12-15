@@ -365,7 +365,13 @@ export default function EvalRunDetailPage() {
                       </div>
                       <div style={{ display: "flex", gap: "1.25rem", flexWrap: "wrap", fontSize: "0.7rem", color: "#64748b" }}>
                         <span>
-                          retrieval mrr {fmt(item.retrieval_metrics?.mrr)} · recall {fmt(item.retrieval_metrics?.recall)}
+                          retrieval mrr {fmt(item.retrieval_metrics?.mrr)} · MAP {fmt(item.retrieval_metrics?.map)}
+                        </span>
+                        <span>
+                          ctx precision {fmt(item.retrieval_metrics?.context_precision)} · ctx recall {fmt(item.retrieval_metrics?.context_recall)}
+                        </span>
+                        <span>
+                          non-LLM precision {fmt(item.retrieval_metrics?.nonllm_context_precision)} · non-LLM recall {fmt(item.retrieval_metrics?.nonllm_context_recall)}
                         </span>
                         <span>
                           rerank mrr {fmt(item.rerank_metrics?.mrr_after)} · delta {fmt(item.rerank_metrics?.mrr_delta)}

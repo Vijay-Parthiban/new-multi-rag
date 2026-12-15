@@ -1,6 +1,7 @@
 # Provenance — offline-eval-dataset-coverage-brief.md
 
-Produced 2026-12-01. Every claim traces to a code anchor or a public page below.
+Produced 2026-12-01, re-verified 2026-12-01 after the guard-evaluation merge. Every claim traces to
+a code anchor or a public page below.
 
 ## How the evidence was gathered
 
@@ -42,12 +43,33 @@ Produced 2026-12-01. Every claim traces to a code anchor or a public page below.
 | DeepEval goldens carry `context` and `expected_output`, not `actual_output`; synthetic data should be inspected | [W3] | web |
 | DeepEval multi-turn goldens do not generate turns | [W3] | web |
 
+## Re-verification (2026-12-01)
+
+| Run | Command | Result |
+|---|---|---|
+| Skip gates still present | `rg no_expected_sources\|no_reference\|no_contexts runner.py` | lines 187, 190, 193 |
+| `reference_context` still unread | `rg reference_context libs apps` | only `dataset_schema.py` plus one comment in `dataset_profiles.py` |
+| Synthetic gold is still one file key | `rg '"expected_sources"' synthesis.py` | lines 359 and 387, `[group.file_key]` |
+| Multi-turn still scores the final result only | `rg generated_turns\|_run_conversation runner.py` | replay at 75-81, score at 132, transcript stored at 49/252 |
+
+## Measured evidence (2026-12-01)
+
+| Claim | Evidence |
+|---|---|
+| A synthetic single-turn run scores retrieval | `evaluation_runs` row `1d078261-27a6-490c-a190-c0357013d310`, `aggregate_metrics.retrieval.mean_hit_at_1 = 1.0`, coverage counts 3 |
+| An uploaded CSV with no gold sources scores no retrieval metric | run on `Résumé manual set v1 · single-turn`: every retrieval key in `retrieval_metrics.skipped` reads `no_expected_sources`; the item's `expected_sources` is `[]` |
+| Uploaded multi-turn rows score no retrieval block | latest completed run on `Résumé manual set v1 · multi-turn` has no retrieval keys in its aggregate |
+| Coverage counts numeric keys per metric, so latency appears beside skipped metrics | `evaluation_repository.aggregate_run_metrics` collects keys with `isinstance(v, (int, float))` and counts them per key |
+| The non-LLM pair scores in a live run | `evaluation_runs` `ccd28989-1bea-4339-b092-fceb6da3d190`, `aggregate_metrics.retrieval.mean_nonllm_context_recall = 0.0`, `mean_nonllm_context_precision = 0.0`, `coverage.retrieval.nonllm_context_recall = 2`; both `evaluation_run_items` rows carry `nonllm_context_recall`/`nonllm_context_precision` and no `skipped` entry |
+| The zero is a retrieval miss, not a metric defect | the same two lists through `calculate_nonllm_context_async` score 0.0/0.0; replacing the retrieved list with the gold passages scores 1.0/1.0 |
+| The coverage endpoint reports the new field | `GET /evaluate/datasets/a888476c…/coverage` on the 2-row coverage-check set returns `rows_with_reference_contexts = 2`, `predicted.context_nonllm = full`, no warnings |
+
 ## Not verified by execution
 
 - No uploaded CSV with `source_doc_id` was run in this session. Its retrieval coverage is stated
   from `source_match.py` and `runner.py`, not from a fresh run.
-- No synthetic dataset version was regenerated here. The row shape is read from the writer that
-  produced the stored versions.
+- No synthetic dataset version was regenerated here. The synthetic evidence comes from runs
+  already stored in the deployment; the row shape is read from the writer that produced them.
 - The line anchors are from the working tree on 2026-12-01 and may move after edits.
 
 ## External sources

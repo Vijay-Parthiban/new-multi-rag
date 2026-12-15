@@ -241,3 +241,46 @@ def test_a_version_needs_a_config_for_every_kind_it_starts_with(client):
     )
     assert response.status_code == 422
     assert response.json()["detail"]["code"] == "MISSING_CONFIG"
+
+
+def test_regenerating_keeps_the_old_dataset_and_its_runs():
+    from rag_api.routes import synthetic_datasets as mod
+
+    version = SimpleNamespace(id=uuid4(), profile_id=uuid4(), version_no=7)
+    old = SimpleNamespace(
+        id=uuid4(),
+        kind="single_turn",
+        version_id=version.id,
+        name="Resume profile v7 · single",
+        description=None,
+        profile_id=None,
+        storage_bucket="bucket",
+        source_format="jsonl",
+    )
+    new = SimpleNamespace(id=uuid4(), version_id=None)
+    profile = SimpleNamespace(id=version.profile_id, name="Resume profile")
+    repo = MagicMock()
+    repo.get_profile.return_value = profile
+    eval_repo = MagicMock()
+    eval_repo.create_dataset.return_value = new
+
+    with patch(
+        "rag_db.repositories.evaluation_repository.EvaluationRepository",
+        return_value=eval_repo,
+    ):
+        result = mod._regenerate_dataset_slot(
+            db=MagicMock(),
+            repo=repo,
+            version=version,
+            dataset=old,
+            kind="single_turn",
+            settings=SimpleNamespace(),
+        )
+
+    assert result is new
+    assert old.version_id is None
+    assert new.version_id == version.id
+    kwargs = eval_repo.create_dataset.call_args.kwargs
+    assert kwargs["kind"] == "single_turn"
+    assert kwargs["name"].startswith("Resume profile v7 · single · regen ")
+    assert kwargs["storage_bucket"] == "bucket"

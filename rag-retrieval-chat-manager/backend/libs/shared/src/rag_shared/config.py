@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     retrieve_limit: int = 20
 
     reranker_enabled: bool = True
-    reranker_model: str = "nvidia-rerank"
+    reranker_model: str = "nvidia-nemotron-3.5-rerank-8b"
     rerank_top_k: int = 5
 
     # The score a passage must reach to survive the relevance grader that the
@@ -79,17 +79,25 @@ class Settings(BaseSettings):
     # nothing. 0.5 sits at the midpoint of the grader's 0 to 1 scale.
     relevance_threshold: float = 0.5
 
-    chat_model: str = "llama-3.3-70b-versatile"
+    chat_model: str = "cc-deepseek-v4-flash"
     vision_model: str = "groq-vision"
     fusion_model: str = "llama-3.3-70b-versatile"
     chat_max_tokens: int = 1024
     chat_temperature: float = 0.2
 
-    ragas_judge_model: str = "llama-3.3-70b-versatile"
+    ragas_judge_model: str = "cc-deepseek-v4-flash"
     # Rows an evaluation job scores at the same time. Each row issues its judge calls
-    # together, so this multiplies the load on the proxy; 3 fits a single GPU-free gateway.
-    eval_row_concurrency: int = 2
+    # together, so this multiplies the load on the proxy. Two rows in flight left the second
+    # waiting with no outbound socket on this deployment; one row at a time completes. Raise
+    # it only after the proxy is shown to hold concurrent judge prompts.
+    eval_row_concurrency: int = 1
     ragas_enabled: bool = True
+    # ContextEntityRecall is the slowest judge metric: one call per row, with a long
+    # entity list, and a reasoning judge can spend the whole 16k budget and still
+    # truncate. It cost ~200 s per row here and failed. Off by default; the deterministic
+    # non-LLM recall (when the dataset carries reference contexts) and the LLM context
+    # precision/recall still cover the same ground.
+    ragas_context_entity_recall_enabled: bool = False
     chat_metrics_async: bool = True
 
     eval_worker_concurrency: int = 2
@@ -119,6 +127,8 @@ class Settings(BaseSettings):
     otel_service_name: str = "rag-platform"
     otel_exporter_otlp_endpoint: str = "http://otel:4318"
     otel_console_export: bool = False
+    otel_metrics_enabled: bool = True
+    otel_logs_enabled: bool = True
 
 
 @lru_cache

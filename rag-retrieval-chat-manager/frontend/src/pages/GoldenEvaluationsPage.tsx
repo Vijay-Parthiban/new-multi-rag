@@ -11,8 +11,10 @@ import {
   EvalPipelineDefaults,
   EvalRunItemRow,
   EvalRunResponse,
+  DatasetCoveragePreview,
   GuardrailsConfig,
   RunDiagnosis,
+  getDatasetCoverage,
   getEvalPipelineDefaults,
   getEvaluationRun,
   getAssistant,
@@ -61,6 +63,8 @@ type Agg = {
   reranker?: Record<string, number>;
   generation?: Record<string, number>;
   coverage?: Record<string, Record<string, number>>;
+  judge_failures?: number;
+  judge_error_rate?: number | null;
   categories?: Record<
     string,
     {
@@ -231,7 +235,14 @@ function OverallKpis({ agg, baseline }: { agg: Agg; baseline?: Agg | null }) {
   const [showChart, setShowChart] = useState(false);
 
   const stageMetrics: Record<string, number> | undefined = agg[stage];
-  const entries = Object.entries(stageMetrics || {}).filter(([, v]) => typeof v === "number");
+  // The standard error and interval ride beside their mean; they are not metrics of their
+  // own and would otherwise render as extra cards. BLEU/ROUGE/chrF stay in the stored block
+  // and the run detail, but they are string-overlap proxies, not headline quality.
+  const AUXILIARY = /^(stderr_|ci95_low_|ci95_high_)/;
+  const NOISE = /^mean_(bleu|rouge|chrf)$/;
+  const entries = Object.entries(stageMetrics || {}).filter(
+    ([k, v]) => typeof v === "number" && !AUXILIARY.test(k) && !NOISE.test(k),
+  );
   // The reasons a metric could not score are stored beside the numbers.
   const skips =
     ((stageMetrics as unknown as { skipped?: Record<string, string> } | undefined)?.skipped) ?? {};
@@ -247,6 +258,14 @@ function OverallKpis({ agg, baseline }: { agg: Agg; baseline?: Agg | null }) {
     <div className="panel" style={{ marginBottom: "1rem" }}>
       <div className="panel-header" style={{ flexWrap: "wrap", gap: "0.5rem" }}>
         <h3 className="panel-title">Overall KPIs</h3>
+        {typeof agg.judge_failures === "number" && agg.judge_failures > 0 && (
+          <span className="muted" style={{ fontSize: "0.72rem" }}>
+            {agg.judge_failures} judge failure{agg.judge_failures === 1 ? "" : "s"}
+            {typeof agg.judge_error_rate === "number"
+              ? ` · ${(agg.judge_error_rate * 100).toFixed(0)}% of judge metrics`
+              : ""}
+          </span>
+        )}
         <div style={{ display: "flex", gap: "0.4rem" }}>
           {STAGES.map(s => (
             <button
@@ -298,6 +317,13 @@ function OverallKpis({ agg, baseline }: { agg: Agg; baseline?: Agg | null }) {
                   {count !== undefined ? ` · ${count} rows` : ""}
                 </span>
                 <span className="mono" style={{ fontSize: "1.1rem", fontWeight: 700 }}>{formatMetric(v)}</span>
+                {typeof stageMetrics?.[`ci95_low_${short}`] === "number" &&
+                  typeof stageMetrics?.[`ci95_high_${short}`] === "number" && (
+                    <span className="mono muted" style={{ fontSize: "0.7rem" }}>
+                      95% CI {formatMetric(stageMetrics[`ci95_low_${short}`])}–
+                      {formatMetric(stageMetrics[`ci95_high_${short}`])}
+                    </span>
+                  )}
                 {delta !== null && (
                   <span
                     className="mono"
@@ -672,6 +698,9 @@ export default function GoldenEvaluationsPage() {
   const [memoryEnabled, setMemoryEnabled] = useState<boolean | null>(null);
   const [memoryTtl, setMemoryTtl] = useState<number | null>(null);
   const [memoryReason, setMemoryReason] = useState<string | null>(null);
+  // What the chosen dataset can score. Fetched when the dataset changes, so a row that
+  // cannot score a stage is visible before the run spends minutes on it.
+  const [coverage, setCoverage] = useState<DatasetCoveragePreview | null>(null);
 
   const selectedPipeline = useMemo(
     () => pipelines.find((p) => p.id === pipelineId) || null,
@@ -698,6 +727,24 @@ export default function GoldenEvaluationsPage() {
   const chosenDataset = datasetsByKind[kind][0] ?? null;
   const selectedDatasetId = chosenDataset?.dataset_id ?? null;
   const selectedDatasetCount = chosenDataset?.row_count ?? 0;
+
+  useEffect(() => {
+    if (!selectedDatasetId) {
+      setCoverage(null);
+      return;
+    }
+    let cancelled = false;
+    void getDatasetCoverage(selectedDatasetId)
+      .then((next) => {
+        if (!cancelled) setCoverage(next);
+      })
+      .catch(() => {
+        if (!cancelled) setCoverage(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDatasetId]);
 
   // The field starts at 3 for every profile and keeps whatever the user types. A set
   // smaller than the request is scored whole; the copy and the button say how many rows the
@@ -1176,6 +1223,26 @@ export default function GoldenEvaluationsPage() {
                 );
               })}
             </div>
+
+            {coverage && (
+              <div data-testid="dataset-coverage" style={{ display: "grid", gap: "0.4rem" }}>
+                <span className="muted" style={{ fontSize: "0.72rem", lineHeight: 1.5 }}>
+                  Coverage · {coverage.rows_with_expected_sources}/{coverage.items_total}{" "}
+                  sources · {coverage.rows_with_reference_contexts}/{coverage.items_total}{" "}
+                  reference contexts · {coverage.rows_with_ground_truth}/{coverage.items_total}{" "}
+                  answers
+                </span>
+                {coverage.warnings.map((warning) => (
+                  <div
+                    key={warning}
+                    className="alert alert-warn"
+                    style={{ fontSize: "0.75rem", lineHeight: 1.5, margin: 0 }}
+                  >
+                    {warning}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 

@@ -59,3 +59,6 @@ Thumbs.db
 sanguine-robot-*.json
 sa.json
 **/sa.json
+
+# Grafana Cloud credentials (OTLP gateway)
+.env.grafana

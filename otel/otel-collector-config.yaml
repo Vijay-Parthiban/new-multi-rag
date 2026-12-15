@@ -1,10 +1,11 @@
-# OpenTelemetry Collector — fans every span out to Phoenix and Langfuse, and every chat turn to rag-api.
+# OpenTelemetry Collector — fans every span out to Phoenix, Langfuse and Grafana Cloud, and every
+# chat turn to rag-api.
 #
 # Credentials live in otel/.env, which is gitignored. Copy otel/.env.example and fill it in.
 #
-# Three exporters are active: Phoenix, Langfuse, and rag-api (Dataset Feedback). All take OTLP over
-# HTTP. OTLP/HTTP is not optional for Phoenix or Langfuse here: Langfuse does not accept gRPC at
-# all, and Phoenix Cloud is reached over HTTP on /v1/traces.
+# Four exporters are active: Phoenix, Langfuse, Grafana Cloud, and rag-api (Dataset Feedback).
+# All take OTLP over HTTP. OTLP/HTTP is not optional for Phoenix or Langfuse here: Langfuse does
+# not accept gRPC at all, and Phoenix Cloud is reached over HTTP on /v1/traces.
 #
 # Adding a platform means adding one exporter and naming it in the traces pipeline below.
 # Arize AX and Grafana Cloud are kept as worked examples further down.
@@ -39,6 +40,29 @@ processors:
       - key: service.namespace
         value: ${env:OTEL_SERVICE_NAMESPACE}
         action: upsert
+
+  # Prompt and answer text must not leave for Grafana. Phoenix and Langfuse keep the full
+  # span (they are the trace-inspection tools); the Grafana pipeline runs this processor
+  # first, so a dashboard or an Explore query can see latency and metadata but not content.
+  # `attributes` is a core processor; `transform` is contrib-only and is not in this image.
+  attributes/redact:
+    actions:
+      - key: input.value
+        action: delete
+      - key: output.value
+        action: delete
+      - key: langfuse.trace.input
+        action: delete
+      - key: langfuse.trace.output
+        action: delete
+      - key: langfuse.observation.input
+        action: delete
+      - key: langfuse.observation.output
+        action: delete
+      - key: openinference.span.kind
+        action: delete
+      - key: rag.session.transcript
+        action: delete
 
   # Keeps only the two turn spans for the feedback pipeline. rag-api ignores any other
   # span anyway, so removing this processor is safe if a collector build lacks `filter`.
@@ -134,16 +158,20 @@ exporters:
   #   retry_on_failure:
   #     enabled: true
   #
-  # Grafana Cloud takes metrics and logs as well as traces, which is why the metrics and logs
-  # pipelines below exist at all. Phoenix and Langfuse accept traces only.
-  #
-  # otlp_http/grafana:
-  #   endpoint: ${env:GRAFANA_OTLP_ENDPOINT}
-  #   headers:
-  #     Authorization: ${env:GRAFANA_AUTH_HEADER}
-  #   timeout: 30s
-  #   retry_on_failure:
-  #     enabled: true
+  # Grafana Cloud takes traces, metrics and logs. The app emits all three: traces go
+  # through traces/grafana (redacted), metrics through metrics, logs through logs.
+  # One exporter serves all three signals: the base /otlp endpoint receives
+  # /v1/traces, /v1/metrics and /v1/logs; the exporter appends the signal path itself.
+  otlp_http/grafana:
+    endpoint: ${env:GRAFANA_OTLP_ENDPOINT}
+    headers:
+      Authorization: ${env:GRAFANA_AUTH_HEADER}
+    timeout: 30s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 300s
 
 service:
   telemetry:
@@ -151,12 +179,19 @@ service:
       level: ${env:OTEL_LOG_LEVEL}
 
   pipelines:
-    # One pipeline, two exporters. Each exporter receives its own copy of the span, so
-    # neither backend can affect what the other sees.
+    # One pipeline, three exporters. Each exporter receives its own copy of the span, so
+    # neither backend can affect what the other sees. Grafana is not here: it gets a
+    # redacted copy from traces/grafana below.
     traces:
       receivers: [otlp]
       processors: [memory_limiter, resource, batch]
       exporters: [debug, otlp_http/phoenix, otlp_http/langfuse]
+
+    # The Grafana copy: same spans, prompt and answer text removed.
+    traces/grafana:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, attributes/redact, batch]
+      exporters: [otlp_http/grafana]
 
     # Dataset Feedback. A separate pipeline because `filter` is per pipeline, and Phoenix
     # and Langfuse must keep every span.
@@ -165,14 +200,14 @@ service:
       processors: [memory_limiter, filter/rag_turns, batch]
       exporters: [otlp_http/feedback]
 
-    # Declared so a stray metrics or logs export does not fail the collector outright.
-    # Neither Phoenix nor Langfuse accepts them, so they currently go to the debug exporter.
+    # The app emits OTLP metrics (chat/stage latency, tokens, guardrail blocks, eval runs).
+    # Phoenix and Langfuse do not accept metrics; Grafana does.
     metrics:
       receivers: [otlp]
       processors: [memory_limiter, resource, batch]
-      exporters: [debug]
+      exporters: [debug, otlp_http/grafana]
 
     logs:
       receivers: [otlp]
       processors: [memory_limiter, resource, batch]
-      exporters: [debug]
+      exporters: [debug, otlp_http/grafana]

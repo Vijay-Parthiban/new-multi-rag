@@ -12,6 +12,7 @@ from rag_db.repositories.chat_repository import ChatRepository
 from rag_db.repositories.evaluation_repository import EvaluationRepository
 from rag_db.services.database import get_session_factory
 from rag_shared.config import get_settings
+from rag_shared.metrics import record_eval_row, record_eval_run, record_judge_failures
 from rag_shared.types import KpStores, SearchMode
 
 logger = logging.getLogger(__name__)
@@ -141,11 +142,22 @@ def _sample(items: list[dict], size: object, seed: object) -> list[dict]:
     return random.Random(seed if isinstance(seed, int) else None).sample(items, size)
 
 
+def _judge_failures(result) -> dict[str, str]:
+    """The judge calls that raised, by metric, from a scored row's stage blocks."""
+    failures: dict[str, str] = {}
+    for block in (result.retrieval_metrics, result.rerank_metrics, result.generation_metrics):
+        for metric, reason in ((block or {}).get("skipped") or {}).items():
+            if str(reason).startswith("judge_"):
+                failures[str(metric)] = str(reason)
+    return failures
+
+
 def run_evaluation(run_id: str) -> None:
     settings = get_settings()
     session_factory = get_session_factory(settings)
     run_uuid = uuid.UUID(run_id)
     evaluator = GoldenItemEvaluator(settings)
+    run_started = time.monotonic()
 
     with session_factory() as db:
         eval_repo = EvaluationRepository(db)
@@ -215,6 +227,7 @@ def run_evaluation(run_id: str) -> None:
                 "question": item.question,
                 "ground_truth_answer": item.ground_truth_answer or "",
                 "expected_sources": item.expected_sources or [],
+                "reference_contexts": item.reference_contexts or [],
                 "turns": item.turns or None,
                 "metadata": item.metadata_ or {},
             }
@@ -254,6 +267,7 @@ def run_evaluation(run_id: str) -> None:
                 question=item["question"],
                 ground_truth_answer=item["ground_truth_answer"],
                 expected_sources=item["expected_sources"],
+                reference_contexts=item["reference_contexts"],
                 label=item["metadata"].get("label"),
                 category=item["metadata"].get("category"),
                 turns=item["turns"],
@@ -323,6 +337,11 @@ def run_evaluation(run_id: str) -> None:
                     progress["items_failed"],
                     time.monotonic() - item_started,
                 )
+                record_eval_row(
+                    duration_s=time.monotonic() - item_started,
+                    strategy=getattr(config.strategy, "value", config.strategy),
+                )
+                record_judge_failures(_judge_failures(result))
         except Exception as exc:
             logger.exception("Eval item failed run=%s query %d/%d", run_uuid, index, total_items)
             if run_item_id:
@@ -357,6 +376,12 @@ def run_evaluation(run_id: str) -> None:
             aggregate = eval_repo.aggregate_run_metrics(run_uuid)
             eval_repo.mark_run_completed(run_uuid, aggregate)
             db.commit()
+            progress = eval_repo.get_run_progress(run_uuid)
+            record_eval_run(
+                duration_s=time.monotonic() - run_started,
+                rows=total_items,
+                failed_rows=int(progress.get("items_failed", 0) or 0),
+            )
             logger.info("Evaluation run=%s finished aggregate_keys=%d", run_uuid, len(aggregate))
     except Exception as exc:
         with session_factory() as db:
@@ -553,6 +578,7 @@ def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:
                         "question": item.question,
                         "ground_truth_answer": item.ground_truth_answer,
                         "expected_sources": item.expected_sources or [],
+                        "reference_contexts": item.reference_contexts or [],
                         "turns": item.turns,
                         "metadata": item.metadata_ or {},
                     }

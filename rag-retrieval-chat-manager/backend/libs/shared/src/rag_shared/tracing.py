@@ -308,6 +308,9 @@ def _apply_turn_attributes(
     if session_id:
         set_span_attr(span, "langfuse.session.id", session_id)
         set_span_attr(span, "session.id", session_id)
+        # The GenAI convention for grouping calls: what Grafana's AI Observability uses
+        # to stitch a conversation.
+        set_span_attr(span, "gen_ai.conversation.id", session_id)
     if message_id:
         set_span_attr(span, "langfuse.observation.metadata.message_id", message_id)
         set_span_attr(span, "rag.message_id", message_id)

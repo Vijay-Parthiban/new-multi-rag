@@ -1103,6 +1103,22 @@ export async function listGoldenDatasets(limit = 50): Promise<GoldenDatasetSumma
   return res.items || [];
 }
 
+/** What a dataset's rows can score, before a run starts. */
+export interface DatasetCoveragePreview {
+  dataset_id: string;
+  items_total: number;
+  rows_with_ground_truth: number;
+  rows_with_expected_sources: number;
+  rows_with_reference_contexts: number;
+  rows_with_turns: number;
+  predicted: Record<string, "full" | "partial" | "none">;
+  warnings: string[];
+}
+
+export async function getDatasetCoverage(datasetId: string): Promise<DatasetCoveragePreview> {
+  return ragFetch<DatasetCoveragePreview>(`/evaluate/datasets/${datasetId}/coverage`);
+}
+
 // ── Dataset profile, preview, and row edit ─────────────────────────────────
 
 export type DatasetKind = "single_turn" | "multi_turn";
@@ -1123,6 +1139,8 @@ export interface DatasetPreviewItem {
   question: string;
   ground_truth_answer: string | null;
   expected_sources: unknown[];
+  /** The gold passages a run scores without a judge. */
+  reference_contexts: string[];
   turns: { role: string; content: string }[] | null;
   metadata: Record<string, unknown>;
 }
@@ -1157,6 +1175,7 @@ export interface DatasetItemUpdate {
   question?: string;
   ground_truth_answer?: string | null;
   expected_sources?: string[];
+  reference_contexts?: string[] | null;
   turns?: { role: string; content: string }[] | null;
   question_type?: string | null;
   expected_behavior?: "answer_from_corpus" | "refuse_or_abstain";

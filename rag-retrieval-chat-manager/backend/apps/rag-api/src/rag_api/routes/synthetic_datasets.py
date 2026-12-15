@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 import httpx
@@ -249,6 +249,38 @@ def _vector_collection(product: dict) -> tuple[str, str]:
 
 def _dataset_name(profile, version_no: int, kind: str) -> str:
     return f"{profile.name} v{version_no} · {KIND_WORD[kind]}"
+
+
+def _regenerated_dataset_name(profile, version_no: int, kind: str) -> str:
+    """A fresh slot for a regeneration, leaving the previous dataset and its runs intact."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    return f"{_dataset_name(profile, version_no, kind)} · regen {stamp}"
+
+
+def _regenerate_dataset_slot(*, db, repo, version, dataset, kind: str, settings):
+    """Create the replacement dataset and release the old slot.
+
+    Copy-on-write: the previous dataset keeps every row and every evaluation run that
+    scored them. Only the version link moves, so a regenerate on a dataset with run
+    history cannot hit the run-item foreign key or silently discard that history.
+    """
+    from rag_db.repositories.evaluation_repository import EvaluationRepository
+
+    profile = repo.get_profile(version.profile_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail="Synthetic profile not found.")
+    regenerated = EvaluationRepository(db).create_dataset(
+        name=_regenerated_dataset_name(profile, version.version_no, kind),
+        description=dataset.description,
+        kind=kind,
+        profile_id=dataset.profile_id,
+        storage_bucket=dataset.storage_bucket or resolve_bucket(settings),
+        source_format=dataset.source_format or "jsonl",
+        row_count=0,
+    )
+    regenerated.version_id = version.id
+    dataset.version_id = None
+    return regenerated
 
 
 def _profile_to_read(repo, profile) -> ProfileRead:
@@ -690,7 +722,7 @@ async def regenerate_version_dataset(
     kind: DatasetKind,
     body: DatasetUpdate | None = Body(default=None),
 ) -> VersionRead:
-    """Replace this dataset's rows with a fresh run, optionally with a new configuration."""
+    """Generate a fresh dataset for this version slot, leaving the old one and its runs intact."""
     from rag_db.repositories.synthetic_dataset_repository import SyntheticDatasetRepository
 
     settings = _settings(request)
@@ -704,6 +736,10 @@ async def regenerate_version_dataset(
         dataset = _dataset_of(repo, version_id, kind)
         if not dataset:
             raise _error(404, "DATASET_NOT_FOUND", "This version has no such dataset.")
+
+        _regenerate_dataset_slot(
+            db=db, repo=repo, version=version, dataset=dataset, kind=kind, settings=settings
+        )
 
         config = dict(version.config or {})
         if body is not None:

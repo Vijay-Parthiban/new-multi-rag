@@ -21,6 +21,7 @@ from rag_db.services.database import get_session_factory
 from rag_shared.chunk_utils import is_image_chunk, passage_text_for_chunk
 from rag_shared.config import Settings, get_settings
 from rag_shared.guardrails_client import check_blocked, run_guardrails_phase, template_guardrails
+from rag_shared.metrics import record_chat, record_guardrail_block
 from rag_shared.tracing import TRACE_MODE_HEADER, normalize_trace_mode, turn_tags
 from rag_shared.types import RerankedChunk
 
@@ -510,6 +511,9 @@ def _run_guardrails(
         )
         db.commit()
 
+    if is_blocked:
+        record_guardrail_block(phase=phase, guard=blocking_guard)
+
     if span:
         if config_id and cfg:
             set_span_attr(span, "guardrails.config_id", str(config_id))
@@ -752,6 +756,14 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
             elif fixed:
                 # A repair rail masked the answer, so the user reads the repaired text.
                 answer = fixed
+
+        record_chat(
+            latency_ms=latency_ms,
+            chunks=len(result.reranked_chunks),
+            retrieval_mode=config.retrieval_mode.value,
+            rerank_enabled=config.rerank_enabled,
+            trace_mode=trace_mode,
+        )
 
         set_span_attr(span, "langfuse.trace.output", answer)
         set_span_attr(span, "langfuse.observation.output", answer)
@@ -1020,6 +1032,14 @@ async def chat_stream(request: Request, body: ChatRequest):
                         # A repair rail masked the answer. The tokens already streamed, so the
                         # persisted answer and the final frames carry the repaired text.
                         answer = out_fixed
+
+                record_chat(
+                    latency_ms=latency_ms,
+                    chunks=len(reranked_chunks),
+                    retrieval_mode=config.retrieval_mode.value,
+                    rerank_enabled=config.rerank_enabled,
+                    trace_mode=trace_mode,
+                )
 
                 set_span_attr(span, "langfuse.trace.output", answer)
                 set_span_attr(span, "langfuse.observation.output", answer)

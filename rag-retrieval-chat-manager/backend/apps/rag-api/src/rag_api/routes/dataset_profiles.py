@@ -90,6 +90,9 @@ class DatasetItemPreview(BaseModel):
     question: str
     ground_truth_answer: str | None = None
     expected_sources: list[Any] = Field(default_factory=list)
+    # The gold passages scored without a judge. The row's metadata mirror is kept in step
+    # for older readers, but this column is the value a run uses.
+    reference_contexts: list[str] = Field(default_factory=list)
     turns: list[Any] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -100,6 +103,7 @@ class DatasetItemUpdate(BaseModel):
     question: str | None = None
     ground_truth_answer: str | None = None
     expected_sources: list[Any] | None = None
+    reference_contexts: list[str] | None = None
     turns: list[Any] | None = None
     question_type: str | None = None
     expected_behavior: Literal["answer_from_corpus", "refuse_or_abstain"] | None = None
@@ -233,6 +237,7 @@ def _item_preview(item) -> DatasetItemPreview:
         question=item.question,
         ground_truth_answer=item.ground_truth_answer,
         expected_sources=item.expected_sources or [],
+        reference_contexts=item.reference_contexts or [],
         turns=item.turns,
         metadata=item.metadata_ or {},
     )
@@ -256,6 +261,7 @@ async def store_snapshot(
             "question": i.question,
             "ground_truth_answer": i.ground_truth_answer,
             "expected_sources": i.expected_sources or [],
+            "reference_contexts": i.reference_contexts or [],
             "turns": i.turns,
             "metadata": i.metadata_ or {},
         }
@@ -522,6 +528,7 @@ async def upload_dataset(
                     question=item.question,
                     ground_truth_answer=item.ground_truth_answer,
                     expected_sources=item.expected_sources,
+                    reference_contexts=item.reference_contexts,
                     turns=(
                         [turn.model_dump() for turn in item.turns] if item.turns else None
                     ),
@@ -604,11 +611,21 @@ async def update_dataset_item(
             if "ground_truth_answer" in sent
             else item.ground_truth_answer
         )
-        sources = (
-            body.expected_sources
-            if "expected_sources" in sent
-            else (item.expected_sources or [])
+        sources = _sources(
+            body.expected_sources if "expected_sources" in sent else (item.expected_sources or [])
         )
+        # The validator form sends bare names. A page the trace supplied must survive that
+        # round trip: dropping it silently loosens what the row requires.
+        known_pages = {
+            Path(str(entry.get("name") or "")).name: entry.get("page")
+            for entry in (item.expected_sources or [])
+            if isinstance(entry, dict) and entry.get("page") is not None
+        }
+        for entry in sources:
+            if entry.get("page") is None:
+                page = known_pages.get(Path(entry["name"]).name)
+                if page is not None:
+                    entry["page"] = page
         turns = body.turns if "turns" in sent else item.turns
 
         metadata = dict(item.metadata_ or {})
@@ -628,9 +645,23 @@ async def update_dataset_item(
                     metadata.pop(key, None)
                 else:
                     metadata[key] = value
+        # The column is the value a run reads. The page still sends a gold passage as
+        # `metadata.reference_context`, so an edit there rewrites the column too.
+        contexts = list(item.reference_contexts or [])
+        if "reference_contexts" in sent:
+            contexts = body.reference_contexts or []
+        elif "metadata" in sent and body.metadata is not None and (
+            "reference_context" in body.metadata or "reference_contexts" in body.metadata
+        ):
+            contexts = (
+                body.metadata.get("reference_contexts")
+                or body.metadata.get("reference_context")
+                or []
+            )
         # An abstain row has no reference to score against, so it holds neither.
         if metadata.get("expected_behavior") == "refuse_or_abstain":
             answer, sources = None, []
+            contexts = []
             # An abstain row aims at no answer, so no per-turn answers remain.
             metadata.pop("expected_turns", None)
 
@@ -662,7 +693,8 @@ async def update_dataset_item(
                 {
                     "question": question,
                     "ground_truth_answer": answer,
-                    "expected_sources": _sources(sources),
+                    "expected_sources": sources,
+                    "reference_contexts": contexts,
                     "turns": turns,
                     "metadata": metadata,
                 }
@@ -675,6 +707,11 @@ async def update_dataset_item(
         item.question = payload.question
         item.ground_truth_answer = payload.ground_truth_answer
         item.expected_sources = payload.expected_sources
+        item.reference_contexts = payload.reference_contexts
+        if payload.reference_contexts:
+            payload.metadata["reference_context"] = "\n\n".join(payload.reference_contexts)
+        else:
+            payload.metadata.pop("reference_context", None)
         # The row keeps the user turns; the answers it aims at live in
         # `metadata.expected_turns`, which the payload filled from the assistant turns.
         user_turns = [turn.model_dump() for turn in (payload.turns or []) if turn.role == "user"]

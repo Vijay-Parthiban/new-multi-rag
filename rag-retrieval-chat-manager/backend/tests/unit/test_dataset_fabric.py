@@ -199,6 +199,7 @@ def _snapshot_fakes(filename="resume.csv", bucket="source-kp", key="datasets/x/s
             question="q1",
             ground_truth_answer="a1",
             expected_sources=[{"name": "n.pdf"}],
+            reference_contexts=[],
             turns=None,
             metadata_={"question_type": "single_hop"},
             created_at=None,
@@ -260,7 +261,7 @@ def test_store_snapshot_rolls_back_when_minio_refuses():
 # ── Preview and row editing ────────────────────────────────────────────────
 
 
-def _row(question="q1", answer="a1", sources=None, turns=None, metadata=None):
+def _row(question="q1", answer="a1", sources=None, contexts=None, turns=None, metadata=None):
     from types import SimpleNamespace
 
     return SimpleNamespace(
@@ -269,6 +270,7 @@ def _row(question="q1", answer="a1", sources=None, turns=None, metadata=None):
         question=question,
         ground_truth_answer=answer,
         expected_sources=sources if sources is not None else [{"name": "a.pdf"}],
+        reference_contexts=contexts if contexts is not None else [],
         turns=turns,
         metadata_=metadata or {},
     )
@@ -371,6 +373,26 @@ def test_edit_writes_the_other_row_fields(client):
     assert row.metadata_["difficulty"] == "hard"
     assert "notes" not in row.metadata_
     assert row.metadata_["reference_context"] == "ctx"
+    # The page edits the gold passage as a metadata column; the scored field follows it.
+    assert row.reference_contexts == ["ctx"]
+
+
+def test_an_edit_that_does_not_touch_the_contexts_keeps_them(client):
+    response, row, _ = _edit(
+        client, item=_row(contexts=["old passage"]), body={"question": "new"}
+    )
+    assert response.status_code == 200, response.text
+    assert row.reference_contexts == ["old passage"]
+
+
+def test_an_edit_keeps_the_page_the_trace_gave_a_source(client):
+    response, row, _ = _edit(
+        client,
+        item=_row(sources=[{"name": "a.pdf", "page": 3}]),
+        body={"expected_sources": ["a.pdf"]},
+    )
+    assert response.status_code == 200, response.text
+    assert row.expected_sources == [{"name": "a.pdf", "page": 3}]
 
 
 def test_turns_on_a_single_turn_row_are_refused(client):

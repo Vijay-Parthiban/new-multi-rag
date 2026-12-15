@@ -7,6 +7,8 @@ from collections.abc import Iterator
 from openai import OpenAI
 from rag_shared.chunk_utils import image_data_uri, split_chunks
 from rag_shared.config import Settings
+from rag_shared.genai import llm_span
+from rag_shared.metrics import record_genai_tokens, record_llm_error
 from rag_shared.types import RerankedChunk
 
 from generation_core.prompt_builder import (
@@ -127,28 +129,54 @@ class Generator:
         history: list[dict[str, str]] | None = None,
     ) -> str:
         messages = build_rag_prompt(query, chunks, system_prompt=system_prompt, history=history)
-        response = self._client.chat.completions.create(
-            model=model or self._settings.chat_model,
-            messages=messages,
-            **self._sampling(
-                max_tokens=max_tokens, temperature=temperature, top_p=top_p, top_k=top_k
-            ),
-        )
-        choice = response.choices[0]
-        content = choice.message.content or ""
-        if not content:
-            # A reasoning model that spends the whole budget on thinking returns an empty
-            # string, which the caller cannot tell apart from "no passages were relevant".
-            # Name it in the log so the budget, not retrieval, is the thing that gets fixed.
-            usage = getattr(response, "usage", None)
-            details = getattr(usage, "completion_tokens_details", None)
-            logger.warning(
-                "empty completion model=%s finish_reason=%s max_tokens=%s reasoning_tokens=%s",
-                model or self._settings.chat_model,
-                choice.finish_reason,
-                max_tokens,
-                getattr(details, "reasoning_tokens", None),
+        model_name = model or self._settings.chat_model
+        # One CLIENT span per completion, on the OTel GenAI conventions, so Grafana's AI
+        # Observability panels show model, tokens and latency per call.
+        with llm_span(
+            model=model_name, base_url=self._settings.litellm_base_url
+        ) as span:
+            response = self._client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+                **self._sampling(
+                    max_tokens=max_tokens, temperature=temperature, top_p=top_p, top_k=top_k
+                ),
             )
+            choice = response.choices[0]
+            content = choice.message.content or ""
+            usage = getattr(response, "usage", None)
+            response_model = getattr(response, "model", None)
+            if response_model:
+                span.set_attribute("gen_ai.response.model", response_model)
+            if getattr(choice, "finish_reason", None):
+                span.set_attribute("gen_ai.response.finish_reasons", [choice.finish_reason])
+            input_tokens = getattr(usage, "prompt_tokens", None)
+            output_tokens = getattr(usage, "completion_tokens", None)
+            details = getattr(usage, "completion_tokens_details", None)
+            reasoning_tokens = getattr(details, "reasoning_tokens", None)
+            if isinstance(input_tokens, int):
+                span.set_attribute("gen_ai.usage.input_tokens", input_tokens)
+            if isinstance(output_tokens, int):
+                span.set_attribute("gen_ai.usage.output_tokens", output_tokens)
+            if isinstance(reasoning_tokens, int):
+                span.set_attribute("gen_ai.usage.reasoning.output_tokens", reasoning_tokens)
+            record_genai_tokens(
+                model=model_name,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+            if not content:
+                # A reasoning model that spends the whole budget on thinking returns an empty
+                # string, which the caller cannot tell apart from "no passages were relevant".
+                # Name it in the log so the budget, not retrieval, is the thing that gets fixed.
+                record_llm_error(model=model_name, kind="empty_completion")
+                logger.warning(
+                    "empty completion model=%s finish_reason=%s max_tokens=%s reasoning_tokens=%s",
+                    model_name,
+                    choice.finish_reason,
+                    max_tokens,
+                    reasoning_tokens,
+                )
         return content
 
     def _generate_vision(

@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 from eval_core.dataset_schema import GoldenDatasetItemPayload
@@ -198,6 +199,40 @@ def build_item(kind: str, turns: list, row: FeedbackRow, added_at: datetime) -> 
 # ── Helpers ────────────────────────────────────────────────────────────────
 
 
+def _trace_contexts(
+    db, message_id: uuid.UUID | None, *, limit: int = 20
+) -> tuple[list[str], dict[str, int]]:
+    """The graded turn's retrieved passages, and the page each source came from."""
+    if not message_id:
+        return [], {}
+    from rag_db.repositories.chat_repository import ChatRepository
+
+    trace = ChatRepository(db).get_trace_for_message(message_id)
+    if trace is None:
+        return [], {}
+    contexts: list[str] = []
+    pages: dict[str, int] = {}
+    for chunk in trace.reranked_chunks or []:
+        text = str(chunk.get("content") or "").strip()
+        if text and len(contexts) < limit:
+            contexts.append(text)
+        locator = str(chunk.get("source_locator") or "").strip()
+        page = (chunk.get("metadata") or {}).get("page_index")
+        if locator and isinstance(page, int):
+            pages.setdefault(Path(locator).name, page + 1)
+    return contexts, pages
+
+
+def _enrich_with_trace(db, item: dict[str, Any], graded) -> None:
+    """Give the row the passages it was answered from, and each source its page."""
+    contexts, pages = _trace_contexts(db, graded.message_id)
+    item["reference_contexts"] = contexts
+    for source in item["expected_sources"]:
+        page = pages.get(Path(str(source["name"])).name)
+        if page is not None:
+            source["page"] = page
+
+
 def _profile(db, repo, profile_id: uuid.UUID):
     profile = repo.get_profile(profile_id)
     if not profile:
@@ -369,10 +404,13 @@ async def append_rows(
                 skipped.append(SkippedRow(session_id=row.session_id, reason="already_added"))
                 continue
             try:
-                items.append(build_item(kind, turns, row, added_at))
+                item = build_item(kind, turns, row, added_at)
             except RowRejected as exc:
                 skipped.append(SkippedRow(session_id=row.session_id, reason=exc.reason, detail=exc.detail))
                 continue
+            graded = turns[0] if kind == "single_turn" else turns[(row.graded_turn or len(turns)) - 1]
+            _enrich_with_trace(db, item, graded)
+            items.append(item)
             seen.add(row.session_id)
 
         if not items:

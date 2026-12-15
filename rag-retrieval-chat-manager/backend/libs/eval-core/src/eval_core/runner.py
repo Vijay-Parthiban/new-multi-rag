@@ -11,12 +11,55 @@ from rag_shared.config import Settings
 from rag_shared.types import RerankedChunk, RetrievedChunk
 
 from eval_core.custom_metrics import compute_custom_metrics
-from eval_core.ragas_client import compute_row_metrics
+from eval_core.ragas_client import TRIAD_METRICS, compute_row_metrics
 from eval_core.rerank_metrics import compute_rerank_metrics
 from eval_core.retrieval_metrics import compute_retrieval_metrics
 from eval_core.source_match import ExpectedSource, parse_expected_sources
 
 logger = logging.getLogger(__name__)
+
+# The context metrics that need a judge, and the two that compare text directly.
+LLM_CONTEXT_METRICS = ("context_precision", "context_recall", "context_entity_recall")
+NONLLM_CONTEXT_METRICS = ("nonllm_context_recall", "nonllm_context_precision")
+
+
+def _skip_reasons(
+    *,
+    expected: bool,
+    reference: str,
+    reference_contexts: list[str],
+    contexts: list[str],
+    retrieval: list[str],
+    rerank: list[str],
+    context: list[str],
+    nonllm: list[str],
+    generation: list[str],
+    refusal: bool = False,
+) -> dict[str, str]:
+    """Why each metric this row cannot score is absent, by name.
+
+    A missing score is never a zero: the aggregate averages only the rows that scored, and
+    the page states the number of rows that did not.
+    """
+    skipped: dict[str, str] = {}
+    if not expected:
+        for key in [*retrieval, *rerank]:
+            skipped[key] = "no_expected_sources"
+    if not reference.strip():
+        for key in [*context, *generation]:
+            skipped[key] = "no_reference"
+    if refusal:
+        # A row the pipeline must refuse aims at no passage: scoring its context against
+        # the gold ones would pull refusal rows into means that exclude them everywhere else.
+        for key in [*context, *nonllm]:
+            skipped[key] = "refusal_row"
+    elif not reference_contexts:
+        for key in nonllm:
+            skipped[key] = "no_reference_contexts"
+    if not contexts:
+        for key in [*context, *nonllm]:
+            skipped[key] = "no_contexts"
+    return skipped
 
 
 @dataclass
@@ -24,6 +67,9 @@ class GoldenItem:
     question: str
     ground_truth_answer: str | None
     expected_sources: list[Any]
+    # The gold passages a row is scored against without a judge. Empty on rows written
+    # before the dataset carried them.
+    reference_contexts: list[str] = field(default_factory=list)
     label: str | None = None
     category: str | None = None
     # The user turns of a conversation, in order. None on a single-turn row. `question` is
@@ -147,11 +193,6 @@ class GoldenItemEvaluator:
             "mrr_before_at_k",
             "ndcg",
         ] + [f"ndcg_at_{k}" for k in ks if k != 5]
-        judge_retrieval_names = [
-            "context_precision",
-            "context_recall",
-            "context_entity_recall",
-        ]
         judge_generation_names = [
             "answer_correctness",
             "semantic_similarity",
@@ -160,6 +201,10 @@ class GoldenItemEvaluator:
             "rouge",
             "chrf",
         ]
+        llm_context_metrics = list(LLM_CONTEXT_METRICS)
+        if not self._settings.ragas_context_entity_recall_enabled:
+            llm_context_metrics.remove("context_entity_recall")
+        context_metric_names = [*llm_context_metrics, *NONLLM_CONTEXT_METRICS]
 
         # Formula-based retrieval metrics only (no LLM-as-judge for IRS).
         retrieval_metrics = compute_retrieval_metrics(result.retrieved_chunks, expected, k_values)
@@ -177,35 +222,45 @@ class GoldenItemEvaluator:
             for c in result.reranked_chunks
         ]
 
-        # Every judge metric that reads the reference. The reasons a metric cannot run are
-        # stored beside the scores, so a missing key reads as "not applicable" rather than
-        # as a zero the aggregate would average in.
+        # Every metric that reads the reference or the gold passages. The reasons a metric
+        # cannot run are stored beside the scores, so a missing key reads as "not
+        # applicable" rather than as a zero the aggregate would average in.
         reference = (item.ground_truth_answer or "").strip()
-        skipped: dict[str, str] = {}
-        if not expected:
-            for key in retrieval_names + rerank_names:
-                skipped[key] = "no_expected_sources"
-        if not reference:
-            for key in judge_retrieval_names + judge_generation_names:
-                skipped[key] = "no_reference"
-        if not contexts:
-            for key in judge_retrieval_names:
-                skipped[key] = "no_contexts"
+        reference_contexts = list(item.reference_contexts or [])
+        skipped = _skip_reasons(
+            expected=bool(expected),
+            reference=reference,
+            reference_contexts=reference_contexts,
+            contexts=contexts,
+            retrieval=retrieval_names,
+            rerank=rerank_names,
+            context=llm_context_metrics,
+            nonllm=list(NONLLM_CONTEXT_METRICS),
+            generation=judge_generation_names,
+            refusal=(item.metadata.get("expected_behavior") == "refuse_or_abstain"),
+        )
 
         # One event loop for every judge call: a row waits on its slowest call, not on the sum
         # of three waves. The triad scores answer_relevancy from the same question and answer,
         # and the generation call skips it, so that value lands here.
-        retrieval_scores, generation_metrics, triad = compute_row_metrics(
+        retrieval_scores, generation_metrics, triad, judge_failures = compute_row_metrics(
             self._settings,
             question=item.question,
             answer=result.answer,
             contexts=contexts,
             reference=reference,
+            reference_contexts=reference_contexts,
             label=item.label,
             category=item.category,
             ground_truth=item.ground_truth_answer,
             judge_model=judge_model,
         )
+        # A judge call that raised is recorded against its metric: a timed-out
+        # `context_recall` must read as a failed measurement, not as a row without a
+        # reference. A static reason (no reference, no contexts) wins, because that metric
+        # was never attempted.
+        if judge_failures:
+            skipped = {**judge_failures, **skipped}
         retrieval_metrics.update(retrieval_scores)
         generation_metrics = {**generation_metrics, **triad}
         # The dataset's own checks ride along in the same block, so the aggregate picks them
@@ -217,9 +272,9 @@ class GoldenItemEvaluator:
         }
 
         for block, names in (
-            (retrieval_metrics, retrieval_names + judge_retrieval_names),
+            (retrieval_metrics, retrieval_names + context_metric_names),
             (rerank_metrics, rerank_names),
-            (generation_metrics, judge_generation_names),
+            (generation_metrics, [*judge_generation_names, *TRIAD_METRICS]),
         ):
             block_skips = {key: reason for key, reason in skipped.items() if key in names}
             if block_skips:

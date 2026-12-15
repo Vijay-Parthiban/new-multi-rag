@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 from rag_shared.types import RerankedChunk, RetrievedChunk
 
 from eval_core.ragas_client import (
+    FAILURES_KEY,
     calculate_generation_ragas_async,
     calculate_retrieval_ragas_async,
 )
@@ -110,6 +111,11 @@ async def compute_chat_pipeline_metrics_async(
         tau = kendall_tau_rank_correlation(before, after)
         if tau is not None:
             reranker_scores["kendall_tau"] = tau
+
+    # A failed judge call is a run-level signal, not a column: keep the stored chat scores
+    # numeric so the metrics view does not render a dict where a score belongs.
+    retrieval_scores.pop(FAILURES_KEY, None)
+    generation_scores.pop(FAILURES_KEY, None)
 
     return {
         "retrieval": retrieval_scores,

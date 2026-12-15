@@ -48,10 +48,17 @@ def get_redis_queue(settings: Settings | None = None) -> Queue:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from rag_shared.logs import init_logs
+    from rag_shared.metrics import init_metrics
     from rag_shared.tracing import init_tracing
+
     init_tracing()
+    init_metrics()
 
     setup_logging()
+    # After setup_logging: basicConfig only installs the stdout handler when the root
+    # logger has none, so attaching the OTel handler first would silence the console.
+    init_logs()
     settings = _cached_settings()
     app.state.settings = settings
     app.state.pipeline = RAGPipeline(settings)

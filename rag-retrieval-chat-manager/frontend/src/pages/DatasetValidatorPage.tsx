@@ -1104,7 +1104,9 @@ export default function DatasetValidatorPage() {
                             </td>
                             <td>
                               <span className="sd-cell-clamp">
-                                {metaText(item, "reference_context")}
+                                {item.reference_contexts?.length
+                                  ? item.reference_contexts.join(" · ")
+                                  : metaText(item, "reference_context")}
                               </span>
                             </td>
                           </tr>

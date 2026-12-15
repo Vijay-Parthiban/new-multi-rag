@@ -20,6 +20,7 @@ import asyncio
 import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
 # deepeval reads .env from the working directory at import time, which would overwrite the
@@ -68,6 +69,24 @@ class ContextGroup:
 
     file_key: str
     texts: list[str]
+    # The page each text came from, in the same order. Empty when the chunks carried none.
+    pages: tuple[int | None, ...] = ()
+
+    def expected_sources(self) -> list[dict[str, Any]]:
+        """The file a row came from, with the pages its contexts span.
+
+        A source with no page matches any page of that file; a source with a page matches
+        only that one, which is what makes a two-page answer fail a one-page-match row.
+        """
+        name = Path(self.file_key).name
+        pages = {page + 1 for page in self.pages if isinstance(page, int)}
+        # One source per row: recall divides by the number of sources, so fanning a slice
+        # that spans pages into one source per page would change what a full score means.
+        # A page is added only when the slice has exactly one, where it tightens matching
+        # without changing the count.
+        if len(pages) == 1:
+            return [{"name": name, "page": pages.pop()}]
+        return [{"name": name}]
 
 
 # How many model calls run at once. The synthesiser used to run them one at a time, so a
@@ -158,8 +177,8 @@ def build_contexts(chunks: list[dict], *, chunks_per_context: int) -> list[Conte
     A parent record holds the whole file and would drown the real chunks, so it is
     skipped. The order is by file, then page: a group's texts then read in order.
     """
-    seen: set[tuple[str, int, int]] = set()
-    by_file: dict[str, list[tuple[int, int, str]]] = {}
+    seen: set[tuple[str, int | None, int]] = set()
+    by_file: dict[str, list[tuple[int | None, int, str]]] = {}
     for chunk in chunks:
         if str(chunk.get("record_type") or "") == "parent":
             continue
@@ -167,7 +186,10 @@ def build_contexts(chunks: list[dict], *, chunks_per_context: int) -> list[Conte
         if not text:
             continue
         file_key = str(chunk.get("file_key") or chunk.get("source_locator") or "unknown")
-        page_index = _int_of(chunk.get("page_index"))
+        raw_page = chunk.get("page_index")
+        # None, not 0: a chunk with no page must not claim page one, because a claimed page
+        # turns into a page the retrieved chunk has to match.
+        page_index = None if raw_page is None or raw_page == "" else _int_of(raw_page)
         chunk_index = _int_of(chunk.get("chunk_index"))
         key = (file_key, page_index, chunk_index)
         if key in seen:
@@ -178,9 +200,20 @@ def build_contexts(chunks: list[dict], *, chunks_per_context: int) -> list[Conte
     groups: list[ContextGroup] = []
     step = max(1, chunks_per_context)
     for file_key in sorted(by_file):
-        ordered = [text for _, _, text in sorted(by_file[file_key])]
-        for start in range(0, len(ordered), step):
-            groups.append(ContextGroup(file_key=file_key, texts=ordered[start : start + step]))
+        ordered = sorted(
+            by_file[file_key],
+            key=lambda entry: (entry[0] if entry[0] is not None else -1, entry[1]),
+        )
+        texts = [text for _, _, text in ordered]
+        pages = [page for page, _, _ in ordered]
+        for start in range(0, len(texts), step):
+            groups.append(
+                ContextGroup(
+                    file_key=file_key,
+                    texts=texts[start : start + step],
+                    pages=tuple(pages[start : start + step]),
+                )
+            )
     return groups
 
 
@@ -356,7 +389,8 @@ def _single_row(
     return {
         "question": golden.input,
         "ground_truth_answer": golden.expected_output,
-        "expected_sources": [group.file_key],
+        "expected_sources": group.expected_sources(),
+        "reference_contexts": list(group.texts),
         "turns": None,
         "metadata": _base_metadata(
             golden, group, model=model, profile_id=profile_id, version_id=version_id
@@ -384,7 +418,8 @@ def _multi_row(
         # and grades the reply to that one.
         "question": qa[-1]["question"],
         "ground_truth_answer": qa[-1]["answer"],
-        "expected_sources": [group.file_key],
+        "expected_sources": group.expected_sources(),
+        "reference_contexts": list(group.texts),
         "turns": [{"role": "user", "content": item["question"]} for item in qa],
         "metadata": metadata,
     }
