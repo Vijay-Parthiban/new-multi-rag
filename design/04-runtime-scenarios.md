@@ -95,52 +95,69 @@ memory.append(user, assistant)
 A blocked turn skips generation and stores no memory. `chat_stream` runs the same pipeline through
 `RAGPipeline.stream_chat` and yields tokens; it persists once at the end.
 
+Each text completion is wrapped in `rag_shared.genai.llm_span`, which emits a `chat <model>` CLIENT
+span with `gen_ai.*` model/finish/token attributes and records the GenAI duration and token
+metrics. The `rag-api` and `eval-worker` processes call `init_tracing()`, `init_metrics()` and
+`init_logs()` at startup; log lines export to the collector redacted (bearer tokens and credential
+pairs) and truncated at 8000 characters.
+
 ## 3. Offline evaluation run
 
 Trigger: `POST /evaluate/runs` with `dataset_id` and `EvalRunConfig`.
 
 ```
+GET /evaluate/datasets/{id}/coverage → preview_coverage(rows)   before a run
 POST /evaluate/runs → create_eval_run
-  │ validate strategy; resolve defaults + session memory
+  │ validate strategy; resolve defaults, pipeline embedding models + session memory
+  │ resolve judge/rerank via eval_core.model_catalog (LiteLLM /v1/model/info;
+  │   fallback model + replaced alias recorded on the run)
   │ EvaluationRepository.create_run(config)      evaluation_runs (queued)
   │ queue.enqueue("eval_worker.tasks.run_evaluation", run_id)
   ▼
 run_evaluation
   ├─ mark_run_running; list_dataset_items(_sample by sample_size/seed)
-  └─ per row (ThreadPool, row_concurrency):
+  └─ per row (ThreadPool, row_concurrency default settings.eval_row_concurrency = 1):
        create_run_item                           evaluation_run_items
        GoldenItemEvaluator.evaluate_item
-         ├─ RAGPipeline.chat (the live path)
+         ├─ RAGPipeline.chat (retrieval strategy + models; not prompt template/guardrails)
          ├─ compute_retrieval_metrics / compute_rerank_metrics
-         ├─ compute_row_metrics: RAGAS + DeepEval, one event loop
+         │    + nonllm_context_recall / nonllm_context_precision from reference_contexts
+         ├─ compute_row_metrics: RAGAS judge calls in one event loop; judge failures recorded
          └─ compute_custom_metrics
        save_run_item_result; emit_otel_synthetic_trace
   ▼
 aggregate_run_metrics → mark_run_completed         evaluation_runs
+  (means + stderr/ci95, coverage, skipped, judge_failures/judge_error_rate)
 ```
 
 | # | Step | Function | Table |
 |---|---|---|---|
-| 1 | Create and enqueue the run | `create_eval_run` (`routes/evaluate.py`); `queue.enqueue("eval_worker.tasks.run_evaluation", run_id)` | `evaluation_runs` (`status=queued`, `config`); Redis queue `eval` |
+| 1 | Resolve models and enqueue the run | `create_eval_run` (`routes/evaluate.py`): `resolve_model` for judge/rerank via `GET /v1/model/info`; stores replacements + pinned `ragas_enabled`; `queue.enqueue(...)` | `evaluation_runs` (`status=queued`, `config`); Redis queue `eval` |
 | 2 | Start | `run_evaluation` → `mark_run_running` | `evaluation_runs` |
 | 3 | Load rows and sample | `list_dataset_items`, `_sample` | `golden_datasets`, `golden_dataset_items` |
 | 4 | Optional multi-turn replay | `GoldenItemEvaluator._run_conversation`; `SessionMemory.load/append/clear` | Redis session list |
-| 5 | Run the pipeline | `GoldenItemEvaluator.evaluate_item` → `RAGPipeline.chat` | Qdrant / OpenSearch / Postgres read |
-| 6 | Score retrieval | `compute_retrieval_metrics` (precision, recall, hit, MRR, MAP, nDCG) | none |
+| 5 | Run the pipeline | `GoldenItemEvaluator.evaluate_item` → `RAGPipeline.chat`; uses strategy/stores/models, not the pipeline's prompt template or guardrails config | Qdrant / OpenSearch / Postgres read |
+| 6 | Score retrieval and gold passages | `compute_retrieval_metrics` + `nonllm_context_recall` / `nonllm_context_precision` against `reference_contexts` | none |
 | 7 | Score rerank | `compute_rerank_metrics` (MRR before/after, nDCG, Kendall tau) | none |
-| 8 | Judge wave | `compute_row_metrics` → `calculate_row_metrics_async` gathers `calculate_retrieval_ragas_async`, `calculate_generation_ragas_async`, `calculate_triad_async` | none |
+| 8 | Judge wave | `compute_row_metrics` → `calculate_row_metrics_async` gathers retrieval/generation/triad judge calls in one loop; a failed call is recorded as `judge_timeout`/`judge_error` | none |
 | 9 | Dataset-specific checks | `compute_custom_metrics` (behavior match, keypoint coverage) | `golden_dataset_items.metadata` |
-| 10 | Record and trace the row | `save_run_item_result`; `emit_otel_synthetic_trace` → collector | `evaluation_run_items`; OTel → Phoenix/Langfuse |
-| 11 | Aggregate and close | `aggregate_run_metrics`, `mark_run_completed` (or `mark_run_failed`) | `evaluation_runs` |
+| 10 | Record and trace the row | `save_run_item_result`; `emit_otel_synthetic_trace` → collector | `evaluation_run_items`; OTel → Phoenix/Langfuse/Grafana Cloud (metrics/logs; redacted traces) |
+| 11 | Aggregate and close | `aggregate_run_metrics` (means + `stderr_*`/`ci95_*`, coverage, skipped union, `judge_failures`, `judge_error_rate`), `mark_run_completed` or `mark_run_failed` | `evaluation_runs` |
 | 12 | Read on the page | `GET /evaluate/runs/{run_id}` → `get_run_progress`, `list_run_item_metrics`, `_run_diagnosis` | `evaluation_runs`, `evaluation_run_items` |
 
 A missing input never becomes a zero: `runner._score` writes `skipped: {metric: reason}` into each
-metric block, and `aggregate_run_metrics` reports coverage beside each mean.
+metric block (reasons include `no_expected_sources`, `no_reference`, `no_reference_contexts`,
+`no_contexts`, `refusal_row`, `judge_timeout`, `judge_error`), and `aggregate_run_metrics` reports
+coverage beside each mean. `GET /evaluate/datasets/{id}/coverage` runs the pure
+`eval_core.coverage.preview_coverage` over row dicts before a run and returns per-family
+`full`/`partial`/`none` statuses plus warnings; the page renders it under the dataset-kind radios
+without blocking a run.
 
 ## 4. Guard evaluation run
 
 Trigger: `POST /guardrails-evaluate/runs` with `dataset_id`, `guardrails_config_id`,
-`mode = service | pipeline`, and `pipeline_slug` for pipeline mode.
+`mode = service | pipeline`, and `pipeline_slug` for pipeline mode. The page's `Both` choice
+issues one `service` run and then one `pipeline` run; there is no stored `both` mode.
 
 ```
 POST /guardrails-evaluate/runs → create_guardrails_eval_run
@@ -198,7 +215,7 @@ Offline Evaluation: GET /evaluate/datasets, POST /evaluate/runs
 | 3 | Store bytes | `resolve_bucket`, `versioned_key`, `put_dataset` | MinIO `dataset-fabric`, key `datasets/<kp>/<profile>/v<n>/<kind>/<file>` |
 | 4 | Replace previous kind | `_dataset_of`, `EvaluationRepository.delete_dataset`, `delete_stored_file` | `golden_datasets`, `golden_dataset_items` |
 | 5 | Create the evaluable dataset | `EvaluationRepository.create_dataset` | `golden_datasets` (`profile_id`, `version_id`, `storage_*`, `row_count`) |
-| 6 | Insert rows | `add_dataset_item` per item; `turns` JSONB for multi-turn | `golden_dataset_items` |
+| 6 | Insert rows | `add_dataset_item` per item including `reference_contexts`; `turns` JSONB for multi-turn | `golden_dataset_items` |
 | 7 | Close the version | `update_version(status="completed", row_count_single or row_count_multi)` | `synthetic_dataset_versions` |
 | 8 | Select in evaluation | Dataset Fabric list → `GET /evaluate/datasets`; the run reads DB rows, never MinIO | `golden_datasets`, `golden_dataset_items` |
 
@@ -221,13 +238,17 @@ run_synthesis(version_id, kinds)
   │  get_version, get_profile, datasets_for_version
   │  update_version(status="running", started_at)
   │  chunks_for_product (Qdrant kp_* collection, limit 5000)
-  │  build_contexts(chunks, chunks_per_context)
+  │  build_contexts(chunks, chunks_per_context)   (keeps page_index + file per slice)
   │  LiteLlmModel + build_synthesizer
   │  synthesize_single / synthesize_multi
+  │       rows carry reference_contexts = slice texts and page-aware expected_sources
   │       on_progress → add_dataset_item, row_count, progress.kinds
   │  dataset_items_to_jsonl → versioned_key → put_dataset (dataset-fabric)
   │  update_version(status="completed"|"failed", row_count_single/multi)
 ```
+Regenerate uses `_regenerate_dataset_slot`: it creates a new dataset named
+`<profile> v<version> · <kind> · regen <UTC stamp>`, moves the version's `version_id` to it, and
+sets the previous dataset's `version_id` to NULL so its rows and evaluation runs stay intact.
 
 | # | Step | Function | Table / store |
 |---|---|---|---|
@@ -241,9 +262,11 @@ run_synthesis(version_id, kinds)
 | 8 | Close the version | `repo.update_version(status, row_count_*, completed_at)` | `synthetic_dataset_versions`, `golden_datasets` |
 | 9 | Consume | Offline Evaluation selects the version's active datasets | `golden_datasets.version_id` |
 
-Each kind is its own job, so one failure marks only that kind. A re-run clears the kind's rows
-first (`clear_dataset_items`) and resets its object fields, so a redelivered job cannot duplicate
-rows. Progress is merged JSONB, because two workers may hold one version.
+Each kind is its own job, so one failure marks only that kind. A re-run clears the target dataset's
+rows first (`clear_dataset_items`) and resets its object fields, so a redelivered job cannot
+duplicate rows; on a regenerate the target is the new, empty dataset slot, and the released
+dataset keeps its rows and completed evaluation runs. Progress is merged JSONB, because two
+workers may hold one version.
 
 ## Recreate checklist
 
@@ -253,8 +276,9 @@ rows. Progress is merged JSONB, because two workers may hold one version.
       tick, each under `kp_<slug>_<id8>`.
 - [ ] Chat runs input, retrieval and output rails in that order and stores a trace per phase.
 - [ ] A chat turn persists session, messages, trace and a pending metrics row, then enqueues.
-- [ ] Offline evaluation runs rows through `RAGPipeline.chat`, not a re-implemented pipeline.
-- [ ] Guard evaluation supports service and pipeline modes and stores per-row mode and phase.
-- [ ] An uploaded dataset is a `golden_datasets` row plus items, addressed by `version_id`.
-- [ ] Synthetic generation reads the product's Qdrant collection and writes `dataset-fabric`.
+- [ ] Offline evaluation runs rows through `RAGPipeline.chat`, resolves judge/rerank models from LiteLLM, and scores non-LLM context metrics against `reference_contexts`.
+- [ ] `GET /evaluate/datasets/{id}/coverage` previews per-family full/partial/none statuses and warnings before a run; the page renders them.
+- [ ] Guard evaluation supports service and pipeline modes (page Both = two sequential runs) and stores per-row mode and phase.
+- [ ] An uploaded dataset is a `golden_datasets` row plus items (including `reference_contexts`), addressed by `version_id`.
+- [ ] Synthetic generation reads the product's Qdrant collection, writes page-aware expected sources and reference contexts, and regenerates copy-on-write.
 - [ ] Every long flow writes a queued row, enqueues, and returns; no request blocks on a run.

@@ -125,6 +125,11 @@ FastAPI's `{detail}` or the platform's `{error: {code, message}}`, and returns `
 204. `streamChat` and `useProductEvents` use `fetch` + `ReadableStream`, not `EventSource`,
 because `EventSource` cannot send `X-API-Key`.
 
+`getDatasetCoverage(datasetId)` calls `GET /evaluate/datasets/{id}/coverage`; the
+`DatasetCoveragePreview` type mirrors the route (`dataset_id`, `items_total`, the four row counts,
+`predicted` full/partial/none per family, `warnings`). `DatasetPreviewItem` and `DatasetItemUpdate`
+also expose `reference_contexts`.
+
 `frontend/src/guardrailsEvalApi.ts` is deliberately separate from `api.ts`: it owns the guard
 evaluation dataset/run calls and reuses `RAG_API_URL`, `RAG_API_KEY` and `GuardResult`. Its
 `GuardrailsEvalRunResponse` type mirrors the route, including `mode`, `pipeline_slug`,
@@ -144,14 +149,14 @@ evaluation dataset/run calls and reuses `RAG_API_URL`, `RAG_API_KEY` and `GuardR
 | `ChatPage` | Sessions, streaming turn, sources, guard block display, message metrics |
 | `PromptsPage` | Prompt templates per pipeline |
 | `EvaluationsPage` | Recent turns with online metrics, latency and score columns |
-| `DatasetValidatorPage` | Link a profile to a pipeline, list collected conversations, append graded rows |
+| `DatasetValidatorPage` | Link a profile to a pipeline, list collected conversations, append graded rows, preview reference contexts (falls back to the `metadata.reference_context` mirror on old rows) |
 | `UploadedDatasetsPage` | Dataset Fabric profiles and versions, manual file upload per kind |
-| `SyntheticDatasetPage` | Synthetic profiles, version generation, progress, row preview |
-| `GoldenEvaluationsPage` | Select pipeline + dataset, run, aggregate KPIs, triad, categories |
-| `EvalRunDetailPage` | One run's config, triad, and per-row scores with chunk lists |
-| `GuardrailsConfigPage` | Config CRUD generated from the guardrails catalog |
+| `SyntheticDatasetPage` | Synthetic profiles, version generation, progress, row preview, copy-on-write Regenerate |
+| `GoldenEvaluationsPage` | Select pipeline + dataset, fetch and render the coverage card/warnings, run, aggregate KPIs (95% CI under each mean; auxiliary and BLEU/ROUGE/chrF hidden from the grid; judge-failure count), triad, categories |
+| `EvalRunDetailPage` | One run's config, triad, and per-row scores including `nonllm_context_precision` / `nonllm_context_recall`, plus chunk lists |
+| `GuardrailsConfigPage` | Config CRUD generated from the guardrails catalog, one shared judge dropdown (writes each model-taking guard's `model`), duplicate prefilled create |
 | `GuardrailsTracesPage` | Trace table, filters, per-guard stats |
-| `GuardrailsEvaluationPage` | Dataset upload/seed/delete, mode picker, runs, KPI cards, per-category table |
+| `GuardrailsEvaluationPage` | Dataset upload/seed/delete, mode picker (Both = two sequential runs), runs, KPI cards, per-category table |
 
 ## 7. State, persistence and polling
 
@@ -243,8 +248,7 @@ Dataset Fabric, `fabric-` for the viewer, `chat-md` for markdown).
 - [ ] Build both sidebars from the `NAV` tables, with the retrieval collapse and theme toggle.
 - [ ] Add `PageHeader`, `Breadcrumb`, `Pager`, `StatusBadge`, `RowDrawer`, `TriadPanel` and
       the icon set.
-- [ ] Add `api.ts` with `ApiError`, `apiFetch`, API-key headers and the two base URLs per app;
-      add `guardrailsEvalApi.ts` on top of the retrieval client.
+- [ ] Add `api.ts` with `ApiError`, `apiFetch`, API-key headers, `getDatasetCoverage` and the two base URLs per app; add `guardrailsEvalApi.ts` on top of the retrieval client.
 - [ ] Implement `streamChat` and `useProductEvents` over `ReadableStream`, honouring the
       trace-mode header and a 3 s product-event retry.
 - [ ] Implement `MarkdownMessage` with GFM, remark-math, rehype-katex and the math normalizer.

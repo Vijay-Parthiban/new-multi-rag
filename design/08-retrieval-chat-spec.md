@@ -13,8 +13,8 @@ This file specifies how the retrieval service resolves an assistant, retrieves a
 | `reranker-core` | `LiteLLMReranker`, `NoopReranker` |
 | `generation-core` | prompt builder, `Generator`, `VisionGenerator` |
 | `rag-core` | `RAGPipeline`, schemas, session memory, reflection graders, assistant helpers |
-| `eval-core` | dataset schema/storage, metrics, runner, synthesis, guardrails runner |
-| `rag_shared` | settings, auth, guardrails client, tracing, chunk shape helpers |
+| `eval-core` | dataset schema/storage, metrics, runner, synthesis, guardrails runner, coverage preview, model catalog |
+| `rag_shared` | settings, auth, guardrails client, tracing/metrics/logs, GenAI spans, chunk shape helpers |
 | `rag_db` | models and repositories |
 
 Database access is synchronous (`psycopg`). Redis carries the `eval` queue and per-session chat memory. Model traffic goes only to LiteLLM (`LITELLM_BASE_URL`, default `http://host.docker.internal:4000`).
@@ -77,8 +77,8 @@ The hybrid path asks each store for the same `limit`, so neither ranking wins by
 | Item | Behaviour |
 |---|---|
 | Endpoint | `POST {litellm_base_url}/v1/rerank` through the OpenAI SDK |
-| Default alias | `DEFAULT_RERANKER_MODEL = "nvidia-rerank"`; `settings.reranker_model` defaults to the same |
-| EOL constraint | `nvidia-rerank` is end-of-life at the proxy. The code keeps the name only as the historical default; a deployment must set `RERANKER_MODEL` to a live alias. A dead alias fails the rerank call, so chat and offline evaluation both fail until it is repointed |
+| Default alias | `settings.reranker_model` and `.env.example` default to `nvidia-nemotron-3.5-rerank-8b`. The adapter constant `DEFAULT_RERANKER_MODEL` still spells the historical `nvidia-rerank`, so a direct `LiteLLMReranker` that omits `model_name` gets the retired alias |
+| Retired-alias handling | A chat turn that pins a retired rerank alias fails loudly at the proxy. Offline run creation resolves the rerank role against LiteLLM `GET /v1/model/info`, falls back to `nvidia-nemotron-3.5-rerank-8b`, and stores `rerank_model_replaced`. The same catalog resolution selects the judge and stores `judge_model_replaced` |
 | Request body | `{model, query, documents}`; `top_n` is added only when `supports_upstream_top_n(model)` |
 | `top_n` rule | `is_vl_rerank_model` matches `nvidia-rerank`, `nemotron`, `rerank-vl`; those NVIDIA NIM models score every document and reject `top_n` |
 | Documents | plain text; an image chunk is its caption, or `{text, image}` for a VL reranker |
@@ -122,6 +122,13 @@ The prompt template is also the behaviour NeMo enforces as `template_scope`. Thi
 Sampling: `max_tokens` and `temperature` always sent; `top_p` and `top_k` only when set, because many OpenAI-compatible providers reject an unknown `top_k`. The vision pass takes only `max_tokens` and `temperature`.
 
 Latency keys: `generate_text`, `generate_vision`, `generate_fusion`, `generate_total`. The pipeline copies `generate_total` into `generate` and adds `retrieve`, `rerank`, `total`.
+
+Each text completion in `_generate_text` runs inside `rag_shared.genai.llm_span`: it emits a CLIENT
+span named `chat <model>` with `gen_ai.operation.name`, `gen_ai.provider.name`,
+`gen_ai.request.model`, response model, finish reason and input/output/reasoning token attributes;
+it records `gen_ai.client.operation.duration` and `gen_ai.client.token.usage`; and an empty
+completion logs a warning and increments `rag.llm.errors{kind="empty_completion"}`. Vision and
+fusion calls are not separately wrapped by `llm_span`.
 
 `generate_stream`:
 
@@ -218,15 +225,32 @@ Frames:
 
 `GET /api/assistants/{slug}` returns the resolved configuration and endpoint block. `POST /v1/assistants/{slug}/chat/completions` takes the last text user message, accepts `session_id` or a UUID `user` as the memory key, rejects a non-UUID `session_id` with `422 INVALID_SESSION_ID`, and translates native frames into OpenAI chunks. A missing user message returns `MISSING_USER_MESSAGE` with HTTP 200.
 
-## 11. Tracing
+## 11. Observability: tracing, metrics and logs
 
-`rag_shared/tracing.py` configures an OTLP HTTP exporter (`OTEL_EXPORTER_OTLP_ENDPOINT`, default `http://otel:4318`). Spans emitted by application code: `rag.chat`, `rag.chat.stream`, `rag.pipeline.metrics`, `rag.session`, `rag.chat.turn`.
+Both `rag-api` and `eval-worker` call `init_tracing()`, `init_metrics()` and `init_logs()` in their entrypoints. Each uses OTLP/HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://otel:4318`; a host run uses `http://localhost:4318`). Signals can be disabled individually with `OTEL_TRACING_ENABLED`, `OTEL_METRICS_ENABLED` and `OTEL_LOGS_ENABLED`; a missing collector exports nothing and never fails a turn.
+
+**Traces.** `rag_shared/tracing.py` emits `rag.chat`, `rag.chat.stream`, `rag.pipeline.metrics`, `rag.session` and `rag.chat.turn`; `rag_shared.genai.llm_span` emits `chat <model>` CLIENT spans with `gen_ai.*` attributes.
 
 - Trace mode: `X-RAG-Trace-Mode: test` marks a Chat-page turn; anything else is `prod`. Stored on the trace row and as span attributes.
 - Session trace: with Redis memory, `trace_id = session_uuid.bytes` and `root_id = session_uuid.bytes[:8]`, so every turn of one conversation lands in one trace without shared state.
 - Ending a session exports one `rag.session` root with one `rag.chat.turn` child per exchange, plus `rag.session.turns` and `rag.session.transcript`, then deletes the Redis key. Closing twice answers 200.
 - A stateless close exports nothing (`trace.emitted: false`).
-- `HTTPXClientInstrumentor` nests LiteLLM, Qdrant and OpenSearch calls under the active span. No sampler is configured. A missing collector costs traces, not answers.
+- `HTTPXClientInstrumentor` nests LiteLLM, Qdrant and OpenSearch calls under the active span. No sampler is configured.
+
+**Metrics.** `rag_shared/metrics.py` keeps labels low-cardinality and exports via OTLP to the collector:
+
+| Group | Instruments |
+|---|---|
+| Chat and stages | `rag.chat.duration` (ms), `rag.stage.duration` (retrieve/rerank/generate, ms), `rag.chat.chunks` |
+| LLM and guardrails | `rag.llm.errors{kind,model}`, `rag.guardrail.blocks{phase,guard}` |
+| Evaluation | `eval.row.duration`, `eval.run.duration`, `eval.rows.failed`, `eval.judge.failures{metric,reason}` |
+| GenAI | `gen_ai.client.operation.duration` (seconds), `gen_ai.client.token.usage{gen_ai.token.type,gen_ai.response.model}`, `rag.llm.errors{kind="empty_completion"}` |
+
+The collector/SDK exports these to Grafana Cloud's Prometheus; Grafana's Prometheus layer rewrites dots to underscores and duration units, as recorded in `otel/grafana/README.md`.
+
+**Logs.** `rag_shared/logs.py` attaches an OTLP handler to the root logger, exporting each line to the collector's `/v1/logs` with active trace/span IDs. Before export a filter redacts bearer tokens and `api_key` / `token` / `password` pairs and truncates messages over 8000 characters. Prompts and answers are not logged as a rule.
+
+**Collector fanout.** `otel/otel-collector-config.yaml` has four pipelines: `traces` sends every span to debug, Phoenix and Langfuse; `traces/grafana` strips prompt/answer attributes (`attributes/redact`) and sends the redacted copy to Grafana Cloud; `traces/feedback` keeps `rag.chat` and `rag.chat.stream` for `POST /otlp/v1/traces`; `metrics` and `logs` go to debug and Grafana Cloud. Grafana dashboards and alert rules are declared under `otel/grafana/` (see `design/12-deployment-and-ops.md`).
 
 ## Recreate checklist
 
@@ -237,4 +261,5 @@ Frames:
 - [ ] Run input/retrieval/output guardrails in that order; mask on `fix`, block on `noop`/`exception`, and persist one trace row per phase.
 - [ ] Gate session memory on `cache_redisvl`, keep `{prefix}:memory:{id}`, trim to 20 messages, and rewrite follow-ups with the growth guard.
 - [ ] Persist sessions, messages, traces and pending metrics; enqueue `compute_chat_metrics`; never enqueue for blocked turns.
-- [ ] Emit the `rag.*` spans with the session trace ids and the `test`/`prod` mode.
+- [ ] Emit the `rag.*` spans with the session trace ids and the `test`/`prod` mode; wrap text completions in `llm_span` with GenAI attributes/metrics.
+- [ ] Initialize traces, metrics and logs in both apps; export logs through the redacting/truncating filter and let the collector fan out to Phoenix, Langfuse, Grafana Cloud and rag-api.

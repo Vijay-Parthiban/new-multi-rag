@@ -105,7 +105,7 @@ Other connection defaults: `qdrant_url` `http://localhost:6333`, `opensearch_url
 - **Health/docs**: `GET /health`, `/docs`, `/openapi.json`.
 - **Observed state**: Overview counters, Fabric Viewer file lists, Knowledge Fabric source status, Knowledge Hub ledger and SSE, destination inspection.
 - **Recovery**: a paused destination keeps its old data and is excluded from `destinations_synced`; resuming it lets the next tick catch up. A product with all destinations paused stops polling. Deleting a product purges every tracked file first.
-- **Migrations**: Alembic under `backend/libs/database/alembic/versions`. `016_chunk_config_page_images` adds the later chunk strategies.
+- **Migrations**: Alembic under `backend/alembic/versions`; head is `019_image_vision_strategy`. `016_chunk_config_page_images` adds the later chunk strategies.
 
 ## 7. Known Limits
 

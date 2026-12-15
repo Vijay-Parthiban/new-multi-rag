@@ -12,8 +12,9 @@ new-multi-rag/
   rag-retrieval-chat-manager/ backend (uv workspace: apps + libs) + frontend
   guardrails-service/        FastAPI + NeMo Guardrails + Guardrails AI, runs in Docker
   shared-libs/platform-common/  embeddings, qdrant, auth, contracts shared by both backends
-  shared-contracts/          cross-project schemas
-  otel/                      collector config (Phoenix, Langfuse exporters)
+  shared-contracts/          cross-project schemas (consumed by the retrieval proxy and e2e contract)
+  otel/                      collector config (Phoenix, Langfuse, Grafana Cloud) and Grafana dashboards/alerts
+  otel/grafana/              dashboards/, alerts/rules.json, apply.py, README.md
   golden/                    bundled golden datasets
   scripts/dev.sh             runs host processes, dependencies in Docker
   design/                    this specification
@@ -58,13 +59,15 @@ cd rag-retrieval-chat-manager/frontend && npx tsc -b        # typecheck; build i
 cd rag-ingestion-manager/frontend && npx tsc -b
 ```
 
-Known baseline (measured 2026-12-01): the retrieval unit suite runs 321 passed and 5 failed. The
-failures are `test_dataset_upload::test_parse_golden_dataset_json`,
+Known baseline (measured 2026-12-15): the retrieval unit suite runs **377 passed and 5 failed**
+over 49 unit files. The five failures are pre-existing and unrelated: `test_dataset_upload::test_parse_golden_dataset_json`,
 `test_golden_dataset::test_golden_dataset_file_structure`,
 `test_sparse_client_cache::test_get_sparse_embedding_client_is_cached`, and two in
-`test_stats.py` (`test_chat_stats_returns_metrics`, `test_get_chat_session_messages`). Do not
-"fix" them as part of an unrelated change; report them. `design/13-testing-and-acceptance.md`
-holds the full matrix.
+`test_stats.py` (`test_chat_stats_returns_metrics`, `test_get_chat_session_messages`). The
+ingestion suite runs **89 passed and 2 failed**; both failures are the async tests
+`test_do_sync.py::test` and `test_sync.py::test` reporting that async functions are not natively
+supported. Do not "fix" these as part of an unrelated change; report them.
+`design/13-testing-and-acceptance.md` holds the full matrix.
 
 ## 4. Code rules
 
@@ -77,10 +80,17 @@ holds the full matrix.
 - Frontend: React 19 + react-router 7 + Vite 6 + TypeScript strict. Plain CSS in `index.css` using
   the existing tokens (`--fg`, `--muted`, `--border`, `--surface`, `--accent`, `--success`,
   `--warning`, `--error`). No new UI framework.
-- Every model call goes through LiteLLM (`litellm_base_url`); model names are proxy names.
+- Every model call goes through LiteLLM (`litellm_base_url`); model names are proxy names. The
+  offline evaluator resolves judge and rerank roles against `GET /v1/model/info` and records any
+  replaced alias on the run.
 - Migrations: one Alembic revision per change, linear, with a docstring explaining why. Retrieval
-  heads are under `libs/database/alembic/versions`; ingestion under `alembic/versions`.
+  heads are under `libs/database/alembic/versions` (head `017_golden_dataset_reference_contexts`);
+  ingestion under `alembic/versions` (head `019_image_vision_strategy`).
 - A guardrail decision reads the config's `on_fail`. Do not add a second block rule.
+- Observability setup lives in `rag_shared/tracing.py`, `rag_shared/metrics.py`,
+  `rag_shared/logs.py` and `rag_shared/genai.py`; both `rag-api` and `eval-worker` initialise
+  traces, metrics and logs at startup. The collector routes traces to Phoenix/Langfuse, a redacted
+  copy to Grafana Cloud, metrics and logs to Grafana Cloud, and chat-turn spans to `/otlp/v1/traces`.
 
 ## 5. Invariants that must survive a change
 
@@ -88,17 +98,28 @@ holds the full matrix.
 2. Per-product store names `kp_<slug>_<id8>`; no shared collection or index.
 3. Dataset files go to `dataset-fabric` and never to a source bucket.
 4. A metric with a missing input is absent with a `skipped` reason, never `0`.
-5. `reference_context` is stored but not scored today; do not claim it is scored.
+5. `reference_contexts` is a real `golden_dataset_items` column and is scored by the judge-free
+   `nonllm_context_recall` / `nonllm_context_precision` pair. `metadata.reference_context` is a
+   legacy mirror only; do not collapse the list back into metadata or claim it is unscored.
 6. An evaluation row for a rail the config does not select is skipped, and a rail stopped by an
    earlier block is unverified, never a miss.
-7. One `eval` worker; one `ingestion` worker process per deployment.
+7. One `eval` worker; one `ingestion` worker process per deployment. On Windows use
+   `rq.worker.SimpleWorker`; drain the worker's output to a file/supervisor (a stalled stdout pipe
+   can block a run). Restart the worker after `eval_core` changes.
+8. Offline evaluation uses the pipeline's retrieval strategy, stores, models and session memory; it
+   does not apply the pipeline's prompt template or guardrails config. Guardrails are scored by the
+   separate Guard Evaluation flow.
+9. Synthetic regeneration is copy-on-write: it creates a new dataset row and releases the previous
+   version link, so completed evaluation runs stay attached to the previous dataset.
 
 ## 6. Definition of done
 
 - The changed surface has a test or a reproducible command, and you ran it after the last edit.
 - The relevant document in `design/` and `vijay-docs/` is updated when behaviour changes.
 - No new dependency without a reason and a matching `pyproject.toml`/`package.json` entry.
-- No secrets in code; settings live in `.env`, `.env.local`, `.env.guardrails`.
+- No secrets in code; settings live in `.env`, `.env.local`, `.env.guardrails`; collector credentials
+  live in ignored `otel/.env`, and Grafana provisioning uses `GRAFANA_URL` / `GRAFANA_API_TOKEN`
+  (root `.env.grafana` is gitignored).
 - `npx tsc -b` passes in the affected frontend; the affected backend suite is green apart from the
   documented baseline.
 
@@ -112,5 +133,6 @@ holds the full matrix.
 | Touch chat or retrieval | `design/08-retrieval-chat-spec.md` |
 | Touch guardrails | `design/09-guardrails-spec.md` |
 | Touch evaluation or datasets | `design/10-evaluation-spec.md` |
+| Change observability or Grafana assets | `design/12-deployment-and-ops.md`, `otel/grafana/README.md` |
 | Stand the stack up | `design/12-deployment-and-ops.md`, `vijay-docs/two_project_run.md` |
 | Record a trade-off | `design/15-decisions.md` |

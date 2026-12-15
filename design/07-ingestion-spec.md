@@ -133,6 +133,7 @@ All embeddings go through the LiteLLM proxy (`EmbeddingClient`, `shared-libs/pla
 |---|---|
 | Batch size | `_MAX_EMBED_BATCH = 256` in the shared client; larger lists are split into 256-input requests |
 | Input cap | `_MAX_EMBED_CHARS = 16_000`; longer text is truncated |
+| Encoding format | Every request sets `encoding_format="float"` because NVIDIA NIM rejects its own default and requires one of the float encodings |
 | Fanout calls | `_embed_records` embeds one chunk per `embed_passage` call, not one batch per file |
 | Text fallback | a LiteLLM failure falls back to FastEmbed `BAAI/bge-small-en-v1.5` (384 dimensions) |
 | Mixed batch | `_same_dimension` raises when a batch returns two lengths; a partially failed batch is an error, never a mixed store |

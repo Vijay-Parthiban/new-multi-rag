@@ -170,8 +170,10 @@ Deployment: the service is built from `../guardrails-service`, maps port `18000`
 - A failing guard **blocks** the turn; the answer is replaced with `GUARD_BLOCK_COPY` rather than
   redacted. A transport or configuration problem does **not** block: the client reports
   `validation_passed: true` plus an `error`, and the trace records it.
-- Judge models are reasoning models. `Gpt-oss-20b` at 512 output tokens answers in 1–3 s; a 160-token
-  budget returns an empty body, and `Gpt-oss-120b` times out.
+- Judge models are reasoning-model sensitive. `Gpt-oss-20b`-class judges with a 512-token budget answer
+  in 1–3 s; a 160-token budget returns an empty body, and `Gpt-oss-120b` times out. The deployed
+  `.env.guardrails` uses `cc-deepseek-v4-flash`, `GUARDRAIL_LLM_MAX_TOKENS=2048` and
+  `GUARDRAIL_LLM_TIMEOUT_S=60`; an empty Judge model dropdown leaves each rail on that service default.
 - `template_scope` is frozen in the form (`runtime_filled`): its policy arrives from the pipeline's
   prompt template at run time.
 - A saved config may still name a removed validator; the page shows it with "Not in the catalog" so

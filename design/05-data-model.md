@@ -81,7 +81,7 @@ rows live in the retrieval database, and the ingestion database must not depend 
 | Table | Purpose | Key columns | Relationships |
 |---|---|---|---|
 | `golden_datasets` | One evaluable dataset, uploaded or generated | `id`, `name` unique, `description`, `kind` (`single_turn`/`multi_turn`), `profile_id` FK indexed, `storage_bucket`, `storage_key`, `original_filename`, `source_format`, `row_count`, `version_id` FK SET NULL indexed | N-1 `dataset_profiles`; N-1 `synthetic_dataset_versions`; 1-N `golden_dataset_items`, `evaluation_runs` |
-| `golden_dataset_items` | One question row, its reference answer, expected sources and turns | `id`, `dataset_id` FK, `question`, `ground_truth_answer`, `expected_sources` JSONB, `turns` JSONB nullable, `metadata` JSONB | N-1 `golden_datasets`; 1-N `evaluation_run_items` |
+| `golden_dataset_items` | One question row, its reference answer, expected sources, gold passages and turns | `id`, `dataset_id` FK, `question`, `ground_truth_answer`, `expected_sources` JSONB, `reference_contexts` JSONB non-null default `[]` (migration 017), `turns` JSONB nullable, `metadata` JSONB | N-1 `golden_datasets`; 1-N `evaluation_run_items` |
 | `evaluation_runs` | One offline run with its resolved config and aggregate | `id`, `dataset_id` FK, `status` (queued/running/completed/failed), `config` JSONB, `aggregate_metrics` JSONB, `started_at`, `completed_at` | N-1 `golden_datasets`; 1-N `evaluation_run_items` |
 | `evaluation_run_items` | One row's retrieved chunks, per-stage metrics and answer | `id`, `run_id` FK, `dataset_item_id` FK, `status` (pending/completed/failed), `retrieved_chunks` JSONB, `retrieval_metrics` JSONB, `reranked_chunks` JSONB, `rerank_metrics` JSONB, `generated_answer`, `generation_metrics` JSONB, `generated_turns` JSONB, `error_message` | N-1 `evaluation_runs`, `golden_dataset_items` |
 
@@ -89,7 +89,7 @@ rows live in the retrieval database, and the ingestion database must not depend 
 
 | Table | Purpose | Key columns | Relationships |
 |---|---|---|---|
-| `guardrails_configs` | A named guard list, per-guard settings and phase mode | `id`, `name`, `description`, `guards` JSONB, `settings` JSONB, `mode` (`input`/`output`/`both`), `is_active` | 1-N `guardrails_traces`; referenced by `guardrails_eval_runs` |
+| `guardrails_configs` | A named guard list, per-guard settings and phase mode; a config's shared judge choice is stored as each model-taking guard's `settings[guard].model` | `id`, `name`, `description`, `guards` JSONB, `settings` JSONB, `mode` (`input`/`output`/`both`), `is_active` | 1-N `guardrails_traces`; referenced by `guardrails_eval_runs` |
 | `guardrails_traces` | The verdicts one phase wrote for one turn or one eval row | `id`, `config_id` FK SET NULL, `chat_message_id` (no FK), `query`, `response`, `blocked`, `blocked_by_guard`, `blocked_on`, `guard_results` JSONB | N-1 `guardrails_configs` |
 | `guardrails_golden_datasets` | A labelled guard dataset | `id`, `name` unique, `description` | 1-N items and runs (cascade) |
 | `guardrails_golden_dataset_items` | One labelled text with phase and expected outcome; pipeline extras live in `metadata` | `id`, `dataset_id` FK cascade, `text`, `phase`, `expected_blocked`, `expected_guard`, `category`, `metadata` JSONB | N-1 `guardrails_golden_datasets` |
@@ -125,7 +125,11 @@ so an old profile still reads and re-syncs. Assistant strategies are the six:
 Retrieval stores statuses as `String`, not enums: run `queued|running|completed|failed`, run item
 `pending|completed|failed`, guard item `completed|failed|skipped`, version
 `queued|running|completed|failed`, dataset kind `single_turn|multi_turn`, profile source
-`synthetic|manual`, guard run mode `service|pipeline`, trace mode `test|prod`.
+`synthetic|manual`, guard run mode `service|pipeline` (the page's `Both` choice creates two runs;
+no `both` mode is stored), trace mode `test|prod`. Evaluation run `config` JSONB also records
+resolved `judge_model` / `rerank_model` aliases, `*_model_replaced` values and pinned
+`ragas_enabled`; aggregate JSONB carries `judge_failures`, `judge_error_rate`, coverage and
+`stderr_*` / `ci95_*` keys beside the means.
 
 ## 5. Relationships at a glance
 
@@ -165,15 +169,20 @@ pipelines   1─N indexed_files (legacy ledger)
 Deletes: product destinations, product files and product source links cascade with the product.
 Source connectors and scrape rows cascade with the source. Guard datasets cascade to their items
 and runs; guard runs cascade to their items. `EvaluationRepository.delete_dataset` explicitly
-deletes the dataset's runs, run items and items first, then the dataset row.
+deletes the dataset's runs, run items and items first, then the dataset row. Uploading a new dataset
+over an existing kind inside a version calls that delete path; synthetic `Regenerate` instead
+releases the old dataset (`version_id = NULL`) and creates a new slot, leaving its rows and runs
+intact.
 
 ## 6. Migration discipline
 
 - One linear Alembic chain per database, one revision per change, a docstring that states why.
 - Retrieval: `rag-retrieval-chat-manager/backend/libs/database/alembic/versions`, revisions
-  `001`-`016`; head `016_guardrails_eval_mode.py` adds `guardrails_eval_runs.mode` and
-  `pipeline_slug`. Run `uv run rag-db-migrate` from `backend/` (it execs Alembic with cwd
-  `libs/database`).
+  `001`-`017`; head `017_golden_dataset_reference_contexts.py` adds
+  `golden_dataset_items.reference_contexts` (JSONB default `[]`) and backfills/splits the legacy
+  `metadata->>'reference_context'` mirror. Revision `016_guardrails_eval_mode.py` added
+  `guardrails_eval_runs.mode` and `pipeline_slug`. Run `uv run rag-db-migrate` from `backend/` (it
+  execs Alembic with cwd `libs/database`).
 - Ingestion: `rag-ingestion-manager/backend/alembic/versions`, revisions `001`-`019`; head
   `019_image_vision_strategy.py`. Run `uv run ingestion-db-migrate` from `backend/`; it retries 30
   times, two seconds apart, so a compose migrate service can wait for Postgres.
@@ -210,7 +219,7 @@ keeps those names for life; changing the name does not rename a store.
 - [ ] All 17 ingestion tables and all 19 retrieval tables exist with the columns named above.
 - [ ] `knowledge_product_files` is the fanout ledger, unique on (product, source, file_key).
 - [ ] `golden_datasets` is the only table the evaluator reads, and `version_id` links it back.
-- [ ] `guardrails_eval_runs.mode` and `pipeline_slug` exist, head `016`.
+- [ ] `golden_dataset_items.reference_contexts` exists and is backfilled, head `017`; `guardrails_eval_runs.mode` and `pipeline_slug` exist (`016`).
 - [ ] Ingestion migrations reach head `019`, linear, one revision per change.
 - [ ] Product store names are `kp_<slug>_<id8>` in Qdrant, OpenSearch and Postgres.
 - [ ] Dataset objects live only in `dataset-fabric`; page images under `_pages/`.

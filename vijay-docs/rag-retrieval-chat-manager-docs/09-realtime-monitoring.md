@@ -9,7 +9,26 @@ latencies and stage scores, read from one endpoint: `GET /chat/stats?limit=N`. I
 manual-refresh table, not a live stream.
 
 Traces themselves are stored in Postgres as rows, and the OpenTelemetry side is export-only. The
-collector fans one span stream out to Phoenix and Langfuse; the application names neither.
+collector fans the full span stream out to Phoenix and Langfuse, and a redacted copy to Grafana
+Cloud: the `input.value`/`output.value` and Langfuse input/output attributes are deleted on that
+pipeline, so Grafana shows latency and metadata but never prompt or answer text.
+
+The application also exports OTLP **metrics** to the same collector, which forwards them to Grafana
+Cloud's Prometheus: `rag.chat.duration`, `rag.stage.duration` (retrieve/rerank/generate),
+`rag.chat.chunks`, `rag.llm.errors`, `rag.guardrail.blocks`, `eval.row.duration`, `eval.run.duration`,
+`eval.rows.failed`, `eval.judge.failures`, plus the OTel GenAI conventions
+`gen_ai.client.operation.duration` (seconds) and `gen_ai.client.token.usage` (`gen_ai.token.type`).
+Every completion is also a CLIENT span named `chat <model>` with `gen_ai.request.model`,
+`gen_ai.response.model`, finish reasons and token usage. Instrument names and labels live in
+`libs/shared/src/rag_shared/metrics.py` and `libs/shared/src/rag_shared/genai.py`; labels are
+low-cardinality by design (no query, session or chunk id). `OTEL_METRICS_ENABLED=false` turns the
+app metrics off.
+
+Logs take the same route: `init_logs()` attaches an OTLP handler to the root logger, so every line
+is exported to the collector's `/v1/logs` and forwarded to Grafana. The handler stamps the active
+trace and span ids, so a log row links to its trace; a filter redacts bearer tokens and
+`api_key`/`token`/`password` pairs and truncates a message over 8000 characters.
+`OTEL_LOGS_ENABLED=false` turns the export off.
 
 There is no detail route under `/evaluations`. Per-message metrics are reached from the Chat page
 (`GET /chat/messages/{id}/metrics`); a trace is read in Phoenix or Langfuse through the header links.
@@ -127,10 +146,14 @@ trace without shared state. No span is emitted for `root_id`. A turn that joins 
 carries `rag.session_trace: true`. Ending the session writes one `rag.session` root with one
 `rag.chat.turn` child per pair, `rag.session.turns` and `rag.session.transcript`.
 
-**Collector.** `otel/otel-collector-config.yaml` receives OTLP on `4317` (gRPC) and `4318` (HTTP),
-processes with `memory_limiter`, `resource` and `batch`, and exports to `debug`,
-`otlp_http/langfuse` and `otlp_http/phoenix`. Metrics and logs go to `debug` only. All credentials
-come from `otel/.env` (gitignored); `otel/.env.example` is the template.
+**Collector.** `otel/otel-collector-config.yaml` receives OTLP on `4317` (gRPC) and `4318` (HTTP)
+and applies `memory_limiter`, resource attributes and `batch` before four pipelines:
+`traces` → `debug`, Phoenix and Langfuse with full spans; `traces/grafana` → `attributes/redact`
+(removes prompt/answer attributes) → Grafana Cloud; `traces/feedback` → filter keeping only
+`rag.chat`/`rag.chat.stream` → rag-api `POST /otlp/v1/traces`; `metrics` and `logs` → `debug` and
+Grafana Cloud. All credentials come from `otel/.env` (gitignored); `otel/.env.example` is the
+template. Dashboards and alert rules are declared in `otel/grafana/` and applied with
+`python otel/grafana/apply.py` (see `otel/grafana/README.md`).
 
 ## 5. Data and configuration touched
 
@@ -140,23 +163,35 @@ come from `otel/.env` (gitignored); `otel/.env.example` is the template.
 | `chat_messages` (role, query, answer, created_at) | yes | chat route |
 | `chat_pipeline_traces` (all columns above) | yes | chat route |
 | OTel spans | export only | — |
+| OTel metrics | export only | — |
+| OTel logs | export only | — |
 
 `VITE_LANGFUSE_TRACES_URL` and `VITE_PHOENIX_URL` are build-time settings; the collector endpoints
 are `LANGFUSE_OTLP_ENDPOINT`, `LANGFUSE_AUTH_HEADER`, `PHOENIX_OTLP_ENDPOINT`, `PHOENIX_API_KEY`,
-`PHOENIX_PROJECT_NAME` in `otel/.env`.
+`PHOENIX_PROJECT_NAME`, `GRAFANA_OTLP_ENDPOINT` and `GRAFANA_AUTH_HEADER` in `otel/.env`. The Grafana
+header is `Basic <base64(instanceId:token)>`; an SDK (not the collector) needs `Basic%20` instead of
+the space.
 
 ## 6. Limits and notes
 
-- No percentile, cache-hit, cost or token aggregates exist in the backend; the page shows none.
+- The page shows no percentile, cache-hit, cost or token aggregates; those are exported as OTel
+  metrics to Grafana (`gen_ai.client.token.usage`, `gen_ai.client.operation.duration`,
+  `rag.chat.duration`, `rag.stage.duration`, ...), not stored in Postgres.
 - The page never polls. The Chat page polls one message's metrics until `completed` or `failed`.
 - A trace row is written even for a blocked turn, but a blocked turn has no metrics row, so it does
   not appear in this table.
 - The `CRAG · N loops` badge and the iteration expander read `metrics.generation.sc_iterations` and
   `latency_ms.sc_loops`; nothing writes either key, so both stay inactive.
-- Token counts are read from `latency_ms` for the span but no library writes them, so they are
-  silently absent.
+- Token counts are recorded from the LiteLLM response's `usage` as the
+  `gen_ai.client.token.usage` metric and on the completion's `gen_ai.usage.*` span attributes;
+  they are not written into `latency_ms`, so the Postgres trace row still does not carry them.
 - Tracing never fails a turn: a missing collector, a rejected credential or a full queue costs
   traces, not answers. The target host must match where the API runs (`otel:4318` in compose,
   `localhost:4318` on the host).
 - Adding a backend is a collector change: add an exporter, add its credentials to `otel/.env` and
-  `.env.example`, and name it in the `traces` pipeline.
+  `.env.example`, and name it in the `traces`/`traces/grafana` pipeline (or the `metrics`/`logs`
+  pipeline for those signals).
+- `otel/grafana/apply.py` is separate from the collector: it talks to the Grafana HTTP API and
+  needs `GRAFANA_URL` plus a Grafana service-account token (`dashboards:write`, `folders:write`,
+  `alert.rules:write`, `datasources:read`). A `glc_…` grafana.com Cloud API key is not accepted by
+  the stack API. Run `python otel/grafana/apply.py --dry-run` to validate the bundled assets offline.

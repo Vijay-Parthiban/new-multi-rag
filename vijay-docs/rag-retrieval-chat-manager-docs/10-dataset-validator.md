@@ -128,6 +128,14 @@ answer, `trace_mode`, start time, and the sources read for the assistant message
 Every built row is validated with `GoldenDatasetItemPayload`; a validation error becomes
 `invalid_row` with the message as detail.
 
+**Trace enrichment.** After `build_item`, `append_rows` reads the graded turn's stored trace
+(`ChatRepository.get_trace_for_message`) and adds two things to the row: `reference_contexts`, the
+`content` of up to 20 reranked passages the turn was answered from, and a page on each source whose
+basename matches a traced chunk (`metadata.page_index + 1`, first match wins). A trace that is
+missing or unreadable leaves the row as built: no contexts, page-less sources. The row then scores
+the non-LLM context metrics against the passages it actually used, which is the closest thing to a
+gold passage a live turn has.
+
 **Append.** `POST /rows` accepts 1–50 rows. Duplicate sessions (`already_added`) and missing
 conversations are skipped; when nothing can be added and no dataset exists the route answers
 `422 NOTHING_TO_ADD`. The first successful add creates the dataset row for that kind

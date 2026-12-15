@@ -1,6 +1,6 @@
 # new-multi-rag — End-to-End Architecture (both projects)
 
-**Last updated:** 2026-12-01
+**Last updated:** 2026-12-15
 
 ## 1. System overview
 
@@ -14,7 +14,9 @@ Two decoupled projects share one data tier:
 | LiteLLM proxy | 4000 | — | The only model gateway for chat, embeddings, rerank and judges |
 
 Infrastructure: Postgres (5432), Redis (6379), Qdrant (6333), MinIO (9000), OpenSearch (9200),
-OTel collector (4317/4318). All are containers declared by the ingestion compose.
+OTel collector (4317/4318), which fans full traces to Phoenix and Langfuse, a redacted trace copy
+plus OTLP metrics and logs to Grafana Cloud, and chat-turn spans back to rag-api. All but the SaaS
+backends and the Grafana provisioning assets are containers declared by the ingestion compose.
 
 ## 2. Ingestion path
 
@@ -45,13 +47,19 @@ OTel collector (4317/4318). All are containers declared by the ingestion compose
 1. **Resolve the assistant.** `GET /api/pipelines/by-slug/<slug>` on the ingestion API returns the
    pipeline, its Knowledge Product and the stores it reads; the RAG API resolves the stores and
    the embedding model per turn.
-2. **Retrieve.** Hybrid by default: one Qdrant query with a dense prefetch and a sparse prefetch,
-   fused with reciprocal rank fusion; a lexical strategy reads OpenSearch, a dense strategy reads
-   Qdrant alone. `retrieve_limit` defaults to 20.
-3. **Rerank.** Optional, per pipeline (`rerank_enabled`, `rerank_model`, `rerank_top_k`). The
-   default `nvidia-rerank` is end of life, so rerank must be off or pointed at a live model.
+2. **Retrieve.** The assistant's configured strategy is authoritative: `vector` reads Qdrant dense,
+   `lexical` reads OpenSearch BM25, `hybrid` reads both and fuses with reciprocal rank fusion; the
+   reasoning patterns `self_rag` and `corrective` wrap whichever base mode the product serves.
+   `retrieve_limit` defaults to 20. The legacy scrape path uses dense/sparse/hybrid modes against
+   `scrape_embeddings`.
+3. **Rerank.** Optional, per pipeline (`rerank_enabled`, `rerank_model`, `rerank_top_k`). The live
+   default is `nvidia-nemotron-3.5-rerank-8b`; chat fails loudly on a retired alias, while offline
+   evaluation resolves judge/rerank against LiteLLM `GET /v1/model/info`, falls back to live models
+   and records `*_model_replaced`.
 4. **Generate.** LiteLLM chat completion with the pipeline's model and prompt template, streaming
-   over SSE. Image chunks take the vision pass; a fusion pass combines text and image answers.
+   over SSE. Image chunks take the vision pass; a fusion pass combines text and image answers. Each
+   text completion is a `chat <model>` GenAI CLIENT span with token/operation metrics; usage tokens
+   are recorded, not stored in `latency_ms`.
 5. **Session memory.** Only for a product with an enabled Redis destination. A follow-up is
    rewritten into a standalone question, the transcript is stored under the session prefix, and
    `GET`/`DELETE /api/assistants/<slug>/sessions/<id>` expose it.
@@ -83,22 +91,33 @@ message trace and the monitoring page.
 
 - Dataset sources: uploaded (CSV/JSON/JSONL), generated (synthetic or dataset-validator), and the
   bundled golden files.
-- Row schema: `question`, `ground_truth_answer`, `expected_sources` (`{name, page?}`), `turns`
-  (multi-turn), `metadata`. Stored as canonical JSONL in the dataset-fabric bucket and as
+- Row schema: `question`, `ground_truth_answer`, `expected_sources` (`{name, page?}`),
+  `reference_contexts` (gold passages for the non-LLM context pair), `turns` (multi-turn),
+  `metadata`. Stored as canonical JSONL in the dataset-fabric bucket and as
   `golden_datasets`/`golden_dataset_items` rows.
-- Metrics: retrieval `precision/recall/hit/ndcg_at_k`, `mrr`, `map`; rerank `ndcg*` and `mrr_*`;
-  judge context precision/recall/entity recall, faithfulness, answer relevancy, answer
-  correctness, semantic similarity, factual correctness, BLEU/ROUGE/chrF; custom
-  `behavior_match`/`keypoint_coverage`; latency `p50/p95`.
+- Metrics: retrieval `precision/recall/hit/ndcg_at_k`, `mrr`, `map`, and the judge-free
+  `nonllm_context_recall`/`nonllm_context_precision` against the row's gold passages; rerank
+  `ndcg*` and `mrr_*`; judge context precision/recall/entity recall (entity recall off by default),
+  faithfulness, answer relevancy, answer correctness, semantic similarity, factual correctness,
+  BLEU/ROUGE/chrF; custom `behavior_match`/`keypoint_coverage`; latency `p50/p95`.
 - A metric with no input is absent with a reason (`no_expected_sources`, `no_reference`,
-  `no_contexts`), never a zero. Coverage per stage is stored on the aggregate.
-- Multi-turn rows replay every user turn and score the last answer.
+  `no_reference_contexts`, `no_contexts`, `refusal_row`), never a zero. A judge timeout/error is
+  stored as `judge_timeout`/`judge_error` and counted in `judge_failures` / `judge_error_rate`.
+  Coverage per stage, means' `stderr_*`, 95% `ci95_*` and p50/p95 are stored on the aggregate.
+- A coverage preview (`GET /evaluate/datasets/{id}/coverage`) states per-family full/partial/none
+  status and warnings before a run starts; the Offline Evaluation page renders it under the
+  dataset-kind radios. Before creating a run, the API resolves judge/rerank roles via LiteLLM
+  `GET /v1/model/info` and stores the aliases actually used (and any replacement).
+- Multi-turn rows replay every user turn and score the last answer. Offline runs use the
+  pipeline's retrieval strategy, stores, models and session memory, but not its prompt template or
+  guardrails config (those are scored live or by Guard Evaluation).
 
 **Guard evaluation** has its own runs and datasets: `service` mode calls `/validate` per row;
 `pipeline` mode posts each row through `/api/assistants/<slug>/chat` and reads the traces. The
 aggregate reports block accuracy, benign pass, over-block, severity-weighted recall, mask
 correctness, infra error rate, detection recall and flag false alarms, with unverified rails
-called out separately.
+called out separately. The page's `Both` choice creates two sequential runs (`service` then
+`pipeline`); there is no stored `both` mode.
 
 ## 6. Storage and naming
 
@@ -118,25 +137,39 @@ called out separately.
   `retrieval-web`, `scraper-api`, `scraper-worker`). Hot reload for the APIs and frontends.
 - On Windows the RQ workers must use `--worker-class rq.worker.SimpleWorker`.
 - Exactly one `eval` worker: several workers with different code versions produce inconsistent
-  evaluation numbers.
+  evaluation numbers. Drain its stdout to a file/supervisor (a stalled pipe can block a run), set
+  `eval_row_concurrency` (default 1) only after the proxy is shown to hold concurrent judge prompts,
+  and restart it after a change to `eval_core`.
 - `uv sync --all-packages` is required in the retrieval backend; the root project has no
   dependencies of its own.
+- Observability: `rag-api` and `eval-worker` call `init_tracing()`, `init_metrics()` and
+  `init_logs()`; collector credentials live in gitignored `otel/.env`; Grafana dashboards/alerts
+  are applied from `otel/grafana/apply.py` (service-account token + Prometheus/Mimir datasource).
 
-## 8. Known constraints (2026-12-01)
+## 8. Known constraints (2026-12-15)
 
 - The corpus collections are 2048-dimensional; only a 2048-dimension embedding model can write to
   them without a rebuild.
-- `nvidia-rerank` is end of life. Rerank is enabled by default in the retrieval config, so a
-  pipeline must disable it or name a live model.
-- The LiteLLM proxy serves a fixed model list and enforces provider quotas (the Groq daily token
-  limit was the cause of an earlier 500/503 wave). The guardrails service depends on the same
-  proxy for its LLM rails.
-- `reference_context` in uploaded datasets is stored but not scored; retrieval gold sources drive
-  the retrieval and rerank metrics.
+- `nvidia-rerank` is retired; the default rerank alias is now `nvidia-nemotron-3.5-rerank-8b`.
+  Chat fails loudly if a pipeline pins a retired alias; offline run creation resolves judge/rerank
+  from LiteLLM `/v1/model/info`, falls back and records `*_model_replaced`.
+- The LiteLLM proxy serves a fixed model list and enforces provider quotas. The guardrails service
+  and offline judge metrics depend on the same proxy; judge failures are recorded as
+  `judge_timeout`/`judge_error` and counted (`judge_failures`, `judge_error_rate`). Guardrails
+  rails fail open on transport errors.
+- `ragas_context_entity_recall_enabled` defaults to false (slow/expensive); the judge-free
+  `nonllm_context_recall`/`nonllm_context_precision` pair scores `reference_contexts` without the
+  judge. `eval_row_concurrency` defaults to 1.
+- Offline evaluation cannot score `image_vision` (`422 STRATEGY_NOT_EVALUABLE`), scores only the
+  final answer of multi-turn rows, and does not apply a pipeline's prompt template or guardrails
+  config. Synthetic rows do not emit `question_type`/`category` metadata, so the per-category
+  aggregate is empty unless `additional_metadata` supplies it.
+- Uploaded dataset re-upload within a version and dataset/version deletion cascade evaluation runs;
+  synthetic Regenerate is copy-on-write. Prompts and guard/pipeline configs have no version history.
 
 ## 9. Where the detail lives
 
 - Ingestion: `rag-ingestion-manager-docs/overall-rag-ingestion-manager.md` and its five page docs.
 - Retrieval: `rag-retrieval-chat-manager-docs/overall-rag-retrieval-chat-manager.md` and its
   sixteen page docs.
-- Operations: `two_project_run.md`.
+- Operations: `two_project_run.md`; Grafana provisioning: `otel/grafana/README.md`.

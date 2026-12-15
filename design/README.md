@@ -4,7 +4,7 @@ This folder is the design and implementation specification for the `new-multi-ra
 written so a coding agent can recreate both projects, database schemas, services and frontends
 from these documents plus the repository.
 
-**Last updated:** 2026-12-01. The design follows arc42 for architecture, IEEE 1016 viewpoints for
+**Last updated:** 2026-12-15. The design follows arc42 for architecture, IEEE 1016 viewpoints for
 the design description, ADRs for decisions, and AGENTS.md conventions for agent instructions
 (see `outputs/agent-ready-sdd-brief.md` for why).
 
@@ -63,10 +63,16 @@ These come from the running system and break the platform if ignored.
 4. **LiteLLM is the only model gateway.** No SDK talks to a provider directly; model names are the
    proxy's names.
 5. **A metric with no input is absent with a reason, never zero.** Guardrails and offline
-   evaluation both follow this rule.
+   evaluation both follow this rule. Judge failures are recorded (`judge_timeout` / `judge_error`)
+   and counted (`judge_failures`, `judge_error_rate`); gold passages in `reference_contexts`
+   score the judge-free `nonllm_context_*` pair.
 6. **Guardrail actions are data.** `fix` repairs and continues; `noop` and `exception` stop the
    turn. Never hard-code a block decision.
 7. **One evaluation worker.** Two workers with different code versions produce inconsistent runs.
+8. **Evaluation models are resolved against LiteLLM's catalog.** A retired judge or rerank alias
+   is replaced from `GET /v1/model/info` and the replaced name is stored on the run.
+9. **Synthetic regeneration is copy-on-write.** A regenerate creates a new dataset slot and moves
+   the version link; the old dataset and its evaluation runs remain.
 
 ## Relationship to other documentation
 
@@ -74,3 +80,5 @@ These come from the running system and break the platform if ignored.
   page calls). The design set here is the build specification; the page docs are the usage
   reference.
 - `outputs/` holds research briefs and their provenance.
+- `otel/grafana/` holds the Grafana dashboards, alert rules and the API apply script; its README is
+  the operator guide.

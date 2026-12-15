@@ -12,7 +12,7 @@ grounded chat answers, and proves the quality of both halves. Two projects split
 |---|---|---|
 | Ingest any document source into a queryable Knowledge Product | ingestion manager | A source syncs, parses, chunks and writes all enabled destinations |
 | Answer questions with citations, streaming and guardrails | retrieval manager | A chat turn returns an answer grounded in retrieved passages |
-| Evaluate retrieval, generation and guardrails objectively | retrieval manager | Offline runs with per-stage metrics and explicit coverage |
+| Evaluate retrieval, generation and guardrails objectively | retrieval manager | Offline runs with per-stage metrics, explicit coverage, gold-passage context checks and a pre-run coverage preview |
 | Keep datasets, evaluation and guardrails reproducible | both | Every run stores its config, dataset and per-row results |
 | Run on a developer laptop, no cloud dependency beyond the model proxy | both | Host processes + local containers |
 
@@ -33,18 +33,19 @@ grounded chat answers, and proves the quality of both halves. Two projects split
 |---|---|
 | Grounding | An answer cites the passages it used; an unsupported answer can be blocked by the fact rail |
 | Isolation | Two Knowledge Products never share a vector collection, index or relational schema |
-| Reproducibility | A run stores its config, seed, dataset and per-row scores; the same input reproduces the sample |
-| Honesty | A metric without input is absent with a reason; coverage is reported per stage |
-| Operability | One command starts dependencies; each app process has its own port and log |
+| Reproducibility | A run stores its config, seed, dataset and per-row scores; the same input reproduces the sample. Judge and rerank aliases are resolved against LiteLLM and any replacement is stored on the run |
+| Honesty | A metric without input is absent with a reason; coverage is reported per stage. A failed judge call is recorded (`judge_timeout`/`judge_error`) and counted in `judge_failures` / `judge_error_rate`, never hidden |
+| Operability | One command starts dependencies; each app process has its own port and log; metrics and logs export beside traces |
 | Extensibility | A new destination, chunk strategy, guard or metric is additive, not a rewrite |
+| Observability | Traces, metrics and logs reach Grafana Cloud (Grafana traces are redacted) and Phoenix/Langfuse; dashboards and alert rules live under `otel/grafana/` |
 
 ## 4. Constraints
 
 | Constraint | Consequence |
 |---|---|
-| LiteLLM is the only model gateway; the proxy's model list is the authority | Model names in code are proxy names; an EOL model fails loudly (410/400) |
-| The embedding model is fixed per collection dimension (2048 today) | A 4096-dimension model needs a rebuilt collection |
-| `nvidia-rerank` is end of life | Rerank must be disabled per pipeline or pointed at a live model |
+| LiteLLM is the only model gateway; the proxy's model list is the authority | Model names in code are proxy names; an EOL model fails loudly in chat (410/400). Offline evaluation resolves judge/rerank roles against `GET /v1/model/info` and stores the replacement name on the run |
+| The embedding model is fixed per collection dimension (2048 today) | A 4096-dimension model needs a rebuilt collection. Code defaults and `.env.example` use `nvidia-embed-nemo3.5-1B-multimodal`; a local `.env` can still override with a retired alias |
+| Live defaults are `cc-deepseek-v4-flash` (chat/judge) and `nvidia-nemotron-3.5-rerank-8b` (rerank) | Older aliases such as `nvidia-rerank` and `nvidia-embed-textonly` are retired; a pipeline must name a live model or disable rerank |
 | The corpus and datasets share one MinIO deployment | Dataset files go to `dataset-fabric`, never to a source bucket |
 | Windows is a supported dev host | RQ workers need `SimpleWorker`; `npx vite` must be run through `node` |
 | Single Postgres pair, single Redis, single Qdrant | No multi-tenant row-level isolation beyond per-product names |
@@ -68,7 +69,8 @@ grounded chat answers, and proves the quality of both halves. Two projects split
                                                      ├──▶ LiteLLM :4000 (chat, embeddings, rerank)
                                                      ├──▶ guardrails :18000 (rails)
                                                      ├──▶ Redis (sessions, eval queue)
-                                                     └──▶ OTel collector :4318 → Phoenix / Langfuse
+                                                     └──▶ OTel collector :4318 → traces: Phoenix / Langfuse / Grafana Cloud (redacted),
+                                                          metrics+logs: Grafana Cloud; feedback spans → rag-api /otlp/v1/traces
 ```
 
 External systems: document providers (Google Drive, S3, Azure Blob via NiFi; manual uploads),
@@ -101,21 +103,26 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
 
 - GRD-1 Configure a guard list, mode and per-guard settings including `on_fail`.
 - GRD-2 Run input, retrieval and output rails on every turn; record a trace per phase.
-- GRD-3 Evaluate a config against a golden dataset in service or pipeline mode.
+- GRD-3 Evaluate a config against a golden dataset in service mode (/validate) or pipeline mode
+  (the real assistant chat route); the page's Both choice issues two sequential runs.
 
 ### Datasets and evaluation
 
-- EVL-1 Import datasets (CSV/JSON/JSONL), generate them (synthetic, validator), or use the golden set.
-- EVL-2 Score retrieval, rerank, generation and latency per row; aggregate with coverage.
-- EVL-3 Report undefined metrics as absent with a reason.
+- EVL-1 Import datasets (CSV/JSON/JSONL), generate them (synthetic, validator), or use the golden set
+  and preview what the rows can score before a run starts.
+- EVL-2 Score retrieval, rerank, judge-free context metrics against gold passages, LLM-judge
+  generation metrics, custom checks and latency per row; aggregate with coverage, standard error and
+  a 95% interval.
+- EVL-3 Report undefined metrics as absent with a reason, including judge failures; never zero.
 - EVL-4 Replay multi-turn rows and score the final answer.
-- EVL-5 Verify each guardrail rail independently, per config.
+- EVL-5 Verify each guardrail rail independently, per config, in service and pipeline modes.
 
 ### Operations
 
 - OPS-1 One command for dependencies; one process per app component.
 - OPS-2 Migrations for both databases, idempotent at boot.
-- OPS-3 Traces and metrics exported over OTLP.
+- OPS-3 Traces, metrics and logs exported over OTLP; Grafana dashboards and alert rules are
+  versioned in `otel/grafana/` and applied through its API script.
 
 ## 7. Out of scope
 
@@ -132,7 +139,8 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
 | Pipeline / assistant | A chat configuration for one KP, addressable by `slug` |
 | Ingestion Profile | A reusable bundle of chunking, modality and embedding settings plus destinations |
 | Destination | One of the four store types a profile enables |
-| Golden dataset | A set of questions with reference answers and expected sources |
+| Golden dataset | A set of questions with reference answers, expected sources and optional gold passages |
+| Reference contexts | The row's gold passages (`golden_dataset_items.reference_contexts`) scored by the judge-free `nonllm_context_*` pair |
 | Rail | One guardrail check in a phase |
 | Run | One evaluation execution with stored config, rows and aggregate |
 
@@ -142,6 +150,8 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
 - [ ] A source sync reaches all four destination types.
 - [ ] A chat turn returns a grounded answer with sources.
 - [ ] An offline run reports per-stage metrics with coverage.
+- [ ] A dataset with `reference_contexts` scores `nonllm_context_recall` / `nonllm_context_precision`, and the coverage preview names every unscoreable family before a run.
 - [ ] A guard evaluation run executes in service and pipeline modes.
+- [ ] The collector fans traces to Phoenix/Langfuse, a redacted copy to Grafana Cloud, and metrics/logs to Grafana Cloud; `otel/grafana/apply.py --dry-run` validates dashboards and alert rules.
 - [ ] Every model call goes through LiteLLM.
 - [ ] The invariants in `design/README.md` hold.

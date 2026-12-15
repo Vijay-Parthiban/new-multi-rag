@@ -96,20 +96,20 @@ survives a restart when Redis memory is enabled.
 
 | Task | Evidence file |
 |---|---|
-| OTel spans per turn and per stage | `libs/shared/tracing.py` |
-| Collector to Phoenix and Langfuse | `otel/` |
+| OTel spans per turn/stage and GenAI client spans | `libs/shared/tracing.py`, `libs/shared/genai.py` |
+| OTLP metrics, logs and collector fanout | `libs/shared/metrics.py`, `libs/shared/logs.py`, `otel/otel-collector-config.yaml` (Phoenix, Langfuse, Grafana Cloud redacted traces, metrics/logs, feedback) |
 | Chat metrics worker (RAGAS triad) | `tasks.compute_chat_metrics` |
-| Monitoring page and trace detail | `pages/...Monitoring`, `Trace` routes |
+| Monitoring page, trace detail, Grafana provisioning | `pages/...Monitoring`, `otel/grafana/apply.py`, `otel/grafana/dashboards/`, `otel/grafana/alerts/rules.json` |
 
-**Acceptance:** a turn appears in both backends; metrics land on the message trace.
-**Status:** Done.
+**Acceptance:** a turn appears in Phoenix/Langfuse and (redacted) in Grafana Cloud; metrics and logs reach Grafana; the three dashboards and seven alert rules apply through `apply.py`.
+**Status:** Done; Grafana dashboards and alerts were applied through the service-account token; the collector routes traces, a redacted trace copy, metrics and logs to their backends.
 
 ## M8 — Guardrails
 
 | Task | Evidence file |
 |---|---|
 | Guardrails service catalog and `/validate` | `guardrails-service/server.py`, `config.py`, `nemo.py` |
-| Config CRUD, traces, stats | `routes/guardrails.py` |
+| Config CRUD (duplicate + shared judge dropdown), traces, stats | `routes/guardrails.py`, `GuardrailsConfigPage.tsx` |
 | Config and Traces pages | `GuardrailsConfigPage`, `GuardrailsTracesPage` |
 | `on_fail` honoured by `check_blocked` | `rag_shared/guardrails_client.py` |
 
@@ -127,22 +127,23 @@ survives a restart when Redis memory is enabled.
 | Pages: uploaded, synthetic, validator | `pages/*` |
 
 **Acceptance:** each source produces a dataset the Offline Evaluation page can select; rows follow
-the canonical schema; files land in `dataset-fabric`.
-**Status:** Done; `reference_context` is stored but not scored.
+the canonical schema with `reference_contexts`; files land in `dataset-fabric`.
+**Status:** Done; every producer populates `reference_contexts` (migration `017`), synthetic regeneration is copy-on-write, and the Dataset Validator enriches rows from the graded turn's trace.
 
 ## M10 — Offline evaluation
 
 | Task | Evidence file |
 |---|---|
-| Run creation, queue, worker loop | `routes/evaluate.py`, `tasks.run_evaluation` |
-| Metric blocks and skip reasons | `eval_core/runner.py` |
-| Aggregate with coverage and percentiles | `eval_core/aggregate*` |
-| Judge wave, concurrency, timeouts | `eval_core/ragas_client.py`, `run_config` |
+| Run creation with LiteLLM model-role resolution, queue, worker loop | `routes/evaluate.py`, `eval_core/model_catalog.py`, `tasks.run_evaluation` |
+| Metric blocks and skip reasons (incl. judge failures) | `eval_core/runner.py`, `ragas_client.py` |
+| Judge-free context metrics on `reference_contexts` | `eval_core/ragas_client.py` (`nonllm_context_*`), migration `017` |
+| Coverage preview API + UI card | `eval_core/coverage.py`, `GET /evaluate/datasets/{id}/coverage`, `GoldenEvaluationsPage.tsx` |
+| Aggregate with coverage, percentiles, standard error/95% CI, judge health | `repositories/evaluation_repository.py` |
+| Judge wave, concurrency default 1, timeouts | `eval_core/ragas_client.py`, `run_config` (`eval_row_concurrency=1`) |
 | Evaluation pages and run detail | `GoldenEvaluationsPage`, `EvalRunDetailPage` |
 
-**Acceptance:** a run reports retrieval, rerank, judge and latency blocks; undefined metrics are
-absent with reasons; a multi-turn row replays its turns.
-**Status:** Done; metric set as in `design/10-evaluation-spec.md`.
+**Acceptance:** a run reports retrieval, rerank, judge, judge-free context and latency blocks; undefined metrics are absent with reasons (including `no_reference_contexts`, `judge_timeout`, `judge_error`); the aggregate carries `stderr_*`/`ci95_*`, coverage and `judge_failures`/`judge_error_rate`; the coverage preview states per-family status before a run; a multi-turn row replays its turns; retired judge/rerank aliases are recorded when replaced.
+**Status:** Done; metric set as in `design/10-evaluation-spec.md`. Offline runs do not apply a pipeline prompt template or guardrails config (see known gaps).
 
 ## M11 — Guard evaluation
 
@@ -157,7 +158,7 @@ absent with reasons; a multi-turn row replays its turns.
 
 **Acceptance:** service run per rail; pipeline run reads traces; a rail absent from the config is
 skipped; a rail behind an earlier block is unverified.
-**Status:** Done; pipeline mode depends on the chat path being healthy (model quota, embeddings).
+**Status:** Done; page Both issues two sequential runs; pipeline mode depends on the chat path being healthy (model quota, embeddings).
 
 ## M12 — Hardening and documentation
 
@@ -171,13 +172,14 @@ skipped; a rail behind an earlier block is unverified.
 
 ## Known gaps carried into the next iteration
 
-1. `reference_context` is parsed and stored but never scored; the judge path uses only the reference
-   answer.
-2. Synthetic rows name one source file and no page, so retrieval precision is pessimistic.
-3. Multi-turn rows score the final answer only; no conversational metric.
-4. No confidence intervals on judge metrics with small row counts.
-5. Rerank is unavailable until a live model replaces the EOL one.
-6. Guardrails LLM rails depend on the shared proxy; a provider quota failure fails rails open.
+1. Multi-turn rows replay every user turn but score only the final answer; no conversation-level or per-turn metrics exist.
+2. `image_vision` cannot be scored offline (422 `STRATEGY_NOT_EVALUABLE` on the run route and page).
+3. Offline evaluation uses the pipeline's retrieval strategy, stores, models and session memory, but not its prompt template or guardrails config; those are measured only live or through Guard Evaluation. Run config also does not pin prompt/guard versions.
+4. GraphRAG, structured/SQL retrieval and adaptive query routing are not implemented; `router_enabled`, `rag_mode` and `self_corrective_max_loops` stay in `EvalRunConfig` but are inert (`PipelineConfig` has no such fields).
+5. Uploaded dataset re-upload inside a version and dataset/version deletion cascade evaluation runs; synthetic Regenerate is copy-on-write. Prompts, guard configs, pipelines and ingestion profiles have no version history.
+6. Guardrails LLM rails depend on the shared proxy and fail open on provider failures; offline judge failures are recorded and counted (`judge_timeout`/`judge_error`, `judge_failures`, `judge_error_rate`), but the affected scores are still absent.
+7. `shared-contracts` is consumed by the retrieval Knowledge Product proxy and `scripts/e2e_kp_contract.py`, not imported by the ingestion backend; wire compatibility is verified by that manual contract script.
+8. `eval_row_concurrency` defaults to 1 until LiteLLM is shown to hold concurrent judge prompts; the eval worker's stdout must be drained to a file/supervisor, and the worker restarted after `eval_core` changes.
 
 ## Order to rebuild in a new environment
 
@@ -191,6 +193,7 @@ Each milestone ends with its acceptance check from this file and the matching se
 
 - [ ] Milestones completed in the order above.
 - [ ] Every acceptance check run, not assumed.
-- [ ] Migration heads: ingestion `019`, retrieval `016`.
-- [ ] One `eval` worker.
+- [ ] Migration heads: ingestion `019`, retrieval `017`.
+- [ ] One `eval` worker, output drained to a file/supervisor, `eval_row_concurrency=1`.
+- [ ] Coverage preview, reference-context non-LLM metrics, model-catalog resolution and copy-on-write regeneration are in place.
 - [ ] Known gaps listed and reproduced before they are "fixed".

@@ -30,10 +30,10 @@ match so both do not switch on. Requests go to `RAG_API_URL` (port `8001`).
 |  (*) Only Single turn   n rows · <filename>         |  name · strategy · product                 |
 |  ( ) Only Multi-Turn    not uploaded (frozen)       |  strategy, chat model, sampling            |
 |  "Not uploaded for this profile" on a missing kind  |  prompt template, guardrails              |
-|                                                     |  product, modality                         |
-|                                                     |  Memory: enabled · 86400 s TTL             |
+|  Coverage · x/n sources · x/n reference contexts    |  product, modality                         |
+|    x/n answers · warnings in alert boxes            |  Memory: enabled · 86400 s TTL             |
 |                                                     |  chunking, retrieval, the three stores     |
-|                                                     |  Rows to test [ 5 ]                        |
+|                                                     |  Rows to test [ 3 ]                        |
 |                                                     |  LLM-as-a-judge [ Service default ]        |
 |                                                     |  [gate banner when one applies]            |
 |                                                     |  [Run evaluation on N rows]                |
@@ -82,6 +82,7 @@ prompt". The **Memory** row reads `enabled · <n> s TTL` or `none · <reason>`.
 | `GET` | `/evaluate/runs/{run_id}` | Run status, progress, aggregate metrics, diagnosis |
 | `GET` | `/evaluate/runs/{run_id}/items` | Per-item scores and chunks |
 | `GET` | `/evaluate/datasets/{dataset_id}/runs` | Runs of the chosen dataset |
+| `GET` | `/evaluate/datasets/{dataset_id}/coverage` | What the dataset's rows can score, before a run |
 
 `POST /evaluate/runs` body: `{dataset_id, config}`. The page fills `config` with `rag_strategy`,
 `retrieve_limit`, `rerank_enabled`, `rerank_model`, `top_k`, `generation_model`, `pipeline_slug`,
@@ -92,16 +93,22 @@ random sample.
 
 ## 4. Backend behaviour
 
-**Run creation.** The route is `async def` and does four things before it enqueues:
+**Run creation.** The route is `async def` and does five things before it enqueues:
 
 1. Refuses `image_vision` with `422 STRATEGY_NOT_EVALUABLE`.
 2. Resolves `retrieval_mode` (`dense`), `retrieve_limit` (20), `rerank_enabled` (true),
-   `rerank_model` (`nvidia-rerank`) and `top_k` (5) from the request, then the pipeline, then the
-   deployment defaults. `rerank_model` is the pipeline's pinned model or the deployment's.
+   `rerank_model` and `top_k` (5) from the request, then the pipeline, then the deployment defaults.
+   `rerank_model` is the pipeline's pinned model or the deployment's.
 3. Resolves the session-memory handle from `pipeline_slug`: `_resolve_assistant` returns
    `pipeline["_session_memory"]`, and the `(prefix, ttl)` tuple is written into the stored config.
    The Redis namespace never reaches the browser.
-4. Stores the run `queued` and enqueues `eval_worker.tasks.run_evaluation` on the RQ `eval` queue
+4. Resolves the judge and reranker against LiteLLM's own catalog (`GET /v1/model/info`): a name the
+   proxy does not serve for that role is replaced by the live fallback, and the replaced name is
+   stored on the run (`judge_model_replaced`, `rerank_model_replaced`). The judge, `ragas_enabled`
+   and reranker that actually ran are pinned into the stored config, so a run can be read after the
+   deployment changes. Defaults: judge/chat `cc-deepseek-v4-flash`, reranker
+   `nvidia-nemotron-3.5-rerank-8b`, embeddings `nvidia-embed-nemo3.5-1B-multimodal`.
+5. Stores the run `queued` and enqueues `eval_worker.tasks.run_evaluation` on the RQ `eval` queue
    (default timeout 3600 s).
 
 **Worker.** `run_evaluation(run_id)` marks the run `running`, rebuilds a `PipelineConfig` from the
@@ -147,11 +154,20 @@ same binary gain.
 | `recall_at_k` | expected sources matched in the top k / total expected |
 | `hit_at_k` | 1.0 if any expected source is in the top k |
 | `ndcg_at_k` | binary-gain DCG over the top k divided by the ideal DCG |
+| `nonllm_context_recall` | share of the row's `reference_contexts` that a retrieved passage covers, by text overlap (RAGAS `NonLLMContextRecall` via `rapidfuzz`) |
+| `nonllm_context_precision` | share of retrieved passages that cover a reference passage (RAGAS `NonLLMContextPrecisionWithReference`) |
 | `effective_query` | the standalone question a session turn was rewritten into; stored only when it changed |
 
 With no expected sources the block is **empty**, not zero. Source matching is name-substring after
 normalisation (URL `netloc + path`, otherwise basename), with an optional exact page comparison
-(`metadata.page_index + 1`).
+(`metadata.page_index + 1`). A source is `{name}` or `{name, page}`: a page-less source matches any
+page of that file, a paged source only that page.
+
+The two `nonllm_*` keys score the dataset side of the retrieval block: they compare the retrieved
+passages with the row's own gold passages (`reference_contexts`) and need no judge, so they run even
+when `ragas_enabled` is false. They land in the retrieval block, are skipped with
+`no_reference_contexts` on a row that carries none, and are skipped with `no_contexts` when the run
+returned no passages.
 
 ### 5.2 Reranking
 
@@ -203,17 +219,39 @@ absent from the means instead of averaging in as a zero:
 |---|---|---|
 | `no_expected_sources` | every retrieval and rerank metric | the row has no expected sources |
 | `no_reference` | every judge retrieval and judge generation metric | the row has no ground-truth answer |
-| `no_contexts` | every judge retrieval metric | the run produced no reranked passages |
+| `no_reference_contexts` | `nonllm_context_recall`, `nonllm_context_precision` | the row carries no gold passages |
+| `no_contexts` | every retrieval and generation context metric | the run produced no reranked passages |
+| `refusal_row` | every context metric | `metadata.expected_behavior` is `refuse_or_abstain`, so the row aims at no passage |
+| `judge_timeout` | the metric whose judge call timed out | the proxy or upstream did not answer before the client gave up |
+| `judge_error` | the metric whose judge call raised | an invalid or failed judge response (schema, transport, parse) |
+
+A judge failure is recorded, not hidden: the metric is absent from the mean **and** its name
+carries `judge_timeout`/`judge_error`, so the run shows the measurement gap. The aggregate adds
+`judge_failures` (count) and `judge_error_rate` (failures over failed plus scored judge metrics).
+
+**Coverage preview.** `GET /evaluate/datasets/{dataset_id}/coverage` reads the dataset's rows and
+returns counts (`rows_with_ground_truth`, `rows_with_expected_sources`,
+`rows_with_reference_contexts`, `rows_with_turns`), a predicted status (`full` / `partial` / `none`)
+for each scoreable family (`retrieval`, `rerank`, `context_llm`, `context_nonllm`,
+`generation_reference`, `custom`), and warnings. The page fetches it when the dataset changes and
+shows it under the kind radios, so a dataset that cannot score retrieval says so before a run
+starts. Nothing is blocked: the preview only states what the rows carry. It lives in
+`eval_core/coverage.py::preview_coverage`, a pure function over row dicts.
 
 The aggregate groups each stage's mean, and when the key ends in `_ms` also `p50_<key>` and
-`p95_<key>`. It carries a `coverage` block per stage: the number of rows each metric could score. A
-mean over 2 rows and a mean over 40 read the same without it.
+`p95_<key>`. With more than one row it also carries `stderr_<key>` and `ci95_low_<key>` /
+`ci95_high_<key>`, so a mean over three rows reads as an estimate rather than a fact. It carries a
+`coverage` block per stage: the number of rows each metric could score. The page prints the interval
+under the mean and hides `stderr_`/`ci95_` from the card grid.
 
 `aggregate_run_metrics` returns:
 
 ```
 {
-  "retrieval":  { "mean_mrr", "mean_map", "mean_precision_at_5", ..., "p50_retrieve_ms", ... },
+  "retrieval":  { "mean_mrr", "mean_map", "mean_precision_at_5", ...,
+                  "mean_nonllm_context_recall", "mean_nonllm_context_precision",
+                  "stderr_mrr", "ci95_low_mrr", "ci95_high_mrr",
+                  "p50_retrieve_ms", ... },
   "reranker":   { "mean_mrr_before", "mean_mrr_after", "mean_mrr_delta", "mean_kendall_tau",
                   "mean_ndcg", ..., "p50_rerank_ms", ... },
   "generation": { "mean_faithfulness", "mean_answer_relevancy", "mean_answer_correctness",
@@ -222,10 +260,15 @@ mean over 2 rows and a mean over 40 read the same without it.
   "coverage":   { "retrieval": { "mrr": n, ... }, "reranker": {...}, "generation": {...} },
   "categories": { "<question_type>": { <same blocks>, "coverage", "item_count" } },
   "skipped":    { "<metric>": "<reason>" },
+  "judge_failures": n,
+  "judge_error_rate": 0.0-1.0 | null,
   "item_count": n,
   "config":     { ... }
 }
 ```
+
+BLEU, ROUGE and chrF stay in the stored generation block but are hidden from the headline KPI grid:
+they are string-overlap proxies, not a quality signal for a RAG answer.
 
 Runs with no completed items return empty stage blocks. `None` values (for example `kendall_tau`)
 are excluded from the mean rather than counted as zero. The per-category block is keyed by
@@ -275,3 +318,21 @@ Run config defaults: `k_values` `[1, 3, 5, 10]`, `sample_size` null (1–500), `
 - Offline runs share the `eval` queue with per-message chat metrics on one worker; a backlog of
   `compute_chat_metrics` jobs delays them.
 - A worker started before a change to `eval_core` keeps the old code; restart it after such a change.
+- `eval_row_concurrency` defaults to **1**. With two rows in flight, the second row was observed
+  waiting with no outbound socket (no LiteLLM/Qdrant connection) while the first finished; a
+  sequential run of the same two rows completed in 5 m 40 s. The config still accepts a run-level
+  `row_concurrency`, but raise it only after the proxy is shown to hold concurrent judge prompts.
+- The worker's stdout pipe can stall a run: one worker blocked after writing the last log line of a
+  row. Run the worker under a supervisor that drains output to a file (or `> worker.log 2>&1`), not a
+  terminal that may stop reading.
+- `ragas_context_entity_recall_enabled` defaults to **false**: the LLM `context_entity_recall` is
+  omitted unless enabled (it was slow and could exhaust a reasoning judge's budget). The judge-free
+  `nonllm_context_recall` / `nonllm_context_precision` pair scores the row's `reference_contexts`
+  and runs with the judge off.
+- Offline runs use the pipeline's retrieval strategy, stores, models and session memory, but **do
+  not apply the pipeline's prompt template or guardrails config**. Prompt/guardrail behaviour is
+  measured live or by Guard Evaluation; create a dataset case and run Guard Evaluation for safety.
+- The page's **Rows to test** starts at **3** for every profile (the value is not stored on the
+  dataset); a dataset smaller than the requested count is scored whole.
+- Synthetic rows do not emit `question_type` or `category` metadata, so the per-category aggregate
+  is empty unless `additional_metadata` supplies one.

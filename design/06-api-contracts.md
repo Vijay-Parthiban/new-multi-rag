@@ -180,13 +180,14 @@ Prefix `/evaluate` (`evaluate.py`). Caller: `GoldenEvaluationsPage.tsx`, `EvalRu
 | `POST` | `/evaluate/datasets/huggingface` | 200 | Import by dataset id |
 | `GET` | `/evaluate/datasets?limit=` | 200 | `DatasetListResponse`; limit 1–100 (`422` outside) |
 | `GET`/`DELETE` | `/evaluate/datasets/{id}` | 200 / 204 | summary / delete |
+| `GET` | `/evaluate/datasets/{id}/coverage` | 200 | `DatasetCoverageResponse`: `dataset_id`, `items_total`, row counts for ground truth/sources/reference contexts/turns, `predicted` full/partial/none per family, `warnings`; `404` unknown dataset |
 | `GET` | `/evaluate/datasets/{id}/runs` | 200 | Runs of one dataset |
 | `GET` | `/evaluate/runs/{id}` | 200 | `EvalRunResponse` with `progress`, `aggregate_metrics`, `diagnosis` |
 | `GET` | `/evaluate/runs/{id}/items` | 200 | Per-row metrics, chunks, `triad`, `diagnosis` |
 | `GET` | `/evaluate/stats`, `/evaluate/pipeline-defaults` | 200 | Recent run aggregates; deployment retrieval defaults |
 | `POST` | `/evaluate/runs` | 200 | `{dataset_id, config}` → `{run_id,status:"queued"}` |
 
-`POST /evaluate/runs` rejects `rag_strategy=image_vision` with `422 STRATEGY_NOT_EVALUABLE`; `404` for an unknown dataset. A duplicate dataset import with `replace=false` is `409`.
+`POST /evaluate/runs` rejects `rag_strategy=image_vision` with `422 STRATEGY_NOT_EVALUABLE`; `404` for an unknown dataset. Before storing the run it resolves the judge and reranker through LiteLLM `GET /v1/model/info` (fallback + replaced alias stored in `config`), resolves pipeline embedding models and session memory when `pipeline_slug` is given, and pins `ragas_enabled`. A duplicate dataset import with `replace=false` is `409`.
 
 ## 12. Retrieval — dataset fabric and validators
 | Group | Paths | Status | Key errors |
@@ -196,7 +197,7 @@ Prefix `/evaluate` (`evaluate.py`). Caller: `GoldenEvaluationsPage.tsx`, `EvalRu
 | Uploaded datasets (`/api/uploaded-datasets`) | `GET/POST /profiles`; `GET/DELETE /profiles/{id}`; `POST /profiles/{id}/versions`; `POST /versions/{id}/activate`; `DELETE /versions/{id}`; `POST /versions/{id}/datasets`; `DELETE /versions/{id}/datasets/{kind}`; `GET /versions/{id}/items` | 200/201/204 | `409 VERSION_NO_TAKEN`, `422 INVALID_KIND`, `UNSUPPORTED_FORMAT`, `EMPTY_FILE`, `INVALID_DATASET`, `KIND_MISMATCH`, `503 STORAGE_UNAVAILABLE` |
 | Synthetic datasets (`/api/synthetic-datasets`) | `GET/POST /profiles`; `GET/PATCH/DELETE /profiles/{id}`; `POST /profiles/{id}/versions`; `GET/DELETE /versions/{id}`; `POST /versions/{id}/activate`; `POST /versions/{id}/datasets`; `PATCH /versions/{id}/datasets/{kind}`; `POST /versions/{id}/datasets/{kind}/regenerate`; `DELETE /versions/{id}/datasets/{kind}`; `GET /versions/{id}/items` | 200/201/204 | `422 MODEL_NOT_CONFIGURED`, `422 INVALID_KIND`, `503 INGESTION_SERVICE_UNAVAILABLE`, `404` |
 
-`AppendRowsRequest` is `{kind, rows[1..50]}` with `FeedbackRow` fields `session_id`, `graded_turn`, `ground_truth_answer`, `expected_sources[]`, `question_type`, `expected_behavior`. `VersionCreate` carries `kinds[]`, `single`, `multi`, `model`; `KindConfig` is the synthesis settings object. Callers: `DatasetValidatorPage.tsx`, `UploadedDatasetsPage.tsx`, `SyntheticDatasetPage.tsx`.
+`AppendRowsRequest` is `{kind, rows[1..50]}` with `FeedbackRow` fields `session_id`, `graded_turn`, `ground_truth_answer`, `expected_sources[]`, `question_type`, `expected_behavior`. The validator enriches each appended row with `reference_contexts` and page-aware sources from the graded turn's trace. `VersionCreate` carries `kinds[]`, `single`, `multi`, `model`; `KindConfig` is the synthesis settings object. Synthetic regeneration (`POST .../datasets/{kind}/regenerate`) is copy-on-write: a new dataset row gets the version link and the previous dataset is released with its rows and evaluation runs intact. Callers: `DatasetValidatorPage.tsx`, `UploadedDatasetsPage.tsx`, `SyntheticDatasetPage.tsx`.
 
 ## 13. Retrieval — guardrails
 | Method | Path | Status | Shape |
@@ -223,7 +224,7 @@ Guard evaluation (`/guardrails-evaluate`):
 | `GET` | `/datasets/{id}/runs` | 200 | Run list |
 | `GET` | `/runs/{id}/items` | 200 | Per-item verdicts |
 
-`mode` is `service` | `pipeline`; pipeline mode without `pipeline_slug` is `422 "pipeline_slug is required for pipeline mode"`. The page sends `both` as two sequential runs. Callers: `GuardrailsConfigPage.tsx`, `GuardrailsTracesPage.tsx`, `GuardrailsEvaluationPage.tsx`.
+`mode` is `service` | `pipeline`; pipeline mode without `pipeline_slug` is `422 "pipeline_slug is required for pipeline mode"`. The page sends `both` as two sequential runs (`service`, then `pipeline`). A config's judge dropdown is persisted as each model-taking guard's `settings[guard].model`; there is no config-level column. Callers: `GuardrailsConfigPage.tsx`, `GuardrailsTracesPage.tsx`, `GuardrailsEvaluationPage.tsx`.
 
 ## 14. Retrieval — OTLP and the knowledge-product proxy
 | Method | Path | Status | Shape |
@@ -252,6 +253,7 @@ The OpenAI route translates these frames into `chat.completion.chunk` objects an
 ## Recreate checklist
 - [ ] Mount ingestion routers at `/api/sources`, `/api/directories`, `/api/files`, `/api/uploads`, `/api/ingestion-profiles`, `/api/knowledge-products`, `/api/pipelines`; add `GET /health`.
 - [ ] Mount retrieval routers at `/health`, `/search`, `/scrapes/query`, `/retrieve`, `/rerank`, `/generate`, `/chat*`, `/api/assistants/*`, `/v1/assistants/*/chat/completions`, `/evaluate/*`, `/api/dataset-profiles`, `/api/dataset-validator`, `/api/uploaded-datasets`, `/api/synthetic-datasets`, `/prompt-templates`, `/prompts`, `/guardrails/*`, `/guardrails-evaluate/*`, `/otlp/v1/traces`.
+- [ ] Serve `GET /evaluate/datasets/{id}/coverage` from `eval_core.coverage.preview_coverage`; return the row counts, predicted per-family status and warnings without blocking a run.
 - [ ] Apply `verify_api_key` app-wide in both services; keep `API_KEY` empty a no-op and the four public paths open.
 - [ ] Emit ingestion errors as `{"error":{code,message,details}}` and coded retrieval errors as `{"detail":{code,message}}`.
 - [ ] Keep `/api/pipelines/by-slug/{slug}` returning `is_assistant`, stores and `knowledge_product` for the retrieval resolver.

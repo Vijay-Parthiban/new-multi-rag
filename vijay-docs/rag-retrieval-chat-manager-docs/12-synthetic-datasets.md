@@ -129,16 +129,24 @@ by side.
    `datasets/<kp>/<profile>/v<version>/<kind>/<file>` and marks the version `completed` or `failed`
    per kind.
 
-**Row shape.** A single-turn row is `question`, `ground_truth_answer`, `expected_sources =
-[file_key]`, `turns = null`. A multi-turn row stores user turns only, with the question and ground
-truth taken from the last user turn, plus `metadata.expected_turns`, `scenario` and
-`expected_outcome`. Both carry `metadata.source = "synthetic"`, `model`, `evolutions`,
-`context_quality`, `synthetic_input_quality`, `source_contexts`, `synthetic_profile_id` and
-`synthetic_version_id`.
+**Row shape.** A single-turn row is `question`, `ground_truth_answer`, `expected_sources`,
+`reference_contexts = group.texts`, `turns = null`. `expected_sources` is one entry,
+`{name: <basename of the source file>, page: <n>}` when the slice's chunks all come from one page,
+otherwise `{name}` alone: recall divides by the source count, so fanning a multi-page slice into one
+source per page would change what a full score means. `group.texts` are the passages the question
+was generated from, which is what the non-LLM context metrics score against. A multi-turn row stores
+user turns only, with the question and ground truth taken from the last user turn, plus
+`metadata.expected_turns`, `scenario` and `expected_outcome`. Both carry `metadata.source =
+"synthetic"`, `model`, `evolutions`, `context_quality`, `synthetic_input_quality`, `source_contexts`,
+`synthetic_profile_id` and `synthetic_version_id`.
 
-**Regeneration.** `run_synthesis` clears the dataset's items before it runs, so a re-delivered job or
-a `Regenerate` click cannot append a second set. One kind failing marks only that kind failed; the
-other keeps its rows.
+**Regeneration is copy-on-write.** A `Regenerate` click creates a new dataset named
+`<profile> v<version> · <kind> · regen <UTC stamp>`, moves the version's link to it, and releases the
+previous dataset (it keeps its rows and every evaluation run that scored them). Without this, the
+delete-before-generate step hit `evaluation_run_items_dataset_item_id_fkey` on any dataset that had
+been evaluated. `run_synthesis` still clears the target dataset's items first, so a re-delivered job
+cannot append a second set; on a regenerate the target is the new, empty dataset. One kind failing
+marks only that kind failed; the other keeps its rows.
 
 ## 6. Data and configuration touched
 

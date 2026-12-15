@@ -1,6 +1,6 @@
 # new-multi-rag — Documentation Index
 
-**Last updated:** 2026-12-01
+**Last updated:** 2026-12-15
 
 This folder is the canonical documentation set for the `new-multi-rag` platform. Each project
 folder holds one document per frontend page plus one overall document. Service READMEs point here
@@ -60,12 +60,13 @@ rather than duplicating architecture content at the repository root.
 | LiteLLM proxy | 4000 | external (`~/CursorProjects/docker-services/litellm`) |
 | Postgres, Redis, Qdrant, MinIO, OpenSearch, OTel collector | 5432, 6379, 6333, 9000, 9200, 4317 | ingestion compose |
 
-## Current model facts (2026-12-01)
+## Current model facts (2026-12-15)
 
-- Embeddings: `nvidia-embed-nemo3.5-1B-multimodal` (2048 dimensions) for both `text_embedding_model` and `image_embedding_model`. The older `nvidia-embed-textonly` and `nvidia-embed-multimodal` reached end of life on 2026-11-23 and are not served by the proxy.
+- Embeddings: `nvidia-embed-nemo3.5-1B-multimodal` (2048 dimensions) for both `text_embedding_model` and `image_embedding_model`. The older `nvidia-embed-textonly` and `nvidia-embed-multimodal` reached end of life on 2026-11-23 and are not served by the proxy. Code defaults and `.env.example` use the 2048 model; check any local `.env` override.
 - The corpus collections are 2048-dimensional. The 8B model returns 4096 and needs a rebuilt collection.
-- The proxy serves a fixed model list; `GET /v1/models` is the authority. Chat and judge models are selected per pipeline or per guard.
-- `nvidia-rerank` is end of life. Rerank is enabled by default in the retrieval config; a pipeline must disable it or name a live rerank model.
+- The proxy serves a fixed model list; `GET /v1/model/info` is the authority for model names and modes (`chat`, `embedding`, `rerank`, `vision`). Chat and judge models are selected per pipeline or guard; the retrieval code default for chat and judge is `cc-deepseek-v4-flash`.
+- `nvidia-rerank` is end of life. Code defaults and `.env.example` use the live `nvidia-nemotron-3.5-rerank-8b`; rerank remains enabled by default in retrieval config, and a pipeline or local `.env` still pinning `nvidia-rerank` must be repointed (chat fails loudly; offline run creation resolves judge/rerank from `GET /v1/model/info`, falls back to live aliases and records `*_model_replaced`).
+- `ragas_context_entity_recall_enabled` defaults to **false** and `eval_row_concurrency` to **1**. The LLM `context_entity_recall` is omitted unless enabled; the judge-free `nonllm_context_recall`/`nonllm_context_precision` pair covers gold passages.
 
 ## Recent changes that shape the docs
 
@@ -77,6 +78,23 @@ rather than duplicating architecture content at the repository root.
 | Validator matrix dataset | 2026-11-26 | `golden/guardrails_rail_matrix.json` evaluates each rail the Guard Config offers, with no use-case labels |
 | Offline evaluation metric set | 2026-11 | Retrieval `ndcg_at_k`, rerank `ndcg*`, judge context precision/recall/entity recall, similarity, factual correctness, BLEU/ROUGE/chrF, latency p50/p95, per-stage coverage and skip reasons |
 | Dataset schema | 2026-11 | One row format for Uploaded and Synthetic datasets: `question`, `ground_truth_answer`, `expected_sources`, `turns`, `metadata`, stored as JSONL in the dataset-fabric bucket |
+| Gold passages | 2026-12 | `golden_dataset_items.reference_contexts` (jsonb, migration 017) holds the row's gold passages; every producer fills it and the judge-free `nonllm_context_recall`/`nonllm_context_precision` pair scores against it |
+| Dataset coverage preview | 2026-12 | `GET /evaluate/datasets/{id}/coverage` states counts, a full/partial/none status per metric family, and warnings before a run starts; the Offline Evaluation page shows it under the kind radios |
+| Evaluation models from the proxy | 2026-12 | Judge/chat `cc-deepseek-v4-flash`, reranker `nvidia-nemotron-3.5-rerank-8b`, embeddings `nvidia-embed-nemo3.5-1B-multimodal`; both roles are resolved against `GET /v1/model/info` and a retired name is replaced and recorded on the run |
+| Evaluation uncertainty and judge health | 2026-12 | A run's means now carry `stderr_*` and `ci95_*`; a timed-out or failed judge call is recorded as `judge_timeout`/`judge_error` and counted in `judge_failures` / `judge_error_rate` instead of silently shrinking the metric set |
+| Grafana Cloud observability | 2026-12 | The collector exports traces and OTLP metrics to the Grafana Cloud OTLP gateway (credentials in gitignored `otel/.env`); the app emits chat/stage latency, chunks, tokens, LLM errors, guardrail blocks and eval run/judge metrics |
+| Grafana logs, redaction and GenAI spans | 2026-12 | App logs go to the collector's `/v1/logs` and on to Grafana with trace/span ids and a secret-redacting, truncating filter; the Grafana trace copy has prompt/answer attributes deleted; completions are `chat <model>` CLIENT spans with `gen_ai.*` attributes and the standard `gen_ai.client.*` metrics |
+| Synthetic regeneration is copy-on-write | 2026-12 | Regenerate now creates a new dataset (`… · regen <UTC stamp>`) and releases the old one with its rows and evaluation runs intact; the delete-before-generate foreign-key failure on evaluated datasets is gone |
+| Guard Config controls | 2026-12 | One **Judge model** dropdown writes `model` into every selected guard that accepts one; **Duplicate** copies a config into a prefilled create form. Stored settings stay per-guard; there is no config-level judge column |
+| Guard evaluation Both | 2026-12 | The page's `Both` mode submits two runs (`service` then `pipeline`) over the `eval` queue; only `service` and `pipeline` are stored modes |
+| Evaluation hardening | 2026-12 | Judge timeouts/errors are recorded as `judge_timeout`/`judge_error` and counted (`judge_failures`, `judge_error_rate`); means carry `stderr_*` and 95% `ci95_*`; `eval_row_concurrency` defaults to 1 |
+| Grafana provisioning assets | 2026-12 | `otel/grafana/` ships three dashboards (`rag-platform-overview`, `rag-genai-llm`, `rag-offline-evaluation`), seven alert rules and an idempotent `apply.py`; `outputs/grafana-overview.png` is the applied overview |
+
+## Operations docs
+
+- [two_project_run.md](./two_project_run.md) — start order, host/container runs, verification, troubleshooting.
+- `otel/grafana/README.md` — dashboard and alert provisioning (`apply.py`), datasource discovery, service-account token requirements.
+- `design/` — build specification, data model, API contracts, evaluation/guardrail specs and ADRs.
 
 ## Shared libraries
 

@@ -57,9 +57,9 @@ Quick-launch cards:
 | `/guardrails/config` | Guardrail Policy Rules | Configure Guardrails | Guard Config |
 
 The cards and the feature panel are static copy. The reranker named "Cohere" in the copy is
-implemented by the LiteLLM reranker (`libs/reranker-core/src/reranker_core/litellm_reranker.py`, deployment alias
-`nvidia-rerank`), and the "Ragas & DeepEval" wording covers the Ragas metrics plus the DeepEval
-synthesizer used by the Synthetic Datasets page.
+implemented by the LiteLLM reranker (`libs/reranker-core/src/reranker_core/litellm_reranker.py`,
+default deployment alias `nvidia-nemotron-3.5-rerank-8b`), and the "Ragas & DeepEval" wording
+covers the Ragas metrics plus the DeepEval synthesizer used by the Synthetic Datasets page.
 
 ## 3. API endpoints used
 

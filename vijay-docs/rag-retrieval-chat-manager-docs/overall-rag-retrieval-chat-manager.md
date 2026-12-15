@@ -23,7 +23,7 @@ Repository layout:
 |---|---|---|---|
 | rag-api | `rag_api.main:run` → uvicorn | `8001` | The API this frontend calls for chat, eval, prompts, guardrails, datasets |
 | eval-worker | `rq worker eval` (`eval_worker.main:run`) | none | Queue `eval`: chat metrics, RAG eval runs, guardrail runs, synthesis |
-| migrate | `rag-db-migrate` | none | Alembic to head before api/worker start; head is `016` |
+| migrate | `rag-db-migrate` | none | Alembic to head before api/worker start; head is `017` |
 | frontend (dev) | `vite` | `5174` | No dev proxy; the browser calls `8001` and `8007` directly, so those APIs must send CORS headers |
 | rag-ingestion-manager | external | `8007` | Knowledge Products, pipelines, sources, uploads |
 | guardrails-service | `server.py` | `18000` → container `8000` | NeMo Guardrails engine + Guardrails AI validators |
@@ -33,7 +33,7 @@ Repository layout:
 | Postgres | container | `5432` | Database `rag`, role `crawler` |
 | Redis | container | `6379` | RQ queue `eval` and per-session chat memory |
 | MinIO | ingestion stack | — | Source buckets and the `dataset-fabric` bucket |
-| otel-collector | container | `4317` / `4318` | OTLP gRPC/HTTP; fans out to Phoenix and Langfuse |
+| otel-collector | container | `4317` / `4318` | OTLP gRPC/HTTP; full traces to Phoenix and Langfuse, a redacted trace copy plus metrics and logs to Grafana Cloud, chat-turn spans to rag-api; Grafana assets under `otel/grafana/` |
 | web-scraper API | external | `8000` | Ingestion side; this service does not call it |
 
 The frontend's two API bases:
@@ -125,11 +125,12 @@ Repositories: `chat_repository.py`, `evaluation_repository.py`, `guardrails_repo
 `guardrails_evaluation_repository.py`, `prompt_repository.py`, `dataset_profile_repository.py`,
 `synthetic_dataset_repository.py`, `conversation_turn_repository.py`.
 
-Migrations `001`–`016`: `001_initial_schema`, `002_guardrails_tables`, `003_prompt_templates`,
+Migrations `001`–`017`: `001_initial_schema`, `002_guardrails_tables`, `003_prompt_templates`,
 `004_trace_mode`, `005_soft_delete`, `006_golden_dataset_kind_and_turns`, `007_dataset_profiles`,
 `008_conversation_turns`, `009_synthetic_datasets`, `010_synthetic_active_and_fabric`,
 `011_profile_source_and_version_link`, `012_drop_profile_active`, `013_profile_pipeline_link`,
-`014_version_datasets_profile`, `015_run_item_generated_turns`, `016_guardrails_eval_mode`.
+`014_version_datasets_profile`, `015_run_item_generated_turns`, `016_guardrails_eval_mode`,
+`017_golden_dataset_reference_contexts`.
 `rag_db/models/__init__.py` imports every model, so `alembic/env.py` sees them all; a new model module
 must be imported there or autogenerate misses its table.
 
@@ -150,21 +151,29 @@ Three distinct loops share `eval_core` and the `eval` queue:
    `faithfulness`/`answer_relevancy`. Results land in `chat_message_metrics` and surface on the
    Real Time Monitoring page.
 2. **Offline RAG evaluation.** `run_evaluation(run_id)` scores a golden dataset through
-   `RAGPipeline.chat`, so every strategy including `self_rag` and `corrective` is measured. Rows
-   carry retrieval (formula metrics at each k plus `mrr`/`map`), rerank (`mrr_*`, `ndcg*`,
-   `kendall_tau`), generation (Ragas plus the triad plus `behavior_match`/`keypoint_coverage`) and
-   stage timings. A metric that cannot score is stored with a skip reason, and the aggregate carries
-   per-metric coverage plus p50/p95 for timings.
+   `RAGPipeline.chat`, so every strategy including `self_rag` and `corrective` is measured (it does
+   not apply a pipeline prompt template or guardrails config). Rows carry retrieval (formula metrics
+   at each k plus `mrr`/`map`), judge-free `nonllm_context_*` against `reference_contexts`, rerank
+   (`mrr_*`, `ndcg*`, `kendall_tau`), judge metrics (context precision/recall, entity recall off by
+   default, faithfulness, answer relevancy/correctness, similarity, factual correctness,
+   BLEU/ROUGE/chrF), triad and `behavior_match`/`keypoint_coverage`, plus stage timings. A metric
+   that cannot score is stored with a skip reason (including `no_reference_contexts` and
+   `judge_timeout`/`judge_error`); the aggregate carries per-metric coverage, p50/p95 for timings,
+   `stderr_*`/`ci95_*` uncertainty and `judge_failures`/`judge_error_rate`. Judge/rerank aliases are
+   resolved against LiteLLM `/v1/model/info` at run creation and replacements are recorded.
+   `GET /evaluate/datasets/{id}/coverage` reports per-family full/partial/none status and warnings
+   before a run; synthetic regeneration is copy-on-write.
 3. **Guardrail evaluation.** `run_guardrails_evaluation(run_id)` scores a guardrail golden set in
    `service` mode (guards on the text) or `pipeline` mode (the real chat turn, read from its traces),
    with confusion, benign-pass, over-block, severity-weighted recall, mask correctness, infra-error,
-   detection and unverified-flag metrics.
+   detection and unverified-flag metrics. The page's `Both` choice creates two sequential runs
+   (`service` then `pipeline`); there is no stored `both` mode.
 
 Datasets are authored in three places and all end in `golden_datasets` / `golden_dataset_items`:
 manual uploads (Uploaded Datasets), DeepEval Synthesis (Synthetic Datasets), and approved pipeline
 traces (Dataset Validator). The canonical row is
-`question, ground_truth_answer, expected_sources, turns, metadata`; `kind` is always derived from the
-rows.
+`question, ground_truth_answer, expected_sources, reference_contexts, turns, metadata`; `kind` is
+always derived from the rows.
 
 ## 7. Guardrails
 
@@ -196,7 +205,7 @@ or configuration problem is reported as `validation_passed: true` plus an error 
 | `POST` | `/chat/sessions/{id}/close` |
 | `DELETE` | `/chat/sessions/{id}`, `/chat/messages/{id}` |
 | `POST` | `/evaluate/datasets`, `/evaluate/datasets/upload`, `/evaluate/datasets/huggingface` |
-| `GET` | `/evaluate/datasets`, `/evaluate/datasets/{id}`, `/evaluate/datasets/{id}/runs` |
+| `GET` | `/evaluate/datasets`, `/evaluate/datasets/{id}`, `/evaluate/datasets/{id}/coverage`, `/evaluate/datasets/{id}/runs` |
 | `DELETE` | `/evaluate/datasets/{id}` |
 | `GET` | `/evaluate/pipeline-defaults`, `/evaluate/runs/{id}`, `/evaluate/runs/{id}/items`, `/evaluate/stats` |
 | `POST` | `/evaluate/runs` |
@@ -266,16 +275,25 @@ cd ../frontend && node node_modules/vite/bin/vite.js --force --host 0.0.0.0 --po
 - The OpenAI-compatible route is single-turn; multi-turn memory needs the `session_id` extension.
 - `generate_stream()` streams a vision answer in one piece, because the vision and fusion passes
   report no progress.
-- `Settings.chat_model` may name a model the proxy does not serve; an assistant always carries an
-  explicit `chat_model`, so the assistant path never reaches that default.
+- `Settings.chat_model` defaults to `cc-deepseek-v4-flash`; an assistant always carries an explicit
+  `chat_model`, so the assistant path never reaches the service default.
 - The LLM query router is not implemented; the two reasoning patterns are `self_rag` and
-  `corrective`, implemented in `libs/rag-core/src/rag_core/reflection.py`.
+  `corrective`, implemented in `libs/rag-core/src/rag_core/reflection.py`. GraphRAG and structured
+  SQL retrieval are not implemented.
 - `rag_mode`, `self_corrective_max_loops` and `router_enabled` remain in `EvalRunConfig` but are not
   `PipelineConfig` fields, so they have no effect.
 - Offline runs share one `eval` queue with chat metrics and guardrail runs; more workers or separate
-  queues are the upgrade path.
+  queues are the upgrade path. `eval_row_concurrency` defaults to 1; drain the worker's stdout to a
+  file/supervisor and restart it after `eval_core` changes.
+- Offline evaluation does not apply a pipeline prompt template or guardrails config; it uses the
+  configured retrieval strategy, stores, models and session memory. Prompt/guardrail behaviour is
+  measured live or by Guard Evaluation.
+- `ragas_context_entity_recall_enabled` defaults to false; the judge-free context pair scores
+  `reference_contexts`. Synthetic rows do not emit `question_type`/`category` metadata, so the
+  per-category aggregate is empty unless `additional_metadata` supplies a label.
 - The knowledge-products proxy (`routes/knowledge.py`) is reachable but unused: the frontend calls
-  the ingestion API directly.
+  the ingestion API directly. `shared-contracts` is not imported by the ingestion backend; wire
+  compatibility is checked by `scripts/e2e_kp_contract.py`.
 
 ## 11. Related documentation
 

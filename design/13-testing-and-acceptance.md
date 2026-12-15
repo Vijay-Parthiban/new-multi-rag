@@ -6,7 +6,7 @@ This document defines where tests live, how to run them, the current baseline, a
 
 | Project | Location | Kind |
 |---|---|---|
-| Retrieval backend | `backend/tests/unit/` | 39 files, pytest, no live services |
+| Retrieval backend | `backend/tests/unit/` | 49 files, pytest, no live services |
 | Retrieval backend | `backend/tests/integration/` | 3 files, 13 tests, skipped unless `DATABASE_URL` / `QDRANT_URL` is set |
 | Retrieval backend | `backend/scripts/e2e_*.py` | Live-stack scripts against 8001 / 8007 / 18000 / 6379 |
 | Ingestion backend | `backend/tests/` | 11 pytest files, no live services |
@@ -23,7 +23,7 @@ Pytest config lives in `rag-retrieval-chat-manager/backend/pyproject.toml`: `tes
 | Retrieval unit | `cd rag-retrieval-chat-manager/backend && uv run pytest tests/unit -q` | Baseline in §3 |
 | Retrieval integration | `cd rag-retrieval-chat-manager/backend && DATABASE_URL=... QDRANT_URL=... uv run pytest tests/integration -q` | 13 pass when both env vars point at a live stack; otherwise skipped |
 | Retrieval guardrails unit | `uv run pytest tests/unit/test_guardrails_runner.py tests/unit/test_guardrails_aggregate.py -q` | All pass |
-| Ingestion unit | `cd rag-ingestion-manager/backend && uv run pytest -q` | 91 passed |
+| Ingestion unit | `cd rag-ingestion-manager/backend && uv run pytest -q` | 89 passed, 2 failed (baseline: async tests) |
 | Ingestion isolated file | `uv run pytest tests/test_source_webscrape.py -q` | All pass |
 | Retrieval TypeScript | `cd rag-retrieval-chat-manager/frontend && npx tsc -b` | Exit 0 |
 | Retrieval build | `cd rag-retrieval-chat-manager/frontend && npm run build` | `dist/` written, exit 0 |
@@ -34,10 +34,10 @@ Pytest config lives in `rag-retrieval-chat-manager/backend/pyproject.toml`: `tes
 
 ## 3. Retrieval unit baseline
 
-Measured on 2026-12-01 from a clean workspace:
+Measured on 2026-12-15 from a clean workspace (49 unit files):
 
 ```
-5 failed, 321 passed, 6 warnings in 36.14s
+5 failed, 377 passed, 10 warnings in 52.27s
 ```
 
 The five failures are pre-existing and unrelated to a normal change:
@@ -50,11 +50,13 @@ The five failures are pre-existing and unrelated to a normal change:
 | `tests/unit/test_stats.py::test_chat_stats_returns_metrics` | `ChatStatItem` rejects `MagicMock` for `generation_model`, `trace_mode`, `otel_trace_id` |
 | `tests/unit/test_stats.py::test_get_chat_session_messages` | `MessageTraceInfo` rejects `MagicMock` for `route` |
 
-The gate is **no new failure**: compare the set above with the run you just did. Do not "fix" these as part of an unrelated change. The AGENTS.md summary says "five in `test_stats.py`"; that summary is stale — only two are in `test_stats.py`.
+The gate is **no new failure**: compare the set above with the run you just did. Do not "fix" these as part of an unrelated change.
+
+The unit suite now includes the coverage/reference-context work: `test_coverage_preview.py`, `test_dataset_schema_reference_contexts.py`, `test_nonllm_context.py`, `test_runner_skips.py`, `test_eval_statistics.py`, `test_model_catalog.py`, `test_judge_failures.py`, `test_genai.py`, `test_metrics.py` and `test_otel_logs.py` (plus updated `test_synthesis.py`/`test_dataset_fabric.py`/`test_synthetic_datasets.py`). The retrieval frontend typecheck (`npx tsc -b`) exits 0.
 
 ## 4. Ingestion suite
 
-`uv run pytest -q` from `rag-ingestion-manager/backend` collects 91 unit tests over connector validation, image-embedding failure, fanout payloads, modality resolvers, profile chunking, destination schemas, knowledge-product files, LiteLLM model kinds, the SQLite-fallback ban, page yielding and webscrape source handling.
+`uv run pytest -q` from `rag-ingestion-manager/backend` collects 91 tests over connector validation, image-embedding failure, fanout payloads, modality resolvers, profile chunking, destination schemas, knowledge-product files, LiteLLM model kinds, the SQLite-fallback ban, page yielding and webscrape source handling. Baseline on 2026-12-15: 89 passed, 2 failed — the async tests `test_do_sync.py::test` and `test_sync.py::test` fail with the pytest async-plugin message "async def functions are not natively supported". Treat these two as the documented baseline, not a new regression.
 
 There is no integration-directory equivalent. Live ingestion behaviour is proved by the e2e scripts in §5, which create and delete their own fixtures.
 
@@ -122,18 +124,25 @@ docker exec guardrails python /app/check_validate_api.py
 | 10 | Dataset Validator | `curl -s http://127.0.0.1:8001/api/dataset-validator/profiles/<profile>/conversations`; `PUT /profiles/<profile>/pipeline` | Conversation list from the linked pipeline; appended rows appear on the active version |
 | 11 | Uploaded Datasets | `curl -s http://127.0.0.1:8001/api/uploaded-datasets/profiles` | Profiles with versions; uploading a CSV/JSON/JSONL creates a version; rows stored under `dataset-fabric` |
 | 12 | Synthetic Datasets | `curl -s http://127.0.0.1:8001/api/synthetic-datasets/profiles` | Profiles and versions; a generated kind is queued on `eval` and becomes `ready` |
-| 13 | Offline Evaluation | `curl -s http://127.0.0.1:8001/evaluate/datasets`; `POST /evaluate/runs` with `{"dataset_id":"<uuid>"}`; `GET /evaluate/runs/<run_id>`; `GET /evaluate/runs/<run_id>/items` | `queued` then `completed`; per-row scores; a metric with no input is absent with a `skipped` reason, never `0` |
+| 13 | Offline Evaluation | `curl -s http://127.0.0.1:8001/evaluate/datasets`; `GET /evaluate/datasets/<id>/coverage`; `POST /evaluate/runs` with `{"dataset_id":"<uuid>"}`; `GET /evaluate/runs/<run_id>`; `GET /evaluate/runs/<run_id>/items` | Coverage preview returns counts/predicted statuses/warnings; `queued` then `completed`; per-row scores incl. `nonllm_context_*` when reference contexts exist; undefined metrics absent with a `skipped` reason, never `0`; judge failures counted |
 | 14 | Guard Config | `curl -s http://127.0.0.1:8001/guardrails/guards`; `/guardrails/on-fail-options`; `/guardrails/configs` | Catalog, `on_fail` values, config list; a guard list with no item is rejected |
 | 15 | Guard Traces | `curl -s http://127.0.0.1:8001/guardrails/traces`; `/guardrails/stats` | Traces for input/retrieval/output phases; a turn with no config reads `config_id: null` and `No config`, not `500` |
-| 16 | Guard Evaluation | `curl -s -X POST http://127.0.0.1:8001/guardrails-evaluate/datasets/seed`; `GET /guardrails-evaluate/datasets`; `POST /guardrails-evaluate/runs`; `GET /guardrails-evaluate/runs/<run_id>` | Seed imports `golden/guardrails-dataset.json` (14 rows); a run stores `mode`, completes on the worker, and returns aggregate metrics |
+| 16 | Guard Evaluation | `curl -s -X POST http://127.0.0.1:8001/guardrails-evaluate/datasets/seed`; `GET /guardrails-evaluate/datasets`; `POST /guardrails-evaluate/runs`; `GET /guardrails-evaluate/runs/<run_id>` | Seed imports `golden/guardrails-dataset.json` (14 rows); a run stores `mode` (`service` or `pipeline`; page Both issues two sequential runs), completes on the worker, and returns aggregate metrics |
 
 ## 9. Acceptance matrix — evaluation features
 
 | Feature | Check | Expected |
 |---|---|---|
-| Offline run through a pipeline | `POST /evaluate/runs` with a dataset and `config.rag_strategy`, then poll | Run `completed`; retrieval, rerank, judge and latency blocks present; missing inputs named, not zeroed |
+| Offline run through a pipeline | `POST /evaluate/runs` with a dataset and `config.rag_strategy`, then poll | Run `completed`; retrieval, rerank, judge-free context, judge and latency blocks present; missing inputs named, not zeroed; resolved `judge_model`/`rerank_model` and any `*_model_replaced` stored in config |
+| Reference-context scoring | A dataset row with two gold passages, one retrieved chunk matching one passage | `nonllm_context_recall ≈ 0.5`, `nonllm_context_precision ≈ 1.0`; runs with `ragas_enabled=false`; a row without gold passages skips with `no_reference_contexts` |
+| Coverage preview | `GET /evaluate/datasets/{id}/coverage` on a dataset with sources/contexts and on an uploaded CSV without sources | First: predicted `retrieval`/`context_nonllm` `full`; second: `none` with the no-sources warning; no run is blocked |
+| Judge failure accounting | Simulate a judge timeout/error in a unit test or run | The metric is absent and its name carries `judge_timeout`/`judge_error`; aggregate `judge_failures > 0` and `judge_error_rate` reflects it; other judge metrics still score |
+| Model-role resolution | Point `judge_model` or a pipeline `rerank_model` at a retired alias, then create a run | Run config stores the fallback `cc-deepseek-v4-flash` / `nvidia-nemotron-3.5-rerank-8b` and the replaced name in `*_model_replaced` |
+| Aggregate uncertainty | Run a dataset with 2+ scored rows | Each mean carries `stderr_*`, `ci95_low_*`, `ci95_high_*`; timing keys carry p50/p95; the KPI grid hides auxiliary keys and BLEU/ROUGE/chrF from the cards |
 | Offline custom metrics | `uv run python scripts/e2e_offline_eval_csv.py` | `behavior_match` and `keypoint_coverage` computed; per-category block returned |
 | Multi-turn dataset | Upload a JSONL row with `turns`; run it | Every user turn replays; the last answer is scored |
+| Synthetic copy-on-write | Evaluate a synthetic dataset, then click Regenerate and re-run | New dataset row named `… · regen <stamp>` takes the version link; previous dataset keeps its rows/runs; no FK failure |
+| Grafana assets | `python otel/grafana/apply.py --dry-run` | Three dashboards and rule group `rag-platform` validate offline; apply requires a service-account token + Prometheus/Mimir datasource |
 | Guard service mode | `POST /guardrails-evaluate/runs` with `{"dataset_id":"<uuid>","guardrails_config_id":"<uuid>","mode":"service"}` | `queued` accepted; run completes; `aggregate_metrics` carries accuracy, `benign_pass_rate`, `over_block_rate`, `severity_weighted_recall`, `mask_correctness_rate`, `infra_error_rate`, `latency_ms`, and per-category precision/recall |
 | Guard pipeline mode | Same with `"mode":"pipeline","pipeline_slug":"<slug>"` | Each row runs the real chat route; `guard_results.__blocked_on` names the blocking phase; `__latency_ms > 0`; a missing trace fails the row |
 | Guard metrics sanity | Inspect `aggregate_metrics` on a mixed dataset | `severity_weighted_recall` weights critical above low; `mask_correctness_rate` counts only rows with `expected_masked`; `null` when the denominator is zero |
@@ -166,8 +175,9 @@ Several routes are gated by `api_key`; with the default empty key they are open.
 
 - [ ] `backend/tests/unit` and `backend/tests/integration` exist in the retrieval workspace, with pytest configured in `pyproject.toml`.
 - [ ] The ingestion backend keeps `tests/` and the five live `scripts/e2e_*.py` checks with their documented check counts.
-- [ ] The retrieval baseline is recorded as 321 passed and the five named failures, with the rule "no new failure".
+- [ ] The retrieval baseline is recorded as 377 passed and the five named failures (49 unit files), and the ingestion baseline as 89 passed / 2 failed async tests, with the rule "no new failure".
 - [ ] Every page doc in `vijay-docs/` has one row in §7 or §8, keyed by its number.
-- [ ] The guard evaluation rows exercise both `service` and `pipeline` modes and every aggregate metric named in §9.
+- [ ] The guard evaluation rows exercise both `service` and `pipeline` modes (page Both = two runs) and every aggregate metric named in §9.
 - [ ] Smoke commands name exact host ports; the frontends are opened on `127.0.0.1`.
 - [ ] Both frontends pass `npx tsc -b` and `npm run build`.
+- [ ] Migration heads are `019` / `017`; `GET /evaluate/datasets/{id}/coverage`, `reference_contexts` scoring and Grafana dry-run are in the acceptance matrix.

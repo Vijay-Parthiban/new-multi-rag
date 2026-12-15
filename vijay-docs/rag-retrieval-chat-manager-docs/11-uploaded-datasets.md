@@ -116,8 +116,8 @@ columns are updated on upload.
 
 - A profile can hold several versions; only the active one is visible to the validator and the
   evaluator.
-- Uploads accept five formats, but a list-valued field such as `reference_contexts` survives only in
-  JSON or JSONL; CSV stores it as text.
+- Uploads accept five formats. A list-valued field is exact only in JSON or JSONL; a CSV cell is
+  text, so `reference_context` (or `context`) splits on blank lines into separate passages.
 - Deleting a profile also deletes its versions, datasets, runs and stored objects. Deleting a version
   deletes its objects after the database commit; a failed object delete is logged, not raised.
 - The page does not edit rows. Row edits are made in the Dataset Validator's row editor.

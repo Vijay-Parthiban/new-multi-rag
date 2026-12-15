@@ -77,10 +77,13 @@ heavier than needed).
 **Context:** zeros averaged into a KPI lie: a run with no expected sources looked like a retriever
 that scored nothing.
 **Decision:** a metric with a missing input is omitted and recorded in the block's `skipped` map
-with `no_expected_sources`, `no_reference` or `no_contexts`; the aggregate stores coverage per
-stage; the page says "Not scored".
-**Consequences:** dashboards show what was measured; averages cover only the rows that had the
-input.
+with `no_expected_sources`, `no_reference`, `no_reference_contexts`, `no_contexts` or
+`refusal_row`; a judge timeout or error is stored as `judge_timeout`/`judge_error` and counted in
+`judge_failures`/`judge_error_rate`; the aggregate stores coverage per stage plus `stderr_*` and
+95 % intervals for means; the page says "Not scored". The dataset coverage preview states before a
+run which metric families the rows can support.
+**Consequences:** dashboards show what was measured and how uncertain the means are; averages
+cover only the rows that had the input; a failed judge metric is visible rather than hidden.
 **Alternatives:** treat missing as zero (rejected: dishonest), drop the row (rejected: hides
 coverage).
 
@@ -161,16 +164,97 @@ and an ADR log. `vijay-docs/` holds per-page product documentation. Research rat
 **Consequences:** docs are diffable and reviewable; they are part of the definition of done.
 **Alternatives:** a single Word document (rejected: not agent-readable, merge-hostile).
 
-## ADR-015 — Rerank stays optional and off until a live model exists
+## ADR-015 — Rerank is optional; defaults and evaluation resolve live proxy aliases
 
-**Status:** accepted (operational).
-**Context:** `nvidia-rerank` is EOL; the alternative Hugging Face rerankers are unreachable from
-the proxy.
-**Decision:** the pipeline setting stays, the default deployment runs with rerank disabled, and a
-pipeline may name a live rerank model later.
-**Consequences:** retrieval quality relies on fusion and on the top-k cut; enabling a dead model
-fails the turn.
-**Alternatives:** remove rerank (rejected: the contract is useful once a model is available).
+**Status:** superseded (2026-12-15) by ADR-017.
+**Context:** `nvidia-rerank` (and its alternative Hugging Face rerankers) was retired at the proxy;
+the deployment now serves `nvidia-nemotron-3.5-rerank-8b`.
+**Decision:** rerank remains optional per pipeline (`rerank_enabled`); the code/.env default is the
+live alias; offline run creation resolves a requested rerank alias against `GET /v1/model/info`,
+falls back to the live model, and records `rerank_model_replaced`. Chat still fails loudly when a
+pipeline pins a retired alias.
+**Consequences:** evaluation is no longer blocked by an EOL alias; rerank remains opt-in and its
+quality is measurable.
+**Alternatives:** remove rerank (rejected: the contract is useful), silently ignore a dead alias
+(rejected: hides a real pipeline failure).
+
+## ADR-016 — Gold passages are a real column and score a judge-free context pair
+
+**Status:** accepted (2026-12-15).
+**Context:** retrieval precision was scored only against file-name `expected_sources`; a single
+`metadata.reference_context` string was stored but never scored, and a judge-dependent context
+metric is slow and can fail.
+**Decision:** `golden_dataset_items.reference_contexts` is a JSONB list (migration `017`), every
+producer fills it (synthetic slice texts, validator trace passages, upload/API aliases), and RAGAS
+`NonLLMContextRecall` / `NonLLMContextPrecisionWithReference` score it without a judge. A pure
+`preview_coverage(rows)` function and `GET /evaluate/datasets/{id}/coverage` state the expected
+per-family status before a run.
+**Consequences:** gold-passage context scores work even when the judge is off; legacy rows are
+backfilled by splitting the blank-line mirror; missing passages are reported as coverage warnings and
+`no_reference_contexts`, not zeros.
+**Alternatives:** keep a single string in metadata (rejected: ambiguous list shape), use only LLM
+context precision/recall (rejected: expensive and unavailable with the judge off), block runs with
+poor coverage (rejected: import-time blocking hides partial datasets).
+
+## ADR-017 — Evaluation models are resolved from the proxy catalog
+
+**Status:** accepted (2026-12-15).
+**Context:** defaults and saved pipelines can pin aliases the proxy has retired (`nvidia-rerank`,
+old chat/judge names); a run failed late, after retrieval, and looked like an evaluator bug.
+**Decision:** run creation calls `eval_core.model_catalog.resolve_model` against LiteLLM
+`GET /v1/model/info` (300 s cache) for the judge and rerank roles. Unserved aliases fall back to
+`cc-deepseek-v4-flash` / `nvidia-nemotron-3.5-rerank-8b` and the replaced name is stored on the run.
+`ragas_context_entity_recall_enabled` defaults to false and `eval_row_concurrency` defaults to 1.
+**Consequences:** retired aliases do not waste a run; the run explains which model actually scored;
+judge-free context metrics cover the ground lost by disabling the slow entity-recall call. A proxy
+that is unreachable during creation falls back to the compiled defaults.
+**Alternatives:** fix only the `.env` defaults (rejected: saved pipelines and deployments still pin
+old names), let the run fail at the proxy (rejected: late failure, misleading diagnosis).
+
+## ADR-018 — Judge failures are recorded and means carry uncertainty
+
+**Status:** accepted (2026-12-15).
+**Context:** failed judge calls silently shortened the metric set, and a three-row mean looked as
+precise as a forty-row one.
+**Decision:** a judge timeout/error is stored as a `judge_timeout`/`judge_error` skip on the metric;
+the aggregate adds `judge_failures` and `judge_error_rate` (failed over failed plus scored judge
+metrics). Each mean over more than one row also carries `stderr_*` and `ci95_low_*`/`ci95_high_*`.
+**Consequences:** the KPI header shows judge failures; the page prints the 95 % interval under the
+mean and hides auxiliary keys and BLEU/ROUGE/chrF from the headline grid; failed measurements cannot
+look clean.
+**Alternatives:** average missing metrics as zero (rejected: dishonest), hide failures (rejected:
+unexplained metric gaps), show only means (rejected: false precision).
+
+## ADR-019 — Synthetic regeneration is copy-on-write
+
+**Status:** accepted (2026-12-15).
+**Context:** regenerating a synthetic dataset deleted its rows first; once an evaluation had scored
+them, `evaluation_run_items_dataset_item_id_fkey` blocked the regenerate and history was at risk.
+**Decision:** `Regenerate` creates a new dataset slot (`… · regen <UTC stamp>`), moves the version's
+`version_id` link, and releases the previous dataset (`version_id = NULL`); the worker clears only
+the target dataset's items before generating. Uploaded re-upload inside a version keeps the explicit
+delete-and-replace path (new version required to retain history).
+**Consequences:** old rows and evaluation runs survive a regenerate; the dataset list keeps both
+rows (the released one has no version link); uploaded replacement remains destructive.
+**Alternatives:** keep delete-before-generate and cascade runs (rejected: destroys history), make
+every regenerate create a new version (rejected: users wanted a fresh dataset in the same slot).
+
+## ADR-020 — Grafana Cloud observability with redaction, GenAI spans and versioned dashboards
+
+**Status:** accepted (2026-12-15).
+**Context:** Phoenix and Langfuse covered trace inspection, but the team needed metrics, logs,
+dashboards and alerts in Grafana Cloud without sending prompt/answer text to a shared backend.
+**Decision:** the collector fans full traces to Phoenix/Langfuse, a redacted trace copy (`attributes/redact`
+removes prompt/answer attributes) plus OTLP metrics and logs to Grafana Cloud, and chat spans to
+rag-api. The apps emit low-cardinality metrics (`rag.*`, `eval.*`, `gen_ai.client.*`), redacted and
+truncated logs, and `chat <model>` GenAI CLIENT spans. Dashboards, alert rules and `apply.py` live in
+`otel/grafana/` and are applied idempotently.
+**Consequences:** latency/token/error/guardrail/eval signals are queryable in Grafana; prompts and
+answers never leave the redacted trace path to Grafana; the collector/env must be configured (`otel/.env`)
+and apply needs a Grafana service-account token plus a Prometheus/Mimir datasource.
+**Alternatives:** send full traces to Grafana (rejected: data exposure), build dashboards by hand in
+the UI (rejected: drift, no review), keep metrics only in Phoenix/Langfuse (rejected: no alerting
+stack).
 
 ## Recreate checklist
 

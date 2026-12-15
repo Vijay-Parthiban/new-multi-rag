@@ -21,19 +21,19 @@ new-multi-rag/
     backend/
       apps/rag-api/             FastAPI, port 8001, routes/rag_api/routes/
       apps/eval-worker/         RQ consumer on queue `eval`
-      libs/shared/              rag_shared: settings, types, guardrail client, tracing
-      libs/database/            rag_db: models, repositories, Alembic head 016
+      libs/shared/              rag_shared: settings, types, guardrail client, tracing, metrics, logs, GenAI spans
+      libs/database/            rag_db: models, repositories, Alembic head 017
       libs/vector-core/         Qdrant, OpenSearch, pgvector, embedding clients
       libs/retrieval-core/      Retriever, KpRetriever, hit mapping
       libs/reranker-core/       LiteLLM reranker and no-op reranker
       libs/generation-core/     prompt builder, generator, vision generator
       libs/rag-core/            RAGPipeline, strategies, session memory
-      libs/eval-core/           datasets, metrics, RAGAS/DeepEval, synthesis, guards
+      libs/eval-core/           datasets, metrics, RAGAS/DeepEval, synthesis, guards, coverage preview, model catalog
     frontend/                   React 19 + Vite 6, port 5174
   shared-libs/platform-common/  auth, embeddings, Qdrant store, SSRF, shared types
   shared-contracts/             Pydantic wire models for cross-project APIs
   guardrails-service/           FastAPI + NeMo Guardrails + Guardrails AI, port 18000
-  otel/                         OpenTelemetry Collector config and host launcher
+  otel/                         OpenTelemetry Collector config, host launcher, Grafana dashboards/alerts/apply.py
   golden/                       bundled golden datasets (RAG and guardrails)
   scripts/dev.sh                host processes, containers for dependencies
   design/                       this specification
@@ -45,7 +45,7 @@ The arrows below are the only allowed import directions. An arrow that crosses a
 is HTTP or a shared package, never a Python import of the other project.
 
 ```
-shared-contracts ──▶ ingestion API, rag_shared
+shared-contracts ──▶ rag-api knowledge proxy, e2e_kp_contract.py
 shared-libs/platform-common ──▶ ingestion backend, rag_shared, vector-core
 
 rag_shared ──▶ vector-core, retrieval-core, reranker-core, generation-core, rag-core, rag-db
@@ -59,9 +59,16 @@ eval-core ──▶ rag-api, eval-worker
 
 rag-api ──HTTP──▶ ingestion API (pipeline lookup, knowledge proxy)
 rag-api ──HTTP──▶ guardrails service
-rag-api ──HTTPS/OTLP──▶ otel collector
+rag-api ──OTLP──▶ otel collector (traces, metrics, logs)
+eval-worker ──OTLP──▶ otel collector (traces, metrics, logs)
 eval-worker ──HTTP──▶ rag-api /api/assistants/{slug}/chat (pipeline guard mode)
 ```
+
+`shared-contracts` is consumed by the retrieval Knowledge Product proxy and the manual
+`e2e_kp_contract.py` check. The ingestion manager currently declares its own Pydantic request
+models and ORM schema rather than importing the package; keeping the two wire shapes aligned is
+verified by the contract script, and making ingestion consume the package directly remains a
+hardening item (`design/14-implementation-plan.md`).
 
 Why the retrieval workspace exists: `eval-core` owns heavy optional dependencies (`ragas`,
 `deepeval`, `deepeval` synthesizer, `datasets`, `pandas`, `scipy`). `rag-api` needs the contracts
@@ -95,7 +102,7 @@ payload rename.
 | `vector/qdrant_store.py`, `vector/filters.py`, `vector/search.py` | Qdrant writes and reads for the legacy per-pipeline collection | `QdrantVectorStore`, `search_document_chunks` | `platform_common.vector` |
 | `core/indexer.py`, `core/pipeline_runner.py`, `core/sync_runner.py` | Legacy path: a Pipeline with its own `qdrant_collection`, indexed file-by-file | `FileIndexer.index_file`, `run_pipeline_job`, `sync_pipeline` | `vector`, `IndexedFile` ledger |
 | `core/knowledge_events.py` | In-process publish/subscribe for fanout progress, replayed by the SSE route | `publish`, `subscribe` | asyncio |
-| `src/shared` | Settings, async engine, Redis list helpers, MinIO client, API-key auth | `config/settings.py`, `db/session.py`, `queue/client.py`, `storage/s3_client.py` | `platform-common`, `shared-contracts` |
+| `src/shared` | Settings, async engine, Redis list helpers, MinIO client, API-key auth | `config/settings.py`, `db/session.py`, `queue/client.py`, `storage/s3_client.py` | `platform-common` |
 
 ## 4. Retrieval backend components
 
@@ -104,32 +111,32 @@ payload rename.
 | `apps/rag-api` | HTTP surface for search, retrieve, rerank, generate, chat, assistants, evaluation, datasets, prompts, guardrails, knowledge proxy | `rag_api/main.py`, `rag_api/routes/*.py` | every `libs/*` |
 | `routes/chat.py` | The canonical chat turn: guard phases, pipeline call, persistence, metrics enqueue | `chat`, `chat_stream`, `_run_guardrails`, `_persist_chat_turn` | `rag-core`, `rag-db`, `rag_shared` |
 | `routes/assistants.py` | Slug resolution to a pipeline and its Knowledge Product stores; OpenAI-compatible façade | `_resolve_assistant`, `assistant_chat`, `assistant_openai_completions` | ingestion API, `rag-core` |
-| `routes/evaluate.py` | Offline evaluation: datasets, run creation, run detail, aggregate, stage diagnosis | `create_eval_run`, `_build_run_response` | `eval-core`, `rag-db`, RQ |
-| `routes/guardrails_evaluate.py` | Guard golden datasets and guard runs in `service` and `pipeline` mode | `create_guardrails_eval_run`, `_import_dataset` | `eval-core`, `rag-db`, RQ |
-| `routes/synthetic_datasets.py`, `routes/uploaded_datasets.py` | Dataset Fabric profiles, versions, generated or uploaded datasets | `create_version`, `upload_version_dataset`, `_enqueue` | `eval-core`, `rag-db`, MinIO |
+| `routes/evaluate.py` | Offline evaluation: datasets, coverage preview, run creation with LiteLLM model-role resolution, run detail, aggregate, stage diagnosis | `create_eval_run`, `get_dataset_coverage`, `_build_run_response` | `eval-core`, `rag-db`, RQ |
+| `routes/guardrails_evaluate.py` | Guard golden datasets and guard runs in `service` and `pipeline` mode (page Both = two runs) | `create_guardrails_eval_run`, `_import_dataset` | `eval-core`, `rag-db`, RQ |
+| `routes/synthetic_datasets.py`, `routes/uploaded_datasets.py` | Dataset Fabric profiles, versions, copy-on-write synthetic regeneration, uploaded/manual datasets | `create_version`, `regenerate_version_dataset`, `upload_version_dataset` | `eval-core`, `rag-db`, MinIO |
 | `routes/dataset_profiles.py` | Dataset Fabric profiles over `golden_datasets` rows: preview, item edit, delete | `upload_dataset`, `store_snapshot` | `eval-core`, `rag-db` |
 | `routes/dataset_validator.py` | Appends OTLP-collected conversations to a profile's active version | same module | `conversation_turns`, MinIO |
 | `routes/knowledge.py` | Proxies ingestion Knowledge Product CRUD; validates the `shared_contracts` wire shape | same module | ingestion API, `shared-contracts` |
 | `routes/guardrails.py` | Guard config CRUD, catalog, on-fail options, trace and stats listing | `create_config`, `list_traces` | guardrails service, `rag-db` |
 | `routes/otlp.py`, `session_close.py` | Collector receiver writing `conversation_turns`; shared end-of-session routine | `receive_traces`, `close_session` | `rag-db` |
 | `apps/eval-worker` | RQ jobs: `run_evaluation`, `compute_chat_metrics`, `run_guardrails_evaluation`, `run_synthesis` | `eval_worker/tasks.py` | `eval-core`, `rag-core`, `rag-db` |
-| `libs/shared` (`rag_shared`) | Settings, Pydantic chunk types, guardrail HTTP client, OTel tracing, auth, prompt overrides | `config.py`, `types.py`, `guardrails_client.py`, `tracing.py` | `platform-common`, `shared-contracts` |
+| `libs/shared` (`rag_shared`) | Settings, chunk types, guardrail client, prompt overrides, OTel traces/metrics/logs and GenAI client spans | `config.py`, `types.py`, `guardrails_client.py`, `tracing.py`, `metrics.py`, `logs.py`, `genai.py` | `platform-common`, `shared-contracts` |
 | `libs/database` (`rag_db`) | 19 ORM models, repositories per domain, sync session factory, Alembic env | `models/*.py`, `repositories/*.py`, `services/database.py` | `rag_shared` |
 | `libs/vector-core` | Read-only Qdrant (`QdrantStore`), OpenSearch BM25 (`lexical.py`), pgvector (`relational.py`), embedding and sparse clients, RRF | `qdrant_store.py`, `search.py`, `lexical.py`, `relational.py` | `platform-common`, `rag_shared` |
 | `libs/retrieval-core` | Chooses the store(s) per strategy; returns `RetrievedChunk` | `retriever.py`, `kp_retriever.py` | `vector-core` |
 | `libs/reranker-core` | LiteLLM reranker and `NoopReranker`, selected by `rerank_enabled`/`rerank_model` | `litellm_reranker.py`, `build_reranker` | `rag_shared` |
 | `libs/generation-core` | Prompt assembly, answer generation, streaming, vision chunks, query rewrite | `prompt_builder.py`, `generator.py`, `vision_generator.py` | `rag_shared` |
 | `libs/rag-core` | `RAGPipeline` (retrieve → rerank → guard filter → grade → generate → review), `SessionMemory`, strategy resolution | `pipeline.py`, `assistant.py`, `reflection.py`, `session_memory.py` | retrieval/reranker/generation libs |
-| `libs/eval-core` | Dataset parsing/storage, retrieval/rerank/generation/chat metrics, RAGAS+DeepEval judges, attribution, synthesis, guard scoring | `runner.py`, `ragas_client.py`, `synthesis.py`, `guardrails_runner.py` | `rag-core`, `vector-core`, `rag-shared`, judge libraries |
+| `libs/eval-core` | Dataset parsing/storage, retrieval/rerank/generation/chat metrics, judge-free context metrics, RAGAS+DeepEval judges, attribution, synthesis, guard scoring, coverage preview, LiteLLM model-role catalog | `runner.py`, `ragas_client.py`, `coverage.py`, `model_catalog.py`, `synthesis.py`, `guardrails_runner.py` | `rag-core`, `vector-core`, `rag-shared`, judge libraries |
 
 ## 5. Shared and out-of-process components
 
 | Component | Responsibility | Key files | Depends on |
 |---|---|---|---|
 | `shared-libs/platform-common` | API-key dependency factory, dense and image embedding client, BM25 sparse client, Qdrant store and payload filter, SSRF guard, shared search vocabulary | `auth.py`, `embeddings/*`, `vector/*`, `ssrf.py`, `types.py` | `openai`, `qdrant-client`, `fastembed` |
-| `shared-contracts` | Wire models only: Knowledge Product CRUD, pipeline/trace config, search hit, source record | `knowledge.py`, `pipelines.py`, `search.py`, `sources.py` | `pydantic` |
+| `shared-contracts` | Wire models only: Knowledge Product CRUD, pipeline/trace config, search hit, source record; used by the retrieval proxy and `e2e_kp_contract.py` | `knowledge.py`, `pipelines.py`, `search.py`, `sources.py` | `pydantic` |
 | `guardrails-service` | `/validate` and `/validate-config`; builds NeMo rails and Guardrails AI validators per phase; returns per-rail results, masked chunks, repaired text | `server.py`, `nemo.py`, `config.py` | `nemoguardrails`, `guardrails-ai`, LiteLLM |
-| `otel` | Collector fanning spans to Phoenix, Langfuse and rag-api; keeps `rag.chat`/`rag.chat.stream` for the feedback path | `otel-collector-config.yaml`, `run-local-collector.py` | external backends |
+| `otel` | Collector fanning spans to Phoenix and Langfuse, a redacted trace copy, metrics and logs to Grafana Cloud, and chat-turn spans to rag-api; Grafana assets live in `otel/grafana/` | `otel-collector-config.yaml`, `run-local-collector.py`, `grafana/apply.py`, `grafana/dashboards/*.json`, `grafana/alerts/rules.json` | external backends |
 | `golden` | Bundled evaluation inputs: `dataset.json`, `guardrails-dataset.json`, `guardrails_rail_matrix.json`, `guardrails_resume_qa.json` | same files | none |
 
 ## 6. Frontend module map
@@ -186,6 +193,7 @@ the ingress UI.
 - [ ] Ingestion owns parsing, chunking, embedding and every destination write.
 - [ ] Retrieval reads stores only and resolves assistants over HTTP.
 - [ ] `platform-common` is a path dependency of the ingestion backend and of `rag-shared`.
-- [ ] `shared-contracts` models match the ingestion Knowledge Product payload.
+- [ ] `shared-contracts` models match the ingestion Knowledge Product payload (checked by `scripts/e2e_kp_contract.py`; ingestion does not import the package yet).
+- [ ] `otel/grafana/apply.py --dry-run` validates the dashboards and alert rules; collector pipelines match the four routes (Phoenix, Langfuse, Grafana Cloud, feedback).
 - [ ] The ingestion frontend routes only the five ingress areas; the retrieval frontend routes the
       full NAV list in `AppLayout.tsx`.

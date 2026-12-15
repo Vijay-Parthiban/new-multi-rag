@@ -12,9 +12,10 @@ guard evaluation built on it. Page usage is in
 catalog, coercion, Guard building and judges; `nemo.py` holds NeMo generation and execution.
 
 Environment: `LITELLM_BASE_URL` (default `http://host.docker.internal:4000`), `LLM_API_KEY`
-(falls back to `OPENAI_API_KEY`), `GUARDRAIL_LLM_MODEL` (`Gpt-oss-20b`),
-`GUARDRAIL_LLM_TIMEOUT_S` (25), `GUARDRAIL_LLM_MAX_TOKENS` (2048). `nemoguardrails` is imported
-in a `try`: without it the service still serves the validators and every rail is
+(falls back to `OPENAI_API_KEY`), `GUARDRAIL_LLM_MODEL` (code default `Gpt-oss-20b`; the deployed
+`rag-ingestion-manager/.env.guardrails` sets `cc-deepseek-v4-flash`), `GUARDRAIL_LLM_TIMEOUT_S`
+(code default 25; `.env.guardrails` sets 60), `GUARDRAIL_LLM_MAX_TOKENS` (2048). `nemoguardrails`
+is imported in a `try`: without it the service still serves the validators and every rail is
 `available: false` with `unavailable_reason`.
 
 ## 2. Endpoints
@@ -137,6 +138,13 @@ order), `settings` JSONB, `mode` (`input`/`output`/`both`), `is_active`, timesta
 unselected guards, forces `on_fail` (default `noop`) and calls `POST /validate-config`; a
 rejection becomes 422. `pii_check` is renamed to `detect_pii` through `LEGACY_GUARD_IDS`.
 
+The Guard Config page exposes one **Judge model** dropdown for the whole config: choosing a model
+writes that value into `settings[guard].model` for every selected guard whose catalog entry has a
+`model` parameter; leaving it empty leaves each guard on the service default. There is no
+config-level judge column. **Duplicate** is a frontend action that opens a prefilled create form;
+the API receives a normal `POST /configs`. `guardrails_configs.settings` therefore remains a single
+per-guard map used by both the chat route and guard evaluation.
+
 Routes (`routes/guardrails.py`, prefix `/guardrails`): `GET /guards`, `GET /on-fail-options`,
 `POST /configs`, `GET /configs`, `GET /configs/{id}`, `PUT /configs/{id}`,
 `DELETE /configs/{id}`, `GET /traces`, `GET /stats`. The catalog is cached for 60 s; a service
@@ -257,4 +265,7 @@ The rail matrix reports each rail alone in the by-category table; a repair rail 
 - [ ] Config CRUD with nested settings and `POST /validate-config` before save.
 - [ ] One trace per phase with `blocked`, `blocked_by_guard`, `blocked_on`, `guard_results`.
 - [ ] Both evaluation modes on the eval worker with the reserved `__` keys, and every metric in
-      section 10 with `None` for an undefined ratio.
+      section 10 with `None` for an undefined ratio. The page's `Both` choice submits two
+      sequential runs (service, then pipeline); only `service` and `pipeline` are stored modes.
+- [ ] A config's shared judge dropdown writes `settings[guard].model` for model-taking guards; an
+      empty choice falls back to the service `GUARDRAIL_LLM_MODEL`.

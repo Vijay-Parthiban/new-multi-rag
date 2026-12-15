@@ -29,7 +29,9 @@ is the deployment's vocabulary. Keys, retries, fallbacks and quotas live in the 
 code. The code holds model *names*, never provider SDK configurations.
 
 **Consequence:** an EOL model is a configuration error with a clear HTTP status, and switching a
-model is a config edit plus, for embeddings, a re-index.
+model is a config edit plus, for embeddings, a re-index. Offline evaluation does not trust a name
+blindly: before creating a run it resolves the judge and rerank roles against `GET /v1/model/info`,
+falls back to a live served model, and stores the replaced alias on the run.
 
 ## 4. Profiles make ingestion reproducible
 
@@ -51,17 +53,22 @@ an object move cannot break a run.
 Every long job runs on RQ: online chat metrics on the `eval` queue, offline evaluation rows, guard
 evaluation rows, synthetic generation. The API writes a row, enqueues, and returns; the page polls.
 This keeps request latency bounded and lets a crashed worker leave partial results that are
-visible rather than a hung request.
+visible rather than a hung request. Guard evaluation exposes `service` and `pipeline` modes; the
+page's `Both` option submits two sequential runs rather than a third stored mode.
 
 **Consequence:** one worker process per queue, and exactly one `eval` worker in a dev deployment.
 
 ## 7. Honest metrics
 
 A metric with no input is absent with a reason (`no_expected_sources`, `no_reference`,
-`no_contexts`), and the aggregate carries coverage per stage. Guard evaluation extends the rule:
-a rail the config does not select is skipped, and a rail hidden behind an earlier block is
-unverified, never a miss. This trades a clean dashboard for a truthful one, and it is the reason
-the platform can be audited.
+`no_reference_contexts`, `no_contexts`, `refusal_row`), and the aggregate carries coverage per
+stage. A judge timeout or error is recorded as `judge_timeout` / `judge_error`, counted in
+`judge_failures` and `judge_error_rate`, and never disappears from the denominator. Means over
+more than one row carry `stderr_*` and a 95 % interval (`ci95_low_*` / `ci95_high_*`), and the
+dataset coverage preview states what a dataset can score before a run starts. Guard evaluation
+extends the rule: a rail the config does not select is skipped, and a rail hidden behind an
+earlier block is unverified, never a miss. This trades a clean dashboard for a truthful one, and
+it is the reason the platform can be audited.
 
 ## 8. Guardrail actions are data
 
@@ -95,16 +102,19 @@ state what to build.
 | Cache | RedisVL | Summary and cache records beside session memory |
 | Objects | MinIO | S3-compatible, local, one bucket per source |
 | Guardrails | NeMo Guardrails + Guardrails AI in one service | Rails at phases, validators for PII/toxicity/ban |
-| Evaluation | RAGAS + DeepEval + deterministic metrics | Judge metrics and synthesizer in one stack |
-| Observability | OpenTelemetry → Phoenix / Langfuse | Two backends from one collector |
+| Evaluation | RAGAS + DeepEval + deterministic metrics + LiteLLM model catalog | Judge and judge-free metrics, the synthesizer and model-role resolution in one stack |
+| Observability | OpenTelemetry → Phoenix / Langfuse / Grafana Cloud | Full traces to Phoenix/Langfuse, a redacted trace copy, metrics and logs to Grafana Cloud; dashboards and alerts in `otel/grafana/` |
 
 ## Cross-cutting conventions
 
 - Identifiers: UUIDv4 primary keys; `created_at` server defaults; UTC everywhere.
 - Errors: HTTP status + JSON `detail`; domain codes inside `detail.code` where a client branches.
 - Logging: module logger, INFO for lifecycle, WARNING for fail-open events, exception logs with
-  context (run id, row id, model).
-- Secrets: environment only; `.env`, `.env.local`, `.env.guardrails`.
+  context (run id, row id, model). `rag_shared.logs` also exports lines over OTLP after redacting
+  bearer tokens and credential pairs and truncating a message over 8000 characters; prompts and
+  answers are not logged.
+- Secrets: environment only; `.env`, `.env.local`, `.env.guardrails`, ignored `otel/.env`, and
+  `GRAFANA_URL` / `GRAFANA_API_TOKEN` for Grafana provisioning (root `.env.grafana` is ignored).
 - Time: durations in milliseconds, stored as `int` in metrics blocks.
 
 ## Recreate checklist
@@ -115,6 +125,9 @@ state what to build.
 - [ ] Profiles with a fingerprint and purge-on-change.
 - [ ] Dataset namespace excluded from ingestion.
 - [ ] RQ for every long job; the API only writes and enqueues.
-- [ ] Skipped metrics carry reasons; coverage is stored.
-- [ ] Guard decisions read `on_fail`.
+- [ ] Skipped metrics carry reasons; judge failures are counted; coverage, standard error and a 95 % interval are stored.
+- [ ] A dataset coverage preview lists what each metric family can score before a run starts.
+- [ ] Judge and rerank aliases are resolved from LiteLLM `/v1/model/info`; replacements are stored on the run.
+- [ ] Guard decisions read `on_fail`; Both mode is two runs.
+- [ ] The collector exports traces, metrics and logs to their backends; Grafana dashboards and alerts apply from `otel/grafana/`.
 - [ ] React 19 + Vite + TypeScript with the documented client and tokens.
