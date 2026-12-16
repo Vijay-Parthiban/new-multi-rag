@@ -208,10 +208,10 @@ async def _resolve_assistant(request: Request, slug: str) -> dict[str, Any]:
     return pipeline
 
 
-def _system_prompt_for(
+def _resolved_prompt_for(
     settings: Settings, pipeline: dict[str, Any], override_id: Any = None
-) -> str | None:
-    """The system message for this turn.
+):
+    """The system message and its library version for this turn.
 
     A request-level template wins, so the Chat page can try a different one
     without editing the pipeline, the same way it can try a guardrails config.
@@ -221,8 +221,8 @@ def _system_prompt_for(
         return None
     session_factory = get_session_factory(settings)
     with session_factory() as db:
-        template = PromptRepository(db).get(uuid.UUID(str(template_id)))
-    if not template:
+        resolved = PromptRepository(db).resolve(uuid.UUID(str(template_id)))
+    if not resolved:
         raise HTTPException(
             status_code=404,
             detail={
@@ -230,7 +230,20 @@ def _system_prompt_for(
                 "message": f"Prompt template {template_id} no longer exists.",
             },
         )
-    return template.content
+    product_id = str((pipeline.get("knowledge_product") or {}).get("id") or "")
+    if (
+        resolved.knowledge_product_id
+        and product_id
+        and resolved.knowledge_product_id != product_id
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "PROMPT_TEMPLATE_KP_MISMATCH",
+                "message": "This prompt template belongs to a different Knowledge Product.",
+            },
+        )
+    return resolved
 
 
 def _resolved_setting(
@@ -283,6 +296,7 @@ async def _build_chat_request(
         if image_vision
         else product.get("text_embedding_model")
     ) or settings.embedding_model
+    prompt = _resolved_prompt_for(settings, pipeline, body.prompt_template_id)
     return ChatRequest(
         query=body.query,
         session_id=body.session_id,
@@ -304,7 +318,8 @@ async def _build_chat_request(
         # pipeline selected is the vision model. Without it the deployment's
         # vision model applies.
         vision_model=((pipeline.get("chat_model") or None) if image_vision else None),
-        system_prompt=_system_prompt_for(settings, pipeline, body.prompt_template_id),
+        system_prompt=prompt.content if prompt else None,
+        prompt_template_id=prompt.template_id if prompt else None,
         # Absent when this pipeline has no saved settings, which leaves the
         # service defaults in charge.
         model_settings=body.model_settings or _pipeline_model_settings(pipeline),

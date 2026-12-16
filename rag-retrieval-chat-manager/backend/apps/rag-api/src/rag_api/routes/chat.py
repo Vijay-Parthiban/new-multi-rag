@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel
 from rag_api.session_close import SessionNotFound, close_session
-from rag_api.trace_context import fetch_context, fetch_context_async
+from rag_api.trace_context import fetch_context, fetch_context_async, prompt_attributes
 from rag_core import PipelineRequest
 from rag_core.pipeline import GuardrailBlocked
 from rag_core.schemas import SessionTurn
@@ -330,6 +330,9 @@ def _persist_chat_turn(
     reranked_chunks: list | None = None,
     latency_ms: dict | None = None,
     trace_mode: str = "prod",
+    prompt_template_id: uuid.UUID | None = None,
+    prompt_version_no: int | None = None,
+    prompt_commit_sha: str | None = None,
     save_trace: bool = True,
     enqueue_metrics: bool = True,
 ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID | None, str]:
@@ -378,6 +381,9 @@ def _persist_chat_turn(
                 trace_mode=trace_mode,
                 otel_trace_id=span_ids[0] if span_ids else None,
                 otel_span_id=span_ids[1] if span_ids else None,
+                prompt_template_id=prompt_template_id,
+                prompt_version_no=prompt_version_no,
+                prompt_commit_sha=prompt_commit_sha,
             )
             trace_id = trace_db.id
             if enqueue_metrics and settings.ragas_enabled and settings.chat_metrics_async:
@@ -406,15 +412,8 @@ def _governed(body: ChatRequest) -> bool:
     )
 
 
-def _template_policy(settings: Settings, body: ChatRequest) -> str | None:
-    """The behaviour text NeMo enforces for this turn, or None when the pipeline declares none.
-
-    The assistant route resolves the pipeline's prompt template into `system_prompt`. A caller
-    that sends the template id instead, as the Chat page does, gets the same treatment here, so
-    one pipeline behaves the same on both entry points.
-    """
-    if (body.system_prompt or "").strip():
-        return body.system_prompt
+def _resolve_prompt(settings: Settings, body: ChatRequest):
+    """The active prompt template content and library version for this turn."""
     if not body.prompt_template_id:
         return None
 
@@ -422,8 +421,7 @@ def _template_policy(settings: Settings, body: ChatRequest) -> str | None:
 
     session_factory = get_session_factory(settings)
     with session_factory() as db:
-        template = PromptRepository(db).get(body.prompt_template_id)
-    return getattr(template, "content", None)
+        return PromptRepository(db).resolve(body.prompt_template_id)
 
 
 def _run_guardrails(
@@ -615,6 +613,15 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
     # turn actually did, and the context has to describe the pipeline that actually ran.
     tags = turn_tags(trace_mode, memory is not None)
     trace_attributes = fetch_context(settings, body.pipeline_id)
+    prompt = _resolve_prompt(settings, body)
+    policy = (body.system_prompt or "").strip() or (prompt.content if prompt else None)
+    if prompt:
+        trace_attributes = {**trace_attributes, **prompt_attributes(prompt)}
+    prompt_fields = {
+        "prompt_template_id": prompt.template_id if prompt else None,
+        "prompt_version_no": prompt.version_no if prompt else None,
+        "prompt_commit_sha": prompt.commit_sha if prompt else None,
+    }
 
     with rag_pipeline_span(
         "rag.chat",
@@ -634,9 +641,6 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
         tags=tags,
         attributes=trace_attributes,
     ) as span:
-        # The prompt template this pipeline declares, which NeMo enforces on every phase.
-        policy = _template_policy(settings, body)
-
         # ── Guardrails: input validation ─────────────────────────
         if _governed(body):
             blocked, guard, _, _, _ = _run_guardrails(
@@ -667,6 +671,7 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
                     save_trace=True,
                     enqueue_metrics=False,
                     latency_ms=_blocked_latency(guard, "input"),
+                    **prompt_fields,
                 )
                 set_span_attr(span, "langfuse.trace.output", answer)
                 set_span_attr(span, "langfuse.observation.output", answer)
@@ -719,6 +724,7 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
                 save_trace=True,
                 enqueue_metrics=False,
                 latency_ms=_blocked_latency(exc.guard, "retrieval"),
+                **prompt_fields,
             )
             set_span_attr(span, "langfuse.trace.output", answer)
             set_span_attr(span, "langfuse.observation.output", answer)
@@ -789,6 +795,7 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
             retrieved_chunks=[c.model_dump() for c in result.retrieved_chunks],
             reranked_chunks=[c.model_dump() for c in result.reranked_chunks],
             latency_ms=latency_ms,
+            **prompt_fields,
         )
 
         # Remember the exchange. A guardrail-blocked turn is not stored: it is not
@@ -862,6 +869,15 @@ async def chat_stream(request: Request, body: ChatRequest):
     trace_mode = normalize_trace_mode(request.headers.get(TRACE_MODE_HEADER))
     tags = turn_tags(trace_mode, memory is not None)
     trace_attributes = await fetch_context_async(settings, body.pipeline_id)
+    prompt = _resolve_prompt(settings, body)
+    policy = (body.system_prompt or "").strip() or (prompt.content if prompt else None)
+    if prompt:
+        trace_attributes = {**trace_attributes, **prompt_attributes(prompt)}
+    prompt_fields = {
+        "prompt_template_id": prompt.template_id if prompt else None,
+        "prompt_version_no": prompt.version_no if prompt else None,
+        "prompt_commit_sha": prompt.commit_sha if prompt else None,
+    }
 
     # Capture request context so the worker thread nests under the same trace.
     # iterate_in_threadpool resumes the generator across pool threads, which
@@ -876,9 +892,6 @@ async def chat_stream(request: Request, body: ChatRequest):
     def _run_stream() -> None:
         token = otel_context.attach(parent_otel_ctx)
         try:
-            # The prompt template this pipeline declares, which NeMo enforces on every phase.
-            policy = _template_policy(settings, body)
-
             # ── Guardrails: input validation (stream) ────────────
             if _governed(body):
                 _emit(f'data: {json.dumps({"type": "status", "message": "Checking guardrails..."})}\n\n')
@@ -909,6 +922,7 @@ async def chat_stream(request: Request, body: ChatRequest):
                         save_trace=True,
                         enqueue_metrics=False,
                         latency_ms=_blocked_latency(guard, "input"),
+                        **prompt_fields,
                     )
                     _emit(f"data: {json.dumps(_blocked_payload(content=answer, guard=guard, phase='input', session_id=sid, message_id=msg_id))}\n\n")
                     _emit(
@@ -991,6 +1005,7 @@ async def chat_stream(request: Request, body: ChatRequest):
                         save_trace=True,
                         enqueue_metrics=False,
                         latency_ms=_blocked_latency(exc.guard, "retrieval"),
+                        **prompt_fields,
                     )
                     _emit(f"data: {json.dumps(_blocked_payload(content=answer, guard=exc.guard, phase='retrieval', session_id=sid, message_id=msg_id))}\n\n")
                     _emit(
@@ -1067,6 +1082,7 @@ async def chat_stream(request: Request, body: ChatRequest):
                     reranked_chunks=reranked_chunks,
                     latency_ms=latency_ms or {},
                     enqueue_metrics=not out_blocked,
+                    **prompt_fields,
                 )
                 set_span_attr(span, "langfuse.session.id", str(sid))
                 set_span_attr(span, "langfuse.observation.metadata.message_id", str(msg_id))

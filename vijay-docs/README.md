@@ -36,7 +36,7 @@ rather than duplicating architecture content at the repository root.
 | [05 — Upload](./rag-retrieval-chat-manager-docs/05-upload.md) | `/upload`: source-bucket target, chunked folder target and the server limits |
 | [06 — Pipelines](./rag-retrieval-chat-manager-docs/06-pipelines.md) | Assistant creation, stores, retrieval settings, model settings, slug and the four assistant endpoints |
 | [07 — Chat](./rag-retrieval-chat-manager-docs/07-chat.md) | Chat UI, SSE streaming, guardrail phases, session memory, sources panel |
-| [08 — Prompts](./rag-retrieval-chat-manager-docs/08-prompts.md) | Prompt templates and the template-to-guardrail link |
+| [08 — Prompts](./rag-retrieval-chat-manager-docs/08-prompts.md) | Git-backed prompt libraries per Knowledge Product, version diff/activation and the template-to-guardrail link |
 | [09 — Real Time Monitoring](./rag-retrieval-chat-manager-docs/09-realtime-monitoring.md) | Live statistics, trace rows and detail, Chat Metrics View, Phoenix/Langfuse export |
 | [10 — Dataset Validator](./rag-retrieval-chat-manager-docs/10-dataset-validator.md) | QA generation and validation runs that produce golden datasets |
 | [11 — Uploaded Datasets](./rag-retrieval-chat-manager-docs/11-uploaded-datasets.md) | Profiles, versions, single- and multi-turn uploads, the dataset-fabric bucket, produced datasets |
@@ -89,6 +89,7 @@ rather than duplicating architecture content at the repository root.
 | Guard evaluation Both | 2026-12 | The page's `Both` mode submits two runs (`service` then `pipeline`) over the `eval` queue; only `service` and `pipeline` are stored modes |
 | Evaluation hardening | 2026-12 | Judge timeouts/errors are recorded as `judge_timeout`/`judge_error` and counted (`judge_failures`, `judge_error_rate`); means carry `stderr_*` and 95% `ci95_*`; `eval_row_concurrency` defaults to 1 |
 | Grafana provisioning assets | 2026-12 | `otel/grafana/` ships three dashboards (`rag-platform-overview`, `rag-genai-llm`, `rag-offline-evaluation`), seven alert rules and an idempotent `apply.py`; `outputs/grafana-overview.png` is the applied overview |
+| Prompt libraries | 2026-12 | Prompts are versioned per Knowledge Product in a bare Dulwich Git repo (`prompt_libraries`, `prompt_library_versions`, migration 018); each version is an editable branch/tag snapshot holding multiple templates, activation materializes active `prompt_templates`, the Pipeline dropdown reads only the active version for its Knowledge Product, and chat turns record prompt version/commit |
 
 ## Operations docs
 

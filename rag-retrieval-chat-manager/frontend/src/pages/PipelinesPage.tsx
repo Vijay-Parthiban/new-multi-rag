@@ -659,6 +659,9 @@ export default function PipelinesPage() {
   const [pipelines, setPipelines] = useState<PipelineRecord[]>([]);
   const [products, setProducts] = useState<KnowledgeProduct[]>([]);
   const [templates, setTemplates] = useState<PromptTemplate[]>([]);
+  /** Active prompt templates for the Knowledge Product in each open pipeline form. */
+  const [createTemplates, setCreateTemplates] = useState<PromptTemplate[]>([]);
+  const [editTemplates, setEditTemplates] = useState<PromptTemplate[]>([]);
   const [guardrails, setGuardrails] = useState<GuardrailsConfig[]>([]);
   const [chatModels, setChatModels] = useState<{ id: string; label: string }[]>([]);
   /** The proxy's rerank models, for the pipeline's reranker picker. */
@@ -719,6 +722,42 @@ export default function PipelinesPage() {
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    if (!showCreate || !draft.knowledgeProductId) {
+      setCreateTemplates([]);
+      return;
+    }
+    let alive = true;
+    void listPromptTemplates(draft.knowledgeProductId)
+      .then((res) => {
+        if (alive) setCreateTemplates(res.items ?? []);
+      })
+      .catch(() => {
+        if (alive) setCreateTemplates([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [showCreate, draft.knowledgeProductId]);
+
+  useEffect(() => {
+    if (!editing || !editDraft.knowledgeProductId) {
+      setEditTemplates([]);
+      return;
+    }
+    let alive = true;
+    void listPromptTemplates(editDraft.knowledgeProductId)
+      .then((res) => {
+        if (alive) setEditTemplates(res.items ?? []);
+      })
+      .catch(() => {
+        if (alive) setEditTemplates([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [editing, editDraft.knowledgeProductId]);
 
   // Escape and initial focus are the Modal's job now, so no per-dialog listener lives here.
   const eligibleProducts = useMemo(
@@ -1088,7 +1127,7 @@ export default function PipelinesPage() {
                 draft={draft}
                 setDraft={setDraft}
                 products={eligibleProducts}
-                templates={templates}
+                templates={createTemplates}
                 guardrails={guardrails}
                 chatModels={chatModels}
                 rerankModels={rerankModels}
@@ -1300,7 +1339,7 @@ export default function PipelinesPage() {
               draft={editDraft}
               setDraft={setEditDraft}
               products={eligibleProducts}
-              templates={templates}
+              templates={editTemplates}
               guardrails={guardrails}
               chatModels={chatModels}
               rerankModels={rerankModels}

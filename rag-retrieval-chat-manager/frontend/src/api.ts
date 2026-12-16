@@ -1881,45 +1881,198 @@ export interface PromptTemplate {
   name: string;
   description: string | null;
   content: string;
+  knowledge_product_id?: string | null;
+  slug?: string | null;
   created_at: string | null;
   updated_at: string | null;
 }
 
-export interface PromptTemplateInput {
+export async function listPromptTemplates(
+  knowledgeProductId?: string,
+): Promise<{ count: number; items: PromptTemplate[] }> {
+  const query = knowledgeProductId
+    ? `?knowledge_product_id=${encodeURIComponent(knowledgeProductId)}`
+    : "";
+  return ragFetch<{ count: number; items: PromptTemplate[] }>(`/prompt-templates${query}`);
+}
+
+// --- Prompt libraries -------------------------------------------------------
+
+export interface PromptLibrary {
+  id: string;
+  knowledge_product_id: string;
+  knowledge_product_name: string | null;
+  version_count: number;
+  active_version_id: string | null;
+  active_version_no: number | null;
+  active_template_count: number;
+  head_version_id: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface PromptLibraryVersion {
+  id: string;
+  library_id: string;
+  version_no: number;
+  commit_sha: string;
+  tag: string;
+  message: string;
+  author: string;
+  template_count: number;
+  change_summary: Record<string, unknown>;
+  is_active: boolean;
+  created_at: string | null;
+}
+
+export interface PromptLibraryDetail {
+  library: PromptLibrary;
+  versions: PromptLibraryVersion[];
+  head_version_id: string | null;
+}
+
+export interface PromptVersionDetail {
+  version: PromptLibraryVersion;
+  templates: PromptTemplate[];
+}
+
+export interface PromptMutationResult {
+  version: PromptLibraryVersion;
+  template?: PromptTemplate | null;
+  deleted_template_id?: string | null;
+}
+
+export interface PromptTemplateDiff {
+  template_id: string | null;
+  slug: string | null;
+  change: "added" | "removed" | "changed";
   name: string;
-  description?: string | null;
-  content: string;
+  diff: string;
 }
 
-export async function listPromptTemplates(): Promise<{ count: number; items: PromptTemplate[] }> {
-  return ragFetch<{ count: number; items: PromptTemplate[] }>("/prompt-templates");
+export interface PromptVersionDiff {
+  from_version: PromptLibraryVersion;
+  to_version: PromptLibraryVersion;
+  changes: PromptTemplateDiff[];
 }
 
-export async function createPromptTemplate(body: PromptTemplateInput): Promise<PromptTemplate> {
-  return ragFetch<PromptTemplate>("/prompt-templates", {
+export async function listPromptLibraries(): Promise<PromptLibrary[]> {
+  return ragFetch<PromptLibrary[]>("/api/prompt-libraries");
+}
+
+export async function createPromptLibrary(body: {
+  knowledge_product_id: string;
+  import_template_ids?: string[];
+}): Promise<PromptLibraryDetail> {
+  return ragFetch<PromptLibraryDetail>("/api/prompt-libraries", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
 }
 
-export async function getPromptTemplate(templateId: string): Promise<PromptTemplate> {
-  return ragFetch<PromptTemplate>(`/prompt-templates/${templateId}`);
+export async function getPromptLibrary(libraryId: string): Promise<PromptLibraryDetail> {
+  return ragFetch<PromptLibraryDetail>(`/api/prompt-libraries/${libraryId}`);
 }
 
-export async function updatePromptTemplate(
-  templateId: string,
-  body: Partial<PromptTemplateInput>,
-): Promise<PromptTemplate> {
-  return ragFetch<PromptTemplate>(`/prompt-templates/${templateId}`, {
-    method: "PUT",
+export async function getPromptLibraryVersion(
+  libraryId: string,
+  versionId: string,
+): Promise<PromptVersionDetail> {
+  return ragFetch<PromptVersionDetail>(
+    `/api/prompt-libraries/${libraryId}/versions/${versionId}`,
+  );
+}
+
+export async function createPromptLibraryVersion(
+  libraryId: string,
+  body: { base_version_id?: string; message: string },
+): Promise<PromptLibraryVersion> {
+  return ragFetch<PromptLibraryVersion>(`/api/prompt-libraries/${libraryId}/versions`, {
+    method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
 }
 
-export async function deletePromptTemplate(templateId: string): Promise<void> {
-  return ragFetch<void>(`/prompt-templates/${templateId}`, { method: "DELETE" });
+export async function activatePromptLibraryVersion(
+  libraryId: string,
+  versionId: string,
+): Promise<PromptLibraryVersion> {
+  return ragFetch<PromptLibraryVersion>(
+    `/api/prompt-libraries/${libraryId}/versions/${versionId}/activate`,
+    { method: "POST" },
+  );
+}
+
+export async function diffPromptLibraryVersions(
+  libraryId: string,
+  versionId: string,
+  againstVersionId: string,
+): Promise<PromptVersionDiff> {
+  const query = `against=${encodeURIComponent(againstVersionId)}`;
+  return ragFetch<PromptVersionDiff>(
+    `/api/prompt-libraries/${libraryId}/versions/${versionId}/diff?${query}`,
+  );
+}
+
+export async function createPromptLibraryTemplate(
+  libraryId: string,
+  versionId: string,
+  body: {
+    name: string;
+    description?: string | null;
+    content: string;
+    message: string;
+    expected_head: string;
+  },
+): Promise<PromptMutationResult> {
+  return ragFetch<PromptMutationResult>(
+    `/api/prompt-libraries/${libraryId}/versions/${versionId}/templates`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function updatePromptLibraryTemplate(
+  libraryId: string,
+  versionId: string,
+  templateId: string,
+  body: {
+    name?: string;
+    description?: string | null;
+    content?: string;
+    message: string;
+    expected_head: string;
+  },
+): Promise<PromptMutationResult> {
+  return ragFetch<PromptMutationResult>(
+    `/api/prompt-libraries/${libraryId}/versions/${versionId}/templates/${templateId}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function deletePromptLibraryTemplate(
+  libraryId: string,
+  versionId: string,
+  templateId: string,
+  body: { message: string; expected_head: string },
+): Promise<PromptMutationResult> {
+  return ragFetch<PromptMutationResult>(
+    `/api/prompt-libraries/${libraryId}/versions/${versionId}/templates/${templateId}`,
+    {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
 }
 
 // --- Assistant endpoints ----------------------------------------------------

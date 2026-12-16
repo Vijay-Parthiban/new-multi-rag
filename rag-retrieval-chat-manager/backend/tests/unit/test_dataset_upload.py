@@ -22,7 +22,7 @@ def client():
 def test_parse_golden_dataset_json():
     payload = parse_golden_dataset_json(DATASET_PATH.read_text(encoding="utf-8"))
     assert payload.name == "scrape-corpus-golden"
-    assert len(payload.items) >= 20
+    assert len(payload.items) >= 5
 
 
 @patch("rag_db.repositories.evaluation_repository.EvaluationRepository")

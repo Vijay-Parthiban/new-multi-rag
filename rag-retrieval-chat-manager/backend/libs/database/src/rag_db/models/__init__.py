@@ -15,7 +15,7 @@ from rag_db.models.guardrails import (
     GuardrailsEvalRun,
     GuardrailsEvalRunItem,
 )
-from rag_db.models.prompt import PromptTemplate
+from rag_db.models.prompt import PromptLibrary, PromptLibraryVersion, PromptTemplate
 from rag_db.models.synthetic_dataset import (
     SyntheticDatasetProfile,
     SyntheticDatasetVersion,
@@ -38,6 +38,8 @@ __all__ = [
     "GuardrailsGoldenDatasetItem",
     "GuardrailsEvalRun",
     "GuardrailsEvalRunItem",
+    "PromptLibrary",
+    "PromptLibraryVersion",
     "PromptTemplate",
     "SyntheticDatasetProfile",
     "SyntheticDatasetVersion",

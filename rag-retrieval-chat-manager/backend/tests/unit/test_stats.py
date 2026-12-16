@@ -78,6 +78,9 @@ def test_chat_stats_returns_metrics(mock_session_factory, mock_repo_cls, client)
     mock_trace.latency_ms = {"total": 1200}
     mock_trace.retrieval_mode = "hybrid"
     mock_trace.rerank_enabled = True
+    mock_trace.generation_model = "gpt-4"
+    mock_trace.trace_mode = "test"
+    mock_trace.otel_trace_id = None
 
     mock_repo = MagicMock()
     mock_repo.list_recent_metrics_stats.return_value = [(mock_metrics, mock_message, mock_trace)]
@@ -147,6 +150,7 @@ def test_get_chat_session_messages(mock_session_factory, mock_repo_cls, client):
     mock_trace.retrieval_mode = "hybrid"
     mock_trace.rerank_enabled = True
     mock_trace.generation_model = "gpt-4"
+    mock_trace.latency_ms = {}
     mock_trace.reranked_chunks = [
         {
             "source_locator": "doc-1",

@@ -161,14 +161,24 @@ Purpose: expose one Knowledge Product pipeline as a callable assistant. Caller: 
 `AssistantChatRequest` overrides: `query` (required), `session_id`, `guardrails_config_id`, `prompt_template_id`, `model_settings`, `retrieval_mode`, `retrieve_limit`, `rerank_enabled`, `rerank_model`, `top_k`. Errors: `404 ASSISTANT_NOT_FOUND`, `422 NOT_AN_ASSISTANT`, `422 RAG_STRATEGY_UNAVAILABLE`, `422 INVALID_SESSION_ID`, `422/503 SESSION_MEMORY_UNAVAILABLE`, `503 INGESTION_SERVICE_UNAVAILABLE`, `404 PROMPT_TEMPLATE_NOT_FOUND`, `401`.
 
 ## 10. Retrieval — prompts and templates
+Prefix `/api/prompt-libraries` (`prompt_libraries.py`). Caller: `PromptsPage.tsx`, Chat template picker and Pipelines via `GET /prompt-templates`.
+
 | Method | Path | Status | Shape |
 |---|---|---|---|
-| `GET`/`POST` | `/prompt-templates` | 200 / 201 | list `{count,items[]}` / `PromptTemplateCreate` |
-| `GET`/`PUT`/`DELETE` | `/prompt-templates/{id}` | 200 / 200 / 204 | `404 PROMPT_TEMPLATE_NOT_FOUND` |
+| `GET`/`POST` | `/api/prompt-libraries` | 200 / 201 | list `PromptLibrary[]` / `{knowledge_product_id, import_template_ids[]}` → `PromptLibraryDetail`; `409 PROMPT_LIBRARY_EXISTS` |
+| `GET` | `/api/prompt-libraries/{id}` | 200 | `PromptLibraryDetail {library, versions, head_version_id}` |
+| `GET` | `/api/prompt-libraries/{id}/versions/{version_id}` | 200 | `{version, templates[]}` from Git |
+| `POST` | `/api/prompt-libraries/{id}/versions` | 201 | `{base_version_id, message}` → new inactive version copied from base |
+| `POST` | `/api/prompt-libraries/{id}/versions/{version_id}/activate` | 200 | moves active pointer and materializes that version's snapshot |
+| `GET` | `/api/prompt-libraries/{id}/versions/{version_id}/diff?against=` | 200 | changed templates with unified diff |
+| `POST`/`PUT`/`DELETE` | `/api/prompt-libraries/{id}/versions/{version_id}/templates[/{template_id}]` | 201/200/200 | edit one template under the selected version; requires `message`, `expected_head` (version commit); `409 HEAD_MOVED`/`PROMPT_TEMPLATE_NAME_TAKEN` |
+| `GET` | `/prompt-templates?knowledge_product_id=`, `/prompt-templates/{id}` | 200 | active-version templates for the Knowledge Product (or legacy globals when no library) |
+| `GET` | `/prompt-templates` | 200 | all active materialized templates for labels |
+| `POST`/`PUT`/`DELETE` | `/prompt-templates...` | 410 | `PROMPT_TEMPLATE_USE_LIBRARIES`; use prompt libraries |
 | `GET`/`PUT` | `/prompts` | 200 | Legacy packaged catalog; no page caller |
 | `POST`/`GET`/`PUT` | `/prompts/reset`, `/prompts/{id}`, `/prompts/{id}/reset` | 200 | Reset all, read one, reset one; no page caller |
 
-`PromptTemplateCreate`: `name` 1–128, `description`, `content` non-empty. `409 PROMPT_TEMPLATE_NAME_TAKEN`. The `/prompts` routes write override files nothing reads; the design treats `/prompt-templates` as the only live surface. Caller: `PromptsPage.tsx` for `/prompt-templates`; `/prompts` has no page caller.
+Each Knowledge Product has one bare Git repo (`PROMPT_GIT_ROOT`, default `backend/data/prompt-repos`). Each version has its own Git branch `version-v<N>` and tag `v<N>`; adding/editing/deleting templates appends commits to the selected version and moves its tag. Activating a version materializes that snapshot into `prompt_templates`; Pipeline Create/Edit calls `/prompt-templates?knowledge_product_id=...` so only the active version's templates appear. The assistant rejects a template scoped to another Knowledge Product (`422 PROMPT_TEMPLATE_KP_MISMATCH`); legacy global templates remain usable. Chat traces record prompt template/version/commit. The `/prompts` routes write override files nothing reads; the live surface is `/api/prompt-libraries` plus read-only `/prompt-templates`.
 
 ## 11. Retrieval — evaluation
 Prefix `/evaluate` (`evaluate.py`). Caller: `GoldenEvaluationsPage.tsx`, `EvalRunDetailPage.tsx`, Chat metrics panel.

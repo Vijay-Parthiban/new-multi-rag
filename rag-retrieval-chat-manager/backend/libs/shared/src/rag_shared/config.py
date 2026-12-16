@@ -118,6 +118,13 @@ class Settings(BaseSettings):
     api_port: int = 8001
     api_key: str = ""
 
+    # Prompt libraries are bare Git repositories, one per Knowledge Product. The root is
+    # persistent local storage; the API is the only service that reads or writes it.
+    prompt_git_root: str = "data/prompt-repos"
+    prompt_git_author_name: str = "RAG Platform"
+    prompt_git_author_email: str = "rag-platform@local"
+    prompt_template_max_bytes: int = 65536
+
     # OpenTelemetry. These live here rather than only in the process environment because
     # pydantic-settings loads `.env` into this object and does **not** populate
     # `os.environ`. `init_tracing` read them from `os.getenv`, so a value in `.env` or
@@ -129,6 +136,11 @@ class Settings(BaseSettings):
     otel_console_export: bool = False
     otel_metrics_enabled: bool = True
     otel_logs_enabled: bool = True
+
+    def prompt_git_root_path(self) -> Path:
+        """The persistent directory holding the per-Knowledge-Product bare repositories."""
+        root = Path(self.prompt_git_root)
+        return root if root.is_absolute() else _BACKEND_DIR / root
 
 
 @lru_cache

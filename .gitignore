@@ -62,3 +62,6 @@ sa.json
 
 # Grafana Cloud credentials (OTLP gateway)
 .env.grafana
+
+# Prompt library bare Git repositories (local runtime data)
+rag-retrieval-chat-manager/backend/data/prompt-repos/

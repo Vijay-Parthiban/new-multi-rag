@@ -66,6 +66,11 @@ class ChatPipelineTrace(Base):
     # these, so one question stays one trace instead of producing a second one.
     otel_trace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     otel_span_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # The prompt template and version this turn actually ran on. NULL on legacy rows and
+    # on a turn with no attached template.
+    prompt_template_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    prompt_version_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    prompt_commit_sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     message: Mapped["ChatMessage"] = relationship(back_populates="trace")

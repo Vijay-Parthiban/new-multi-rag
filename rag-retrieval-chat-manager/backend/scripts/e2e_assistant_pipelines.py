@@ -77,6 +77,41 @@ class Api:
         return frames
 
 
+def prompt_library(api: Api, product_id: str) -> tuple[str, dict] | None:
+    """The product's prompt library, creating an empty one if none exists yet."""
+    status, libraries = api.retrieval_call("GET", "/api/prompt-libraries")
+    if status == 200 and isinstance(libraries, list):
+        found = next(
+            (lib for lib in libraries if lib.get("knowledge_product_id") == product_id),
+            None,
+        )
+        if found:
+            status, detail = api.retrieval_call(
+                "GET", f"/api/prompt-libraries/{found['id']}"
+            )
+            if status == 200 and isinstance(detail, dict):
+                return found["id"], detail
+    status, created = api.retrieval_call(
+        "POST", "/api/prompt-libraries", {"knowledge_product_id": product_id}
+    )
+    if status == 201 and isinstance(created, dict):
+        return created["library"]["id"], created
+    return None
+
+
+def active_prompt_version(api: Api, library_id: str) -> tuple[str, str] | None:
+    status, detail = api.retrieval_call(
+        "GET", f"/api/prompt-libraries/{library_id}"
+    )
+    if status != 200 or not isinstance(detail, dict):
+        return None
+    active_id = (detail.get("library") or {}).get("active_version_id")
+    for version in detail.get("versions") or []:
+        if version.get("id") == active_id:
+            return active_id, version.get("commit_sha")
+    return None
+
+
 def pick_product(api: Api) -> dict:
     """The first product an assistant can read. Prefers the full four stores."""
     status, products = api.ingestion_call("GET", "/api/knowledge-products")
@@ -111,13 +146,27 @@ def main() -> int:
     product = pick_product(api)
     print(f"product: {product['name']} ({product['id']})", flush=True)
 
-    created: dict[str, list[tuple[str, str]]] = {"pipelines": [], "templates": [], "guardrails": []}
+    created: dict[str, list[tuple[str, ...]]] = {
+        "pipelines": [],
+        "templates": [],
+        "guardrails": [],
+    }
 
     try:
         # ── 1. Prompt template create ───────────────────────────────────────
-        status, template = api.retrieval_call(
+        resolved_library = prompt_library(api, product["id"])
+        check("1 prompt library resolved", resolved_library is not None, str(resolved_library))
+        if not resolved_library:
+            return 1
+        library_id, _library_detail = resolved_library
+        active = active_prompt_version(api, library_id)
+        if not active:
+            check("1 prompt library has an active version", False, "no active version")
+            return 1
+        version_id, head = active
+        status, created_template = api.retrieval_call(
             "POST",
-            "/prompt-templates",
+            f"/api/prompt-libraries/{library_id}/versions/{version_id}/templates",
             {
                 "name": TEMPLATE_NAME,
                 "description": "Created by the end-to-end check.",
@@ -125,13 +174,21 @@ def main() -> int:
                     "You are an underwriting assistant. Answer only from the resume "
                     "passages and reply in one short paragraph."
                 ),
+                "message": "Create the e2e underwriting template",
+                "expected_head": head,
             },
         )
-        check("1 template created", status == 201, f"HTTP {status} {template}")
-        if status != 201:
+        template = (
+            created_template.get("template")
+            if isinstance(created_template, dict)
+            else None
+        )
+        check("1 template created", status == 201 and template is not None, f"HTTP {status} {created_template}")
+        if status != 201 or not isinstance(template, dict):
             return 1
         template_id = template["id"]
-        created["templates"].append((template_id, TEMPLATE_NAME))
+        head = created_template["version"]["commit_sha"]
+        created["templates"].append((library_id, version_id, template_id, TEMPLATE_NAME))
 
         status, listing = api.retrieval_call("GET", "/prompt-templates")
         names = [t["name"] for t in (listing.get("items") or [])]
@@ -139,25 +196,41 @@ def main() -> int:
 
         # ── 2. Duplicate name rejected ──────────────────────────────────────
         status, body = api.retrieval_call(
-            "POST", "/prompt-templates", {"name": TEMPLATE_NAME, "content": "duplicate"}
+            "POST",
+            f"/api/prompt-libraries/{library_id}/versions/{version_id}/templates",
+            {
+                "name": TEMPLATE_NAME,
+                "content": "duplicate",
+                "message": "duplicate name check",
+                "expected_head": head,
+            },
         )
         code = (body.get("detail") or {}).get("code") if isinstance(body, dict) else None
         check("2 duplicate name rejected", status == 409 and code == "PROMPT_TEMPLATE_NAME_TAKEN", f"HTTP {status} {code}")
 
         # A second template whose instruction is observable in the answer.
-        status, short_template = api.retrieval_call(
+        status, short_created = api.retrieval_call(
             "POST",
-            "/prompt-templates",
+            f"/api/prompt-libraries/{library_id}/versions/{version_id}/templates",
             {
                 "name": SHORT_TEMPLATE_NAME,
                 "description": "Force a one-word answer.",
                 "content": "Answer in exactly one word. Do not use a full sentence.",
+                "message": "Create the e2e one-word template",
+                "expected_head": head,
             },
         )
-        check("2b second template created", status == 201, f"HTTP {status}")
-        short_template_id = short_template["id"] if status == 201 else None
+        short_template = (
+            short_created.get("template")
+            if isinstance(short_created, dict)
+            else None
+        )
+        check("2b second template created", status == 201 and short_template is not None, f"HTTP {status}")
+        short_template_id = short_template["id"] if status == 201 and isinstance(short_template, dict) else None
         if short_template_id:
-            created["templates"].append((short_template_id, SHORT_TEMPLATE_NAME))
+            created["templates"].append(
+                (library_id, version_id, short_template_id, SHORT_TEMPLATE_NAME)
+            )
 
         # ── 3. Guardrails config ────────────────────────────────────────────
         status, guardrails = api.retrieval_call(
@@ -417,8 +490,30 @@ def main() -> int:
         # ── 15. Cleanup ────────────────────────────────────────────────────
         for item_id, _label in created["pipelines"]:
             api.ingestion_call("DELETE", f"/api/pipelines/{item_id}")
-        for item_id, _label in created["templates"]:
-            api.retrieval_call("DELETE", f"/prompt-templates/{item_id}")
+        for library_id, version_id, template_id, label in created["templates"]:
+            status, detail = api.retrieval_call(
+                "GET", f"/api/prompt-libraries/{library_id}"
+            )
+            if status != 200 or not isinstance(detail, dict):
+                continue
+            head = next(
+                (
+                    version.get("commit_sha")
+                    for version in detail.get("versions") or []
+                    if version.get("id") == version_id
+                ),
+                None,
+            )
+            if not head:
+                continue
+            api.retrieval_call(
+                "DELETE",
+                f"/api/prompt-libraries/{library_id}/versions/{version_id}/templates/{template_id}",
+                {
+                    "message": f"Cleanup e2e template: {label}",
+                    "expected_head": head,
+                },
+            )
         for item_id, _label in created["guardrails"]:
             api.retrieval_call("DELETE", f"/guardrails/configs/{item_id}")
 

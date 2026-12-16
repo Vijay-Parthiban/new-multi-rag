@@ -200,6 +200,16 @@ export default function ChatPage() {
     // from a pipeline needs no second lookup when the option list arrives late.
     const selectedGuardrailsConfig =
         guardrailsConfigs.find((c) => c.id === overrideGuardrailsId) ?? null;
+    const pipelineKpId =
+        selectedPipeline?.knowledge_product_id ??
+        selectedPipeline?.knowledge_product?.id ??
+        null;
+    const selectablePromptTemplates = promptTemplates.filter(
+        (template) =>
+            !template.knowledge_product_id ||
+            !pipelineKpId ||
+            template.knowledge_product_id === pipelineKpId,
+    );
 
     // Whether this pipeline keeps the conversation. This is the same rule the backend
     // applies and the Pipelines page shows, read from the Knowledge Product's destinations:
@@ -233,6 +243,19 @@ export default function ChatPage() {
         loadGuardrailsConfigs();
         loadPromptTemplates();
     }, []);
+
+    useEffect(() => {
+        if (!selectedPipeline) return;
+        const kpId =
+            selectedPipeline.knowledge_product_id ??
+            selectedPipeline.knowledge_product?.id ??
+            null;
+        void loadPromptTemplates(kpId);
+    }, [
+        selectedPipeline?.id,
+        selectedPipeline?.knowledge_product_id,
+        selectedPipeline?.knowledge_product?.id,
+    ]);
 
     // Seed the working copies from the chosen pipeline, and again on Reset.
     useEffect(() => {
@@ -388,9 +411,15 @@ export default function ChatPage() {
         }
     };
 
-    const loadPromptTemplates = async () => {
+    const loadPromptTemplates = async (knowledgeProductId?: string | null) => {
         try {
-            const res = await listPromptTemplates();
+            const kpId =
+                knowledgeProductId === undefined
+                    ? selectedPipeline?.knowledge_product_id ??
+                      selectedPipeline?.knowledge_product?.id ??
+                      null
+                    : knowledgeProductId;
+            const res = await listPromptTemplates(kpId ?? undefined);
             setPromptTemplates(res.items || []);
         } catch (err) {
             console.error("Failed to load prompt templates", err);
@@ -1071,7 +1100,7 @@ export default function ChatPage() {
                                         onChange={(e) => setOverridePromptId(e.target.value)}
                                     >
                                         <option value="">Pipeline default</option>
-                                        {promptTemplates.map((t) => (
+                                        {selectablePromptTemplates.map((t) => (
                                             <option key={t.id} value={t.id}>
                                                 {t.name}
                                             </option>

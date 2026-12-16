@@ -100,7 +100,9 @@ rows live in the retrieval database, and the ingestion database must not depend 
 
 | Table | Purpose | Key columns | Relationships |
 |---|---|---|---|
-| `prompt_templates` | A user-authored system message a pipeline can attach | `id`, `name` unique indexed, `description`, `content`, `created_at`, `updated_at` | none; `pipelines.prompt_template_id` names it by UUID |
+| `prompt_libraries` | One Git-backed prompt repository per Knowledge Product | `id`, `knowledge_product_id` unique indexed, `knowledge_product_name`, timestamps | 1-N `prompt_library_versions` |
+| `prompt_library_versions` | Editable `v<N>` snapshot index: each version owns a Git branch `version-v<N>` and moving tag, with a separate active pointer | `id`, `library_id` FK cascade, `version_no`, `commit_sha` (latest commit for the version), `tag`, `message`, `author`, `template_count`, `change_summary` JSONB, `is_active`, `created_at`; unique `(library_id, version_no)` and `(library_id, commit_sha)`; partial unique active per library | N-1 `prompt_libraries` |
+| `prompt_templates` | The active materialized system messages a pipeline can attach; legacy global rows keep `knowledge_product_id = NULL` | `id`, `name` (unique per Knowledge Product/global scope), `description`, `content`, `knowledge_product_id`, `slug`, timestamps | none; `pipelines.prompt_template_id` names it by UUID; active-version edits and activation replace the Knowledge Product's rows from that version's Git snapshot |
 
 ## 4. Enums and status strings
 

@@ -28,6 +28,7 @@ from rag_api.routes import (
     knowledge,
     otlp,
     prompts,
+    prompt_libraries,
     prompt_templates,
     rerank,
     retrieve,
@@ -96,6 +97,7 @@ def create_app() -> FastAPI:
     app.include_router(uploaded_datasets.router)
     app.include_router(otlp.router)
     app.include_router(prompts.router)
+    app.include_router(prompt_libraries.router)
     app.include_router(prompt_templates.router)
     app.include_router(guardrails.router)
     app.include_router(guardrails_evaluate.router)

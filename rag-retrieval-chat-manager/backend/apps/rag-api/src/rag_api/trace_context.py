@@ -117,6 +117,24 @@ def flatten(pipeline: dict[str, Any], product: dict[str, Any] | None) -> dict[st
     return {key: value for key, value in attributes.items() if value is not None}
 
 
+def prompt_attributes(prompt: Any) -> dict[str, Any]:
+    """Resolve-time prompt version attributes for one turn span."""
+    if prompt is None:
+        return {}
+    attributes: dict[str, Any] = {"rag.prompt.template_id": str(prompt.template_id)}
+    if prompt.version_no is not None:
+        attributes["rag.prompt.version_no"] = prompt.version_no
+        attributes[_FILTERABLE + "prompt_version_no"] = str(prompt.version_no)
+    if prompt.commit_sha:
+        attributes["rag.prompt.commit_sha"] = prompt.commit_sha
+        attributes[_FILTERABLE + "prompt_commit_sha"] = prompt.commit_sha
+    if prompt.knowledge_product_id:
+        attributes[_FILTERABLE + "prompt_knowledge_product_id"] = str(
+            prompt.knowledge_product_id
+        )
+    return attributes
+
+
 def _headers(settings: Settings) -> dict[str, str]:
     api_key = getattr(settings, "api_key", "") or ""
     return {"X-API-Key": api_key} if api_key else {}

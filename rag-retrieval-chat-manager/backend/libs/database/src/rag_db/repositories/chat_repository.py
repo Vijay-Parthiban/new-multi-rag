@@ -76,6 +76,9 @@ class ChatRepository:
         trace_mode: str = "prod",
         otel_trace_id: str | None = None,
         otel_span_id: str | None = None,
+        prompt_template_id: uuid.UUID | None = None,
+        prompt_version_no: int | None = None,
+        prompt_commit_sha: str | None = None,
     ) -> ChatPipelineTrace:
         trace = ChatPipelineTrace(
             chat_message_id=chat_message_id,
@@ -91,6 +94,9 @@ class ChatRepository:
             trace_mode=trace_mode,
             otel_trace_id=otel_trace_id,
             otel_span_id=otel_span_id,
+            prompt_template_id=prompt_template_id,
+            prompt_version_no=prompt_version_no,
+            prompt_commit_sha=prompt_commit_sha,
         )
         self._session.add(trace)
         self._session.flush()

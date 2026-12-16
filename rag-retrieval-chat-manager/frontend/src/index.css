@@ -7903,6 +7903,70 @@ select.input option {
   .dfb-drawer { animation: none; }
 }
 
+/* Prompt libraries */
+.prompt-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 1rem;
+  align-items: start;
+}
+
+@media (max-width: 980px) {
+  .prompt-layout { grid-template-columns: minmax(0, 1fr); }
+}
+
+.prompt-version-rail { min-width: 0; }
+
+.prompt-version-item {
+  display: grid;
+  gap: 0.25rem;
+  width: 100%;
+  padding: 0.7rem 0.8rem;
+  text-align: left;
+  color: var(--text-primary);
+  background: var(--bg-default);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.prompt-version-item:hover { background: var(--bg-glass-hover); }
+
+.prompt-version-item--selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-glow);
+}
+
+.prompt-version-item-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.prompt-template-card {
+  display: grid;
+  gap: 0.6rem;
+  padding: 1rem;
+  background: var(--bg-default);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+
+.prompt-template-content,
+.prompt-diff {
+  margin: 0;
+  padding: 0.75rem;
+  background: rgba(0, 0, 0, 0.3);
+  border-radius: 8px;
+  font-family: monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+
+.prompt-diff { white-space: pre; }
+
 /* Synthetic dataset creator */
 
 /* Profiles */
