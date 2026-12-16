@@ -114,9 +114,11 @@ random sample.
 **Worker.** `run_evaluation(run_id)` marks the run `running`, rebuilds a `PipelineConfig` from the
 stored config including `strategy` and `stores`, reads the dataset items including `turns`, builds
 one `SessionMemory` for the run when a prefix is present, and calls
-`evaluate_item(..., session_memory=...)` per row. It aggregates and marks the run `completed`. A
-per-item exception is stored on that item as `failed` and the loop continues; an unhandled error
-marks the run `failed`.
+`evaluate_item(..., session_memory=...)` per row. Each row gets its own `PipelineConfig` copy with
+empty history, so multi-turn replay cannot leak a previous row's conversation into another row,
+and the run's pinned `ragas_enabled` value applies even if the worker's deployment setting changed.
+It aggregates and marks the run `completed`. A per-item exception is stored on that item as
+`failed` and the loop continues; an unhandled error marks the run `failed`.
 
 **A row runs the real pipeline.** `evaluate_item` calls **`RAGPipeline.chat`**, the path a live turn
 takes. That is what makes `self_rag` and `corrective` measurable: their grading and revision live in
@@ -197,8 +199,13 @@ Ragas metrics, one event loop per row:
 
 The RAG triad (`context_relevance`, `response_groundedness`, `answer_relevancy`) is merged into the
 same `generation_metrics` block. `context_relevance` reads the question and the retrieved contexts;
-`response_groundedness` reads the answer against its evidence. Both need no ground truth, so they
-score every row that has contexts.
+`response_groundedness` reads the answer against its evidence. `answer_relevancy` reads only the
+question and answer, so it scores even when a row returned no passages; reference-based generation
+metrics likewise run without contexts. `faithfulness`, `context_relevance` and
+`response_groundedness` are recorded as `no_contexts` on a contextless row. A skipped metric is
+removed from the numeric block, not merely labelled, so a refusal row cannot leak context scores
+into its means. For a multi-turn row the judge reads the rewritten `effective_query` when the
+pipeline produced one, instead of a context-free follow-up sentence.
 
 Custom metrics, computed in-process with no judge and no `ragas_enabled`:
 
@@ -220,8 +227,8 @@ absent from the means instead of averaging in as a zero:
 | `no_expected_sources` | every retrieval and rerank metric | the row has no expected sources |
 | `no_reference` | every judge retrieval and judge generation metric | the row has no ground-truth answer |
 | `no_reference_contexts` | `nonllm_context_recall`, `nonllm_context_precision` | the row carries no gold passages |
-| `no_contexts` | every retrieval and generation context metric | the run produced no reranked passages |
-| `refusal_row` | every context metric | `metadata.expected_behavior` is `refuse_or_abstain`, so the row aims at no passage |
+| `no_contexts` | every passage-reading metric: LLM/non-LLM context precision/recall, `faithfulness`, `context_relevance`, `response_groundedness` | the run produced no reranked passages |
+| `refusal_row` | those same passage-reading metrics | `metadata.expected_behavior` is `refuse_or_abstain`, so the row aims at no passage |
 | `judge_timeout` | the metric whose judge call timed out | the proxy or upstream did not answer before the client gave up |
 | `judge_error` | the metric whose judge call raised | an invalid or failed judge response (schema, transport, parse) |
 
@@ -311,17 +318,18 @@ Run config defaults: `k_values` `[1, 3, 5, 10]`, `sample_size` null (1–500), `
   text passages.
 - A multi-turn dataset needs an enabled Redis destination on the pipeline's Knowledge Product. A slug
   that resolves to a product without one runs stateless, whatever the dataset kind.
-- Judge output budget is 8192 tokens (`JUDGE_MAX_TOKENS`). At 4096 a five-passage
-  `AnswerCorrectness` truncated and the key silently disappeared.
+- Judge output budget is 16384 tokens (`JUDGE_MAX_TOKENS`). At 8192 an 11-sentence answer
+  truncated and the key silently disappeared; a failed judge call is now recorded as
+  `judge_timeout`/`judge_error` instead of disappearing without a reason.
 - `rag_mode`, `self_corrective_max_loops` and `router_enabled` remain in the run config but are not
   `PipelineConfig` fields, so they have no effect.
 - Offline runs share the `eval` queue with per-message chat metrics on one worker; a backlog of
   `compute_chat_metrics` jobs delays them.
 - A worker started before a change to `eval_core` keeps the old code; restart it after such a change.
-- `eval_row_concurrency` defaults to **1**. With two rows in flight, the second row was observed
-  waiting with no outbound socket (no LiteLLM/Qdrant connection) while the first finished; a
-  sequential run of the same two rows completed in 5 m 40 s. The config still accepts a run-level
-  `row_concurrency`, but raise it only after the proxy is shown to hold concurrent judge prompts.
+- `eval_row_concurrency` defaults to **2**. Each row's event loop owns its own `AsyncOpenAI`
+  judge client and closes it when the loop ends, so concurrent worker threads no longer share one
+  httpx pool across loops. A run-level `row_concurrency` still overrides it; lower the setting to
+  `1` for a proxy that cannot hold concurrent judge prompts.
 - The worker's stdout pipe can stall a run: one worker blocked after writing the last log line of a
   row. Run the worker under a supervisor that drains output to a file (or `> worker.log 2>&1`), not a
   terminal that may stop reading.

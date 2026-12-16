@@ -26,10 +26,6 @@ function parseRunId(pathname: string): string | null {
   return m ? m[1] : null;
 }
 
-function fmt(value: number | null | undefined, digits = 3): string {
-  return value == null ? "—" : value.toFixed(digits);
-}
-
 function when(iso: string | null | undefined): string {
   if (!iso) return "—";
   const d = new Date(iso);
@@ -133,6 +129,69 @@ function ChunkList({
       {chunks.length > 8 && (
         <div style={{ fontSize: "0.7rem", color: "#64748b" }}>and {chunks.length - 8} more</div>
       )}
+    </div>
+  );
+}
+
+function MetricBlock({
+  title,
+  metrics,
+}: {
+  title: string;
+  metrics: Record<string, any> | null | undefined;
+}) {
+  const entries = Object.entries(metrics || {}).filter(
+    ([, value]) => typeof value === "number" && Number.isFinite(value),
+  );
+  const extra = Object.entries(metrics || {}).filter(
+    ([key, value]) => key !== "skipped" && typeof value === "string" && value.trim(),
+  );
+  const skipped = (metrics?.skipped ?? {}) as Record<string, string>;
+  if (!entries.length && !extra.length && !Object.keys(skipped).length) return null;
+
+  return (
+    <div style={{ display: "grid", gap: "0.3rem", minWidth: 0 }}>
+      <div style={{ fontSize: "0.7rem", fontWeight: 700, color: "#94a3b8" }}>{title}</div>
+      {entries.length > 0 && (
+        <div style={{ display: "flex", gap: "0.35rem 0.9rem", flexWrap: "wrap" }}>
+          {entries.map(([key, value]) => (
+            <span key={key} style={{ fontSize: "0.7rem", color: "#64748b" }}>
+              {key}{" "}
+              <strong className="mono" style={{ color: "#cbd5e1" }}>
+                {key.endsWith("_ms") ? `${Math.round(value)} ms` : value.toFixed(3)}
+              </strong>
+            </span>
+          ))}
+        </div>
+      )}
+      {extra.map(([key, value]) => (
+        <span key={key} style={{ fontSize: "0.7rem", color: "#94a3b8" }}>
+          {key}: {String(value)}
+        </span>
+      ))}
+      {Object.keys(skipped).length > 0 && (
+        <span style={{ fontSize: "0.7rem", color: "#fbbf24" }}>
+          skipped: {Object.entries(skipped).map(([key, reason]) => `${key} (${reason})`).join(", ")}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function RowMetrics({ item }: { item: EvalRunItemRow }) {
+  return (
+    <div
+      className="panel"
+      style={{
+        padding: "0.65rem 0.75rem",
+        display: "grid",
+        gap: "0.7rem",
+        gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+      }}
+    >
+      <MetricBlock title="Retrieval metrics" metrics={item.retrieval_metrics} />
+      <MetricBlock title="Reranker metrics" metrics={item.rerank_metrics} />
+      <MetricBlock title="Generation metrics" metrics={item.generation_metrics} />
     </div>
   );
 }
@@ -276,7 +335,6 @@ export default function EvalRunDetailPage() {
 
         {shown.map((item) => {
           const open = openItems.has(item.item_id);
-          const stage = item.diagnosis?.stage ?? "unknown";
           return (
             <div key={item.item_id} style={{ borderTop: "1px solid rgba(148,163,184,0.12)", padding: "0.7rem 0.9rem" }}>
               <div style={{ display: "flex", gap: "1rem", alignItems: "flex-start" }}>
@@ -363,21 +421,7 @@ export default function EvalRunDetailPage() {
                         <ChunkList title="Retrieved" chunks={item.retrieved_chunks ?? []} tone="#38bdf8" />
                         <ChunkList title="After rerank (what the model read)" chunks={item.reranked_chunks ?? []} tone="#a78bfa" />
                       </div>
-                      <div style={{ display: "flex", gap: "1.25rem", flexWrap: "wrap", fontSize: "0.7rem", color: "#64748b" }}>
-                        <span>
-                          retrieval mrr {fmt(item.retrieval_metrics?.mrr)} · MAP {fmt(item.retrieval_metrics?.map)}
-                        </span>
-                        <span>
-                          ctx precision {fmt(item.retrieval_metrics?.context_precision)} · ctx recall {fmt(item.retrieval_metrics?.context_recall)}
-                        </span>
-                        <span>
-                          non-LLM precision {fmt(item.retrieval_metrics?.nonllm_context_precision)} · non-LLM recall {fmt(item.retrieval_metrics?.nonllm_context_recall)}
-                        </span>
-                        <span>
-                          rerank mrr {fmt(item.rerank_metrics?.mrr_after)} · delta {fmt(item.rerank_metrics?.mrr_delta)}
-                        </span>
-                        <span>stage: {stageLabel(stage)}</span>
-                      </div>
+                      <RowMetrics item={item} />
                     </div>
                   )}
                 </div>

@@ -21,6 +21,13 @@ logger = logging.getLogger(__name__)
 # The context metrics that need a judge, and the two that compare text directly.
 LLM_CONTEXT_METRICS = ("context_precision", "context_recall", "context_entity_recall")
 NONLLM_CONTEXT_METRICS = ("nonllm_context_recall", "nonllm_context_precision")
+# Generation metrics that read retrieved passages. Reference-only metrics do not belong
+# here: a row with no passages can still score answer relevance and correctness.
+CONTEXT_GENERATION_METRICS = (
+    "faithfulness",
+    "context_relevance",
+    "response_groundedness",
+)
 
 
 def _skip_reasons(
@@ -34,6 +41,7 @@ def _skip_reasons(
     context: list[str],
     nonllm: list[str],
     generation: list[str],
+    generation_context: list[str] | tuple[str, ...] = (),
     refusal: bool = False,
 ) -> dict[str, str]:
     """Why each metric this row cannot score is absent, by name.
@@ -51,13 +59,13 @@ def _skip_reasons(
     if refusal:
         # A row the pipeline must refuse aims at no passage: scoring its context against
         # the gold ones would pull refusal rows into means that exclude them everywhere else.
-        for key in [*context, *nonllm]:
+        for key in [*context, *nonllm, *generation_context]:
             skipped[key] = "refusal_row"
     elif not reference_contexts:
         for key in nonllm:
             skipped[key] = "no_reference_contexts"
     if not contexts:
-        for key in [*context, *nonllm]:
+        for key in [*context, *nonllm, *generation_context]:
             skipped[key] = "no_contexts"
     return skipped
 
@@ -119,10 +127,15 @@ class GoldenItemEvaluator:
         reached them.
         """
         generated_turns: list[dict[str, str]] = []
+        # Each row owns its request config. The worker shares one config across rows, and
+        # `_run_conversation` writes history onto it; without a per-row copy a concurrent
+        # multi-turn row can see another row's history and a later single-turn row can
+        # inherit the previous row's conversation.
+        row_config = config.model_copy(update={"history": []})
         if item.turns:
-            result, generated_turns = self._run_conversation(item, config, session_memory)
+            result, generated_turns = self._run_conversation(item, row_config, session_memory)
         else:
-            result = self._pipeline.chat(item.question, config=config)
+            result = self._pipeline.chat(item.question, config=row_config)
         return self._score(
             result, item, k_values, judge_model, generated_turns=generated_turns
         )
@@ -146,8 +159,7 @@ class GoldenItemEvaluator:
             for turn in item.turns or []:
                 if turn.get("role") != "user":
                     continue
-                if memory is not None:
-                    config.history = memory.load(session_id)
+                config.history = memory.load(session_id) if memory is not None else []
                 last = self._pipeline.chat(turn["content"], config=config)
                 transcript.append({"role": "user", "content": turn["content"]})
                 transcript.append({"role": "assistant", "content": last.answer})
@@ -189,11 +201,12 @@ class GoldenItemEvaluator:
         rerank_names = [
             "mrr_before",
             "mrr_after",
+            "mrr",
             "mrr_delta",
             "mrr_before_at_k",
             "ndcg",
         ] + [f"ndcg_at_{k}" for k in ks if k != 5]
-        judge_generation_names = [
+        reference_generation_names = [
             "answer_correctness",
             "semantic_similarity",
             "factual_correctness",
@@ -236,16 +249,23 @@ class GoldenItemEvaluator:
             rerank=rerank_names,
             context=llm_context_metrics,
             nonllm=list(NONLLM_CONTEXT_METRICS),
-            generation=judge_generation_names,
+            generation=reference_generation_names,
+            generation_context=list(CONTEXT_GENERATION_METRICS),
             refusal=(item.metadata.get("expected_behavior") == "refuse_or_abstain"),
         )
+
+        # A multi-turn turn was rewritten into this standalone question. Scoring the raw
+        # follow-up alone makes the judge read "What about her education?" with no referent
+        # and understates answer relevance; the rewritten question is what retrieval and
+        # the prompt actually saw.
+        question_for_scoring = getattr(result, "effective_query", None) or item.question
 
         # One event loop for every judge call: a row waits on its slowest call, not on the sum
         # of three waves. The triad scores answer_relevancy from the same question and answer,
         # and the generation call skips it, so that value lands here.
         retrieval_scores, generation_metrics, triad, judge_failures = compute_row_metrics(
             self._settings,
-            question=item.question,
+            question=question_for_scoring,
             answer=result.answer,
             contexts=contexts,
             reference=reference,
@@ -263,6 +283,11 @@ class GoldenItemEvaluator:
             skipped = {**judge_failures, **skipped}
         retrieval_metrics.update(retrieval_scores)
         generation_metrics = {**generation_metrics, **triad}
+        # `accuracy` was the old alias for answer_correctness. Keep the canonical key in new
+        # run rows so the UI and judge-health denominator do not count one judge value twice;
+        # old rows still read under either name.
+        if "answer_correctness" in generation_metrics:
+            generation_metrics.pop("accuracy", None)
         # The dataset's own checks ride along in the same block, so the aggregate picks them
         # up with no new column and no new stage. A key is present only when the row carried
         # the input for it, so each mean covers exactly the rows that asked for it.
@@ -271,12 +296,22 @@ class GoldenItemEvaluator:
             **compute_custom_metrics(item.metadata, result.answer),
         }
 
+        generation_metric_names = [
+            *CONTEXT_GENERATION_METRICS,
+            *reference_generation_names,
+            *TRIAD_METRICS,
+        ]
         for block, names in (
             (retrieval_metrics, retrieval_names + context_metric_names),
             (rerank_metrics, rerank_names),
-            (generation_metrics, [*judge_generation_names, *TRIAD_METRICS]),
+            (generation_metrics, generation_metric_names),
         ):
             block_skips = {key: reason for key, reason in skipped.items() if key in names}
+            # A skipped metric is not a score. Judge failures already have no value, but a
+            # static skip can override a call that did return (refusal rows, for example);
+            # remove it so it cannot leak into the mean beside its skipped entry.
+            for key in block_skips:
+                block.pop(key, None)
             if block_skips:
                 block["skipped"] = block_skips
 

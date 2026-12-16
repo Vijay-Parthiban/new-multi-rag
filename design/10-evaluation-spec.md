@@ -126,7 +126,7 @@ retrieval settings (`retrieval_mode`, `retrieve_limit`, `rerank_enabled`, `reran
 `top_k`), `generation_model`, `k_values` (`[1,3,5,10]`), store names (`collection`,
 `embedding_model`, `sparse_embedding_model`, `rag_strategy`, `opensearch_index`, `pg_schema`,
 `pg_table`), `sample_size` (1-500), `seed`, `row_concurrency` (1-16; default
-`settings.eval_row_concurrency`, **1**), `rag_mode`, `self_corrective_max_loops`, `router_enabled`
+`settings.eval_row_concurrency`, **2**), `rag_mode`, `self_corrective_max_loops`, `router_enabled`
 (false for determinism), `judge_model`, `judge_model_replaced`, `rerank_model_replaced`,
 `ragas_enabled` (pinned), `pipeline_slug`, `session_memory_prefix`, `session_memory_ttl_s`.
 
@@ -147,14 +147,20 @@ metrics only, not chunk text, because the page polls it every 2.5 s.
 
 Worker flow: mark running; build `KpStores`, `PipelineConfig` and (if named) `SessionMemory`;
 load the items; apply `_sample(size, seed)`; score each row. `evaluate_item` calls
-`RAGPipeline.chat` using the configured retrieval strategy, stores and models. It does **not**
-apply a pipeline's prompt template or guardrails config; guardrails have their own evaluation
-flow. `_score` computes formula retrieval, rerank, the judge-free `nonllm_context_*` pair, the
-judge metrics and custom checks; a failed judge call is recorded, not silently dropped. Each row
-is saved as it finishes and an OTel synthetic trace is emitted (traces to Phoenix/Langfuse, a
-redacted trace copy and metrics/logs to Grafana Cloud). Rows are independent and run through
-`ThreadPoolExecutor` at `config.row_concurrency or settings.eval_row_concurrency` (`1` =
-sequential). The run completes with `aggregate_run_metrics`, or fails with the error text.
+`RAGPipeline.chat` using the configured retrieval strategy, stores and models. Every row gets
+its own `PipelineConfig` copy with empty history, so multi-turn replay cannot leak one row's
+conversation into another row. It does **not** apply a pipeline's prompt template or guardrails
+config; guardrails have their own evaluation flow. `_score` computes formula retrieval, rerank,
+the judge-free `nonllm_context_*` pair, the judge metrics and custom checks; a failed judge call
+is recorded, not silently dropped, and a skipped metric's numeric value is removed rather than
+left in the mean beside its `skipped` entry. Judge scoring uses the standalone
+`effective_query` when a session turn was rewritten. Each row is saved as it finishes and an OTel
+synthetic trace is emitted (traces to Phoenix/Langfuse, a redacted trace copy and metrics/logs to
+Grafana Cloud). Rows are independent and run through `ThreadPoolExecutor` at
+`config.row_concurrency or settings.eval_row_concurrency` (`2` by default; `1` = sequential).
+Each row's asyncio event loop gets its own `AsyncOpenAI` judge client and closes it when the
+loop ends, so concurrent worker threads do not share one httpx pool across loops. The run
+completes with `aggregate_run_metrics`, or fails with the error text.
 
 ## 8. Metric catalogue
 
@@ -169,8 +175,8 @@ waves: `compute_row_metrics` gathers retrieval, generation and triad together. T
 | Rerank | `kendall_tau` | pre/post chunk lists |
 | Rerank | `mrr_before`, `mrr_after`, `mrr`, `mrr_delta`, `mrr_before_at_k`, `ndcg`, `ndcg_at_{k}` (k != 5) | `expected_sources` |
 | Judge retrieval | `context_precision`, `context_recall`, `context_entity_recall` (last is gated by `settings.ragas_context_entity_recall_enabled`, default false) | contexts + reference |
-| Judge generation | `faithfulness`, `answer_relevancy`, `answer_correctness` (also `accuracy`), `semantic_similarity`, `factual_correctness`, `bleu`, `rouge`, `chrf` | contexts for `faithfulness`; reference for correctness/similarity/factual/BLEU/ROUGE/chrF |
-| Triad | `context_relevance`, `response_groundedness`, `answer_relevancy` | question + answer + contexts; no reference |
+| Judge generation | `faithfulness`, `answer_relevancy`, `answer_correctness` (also `accuracy`), `semantic_similarity`, `factual_correctness`, `bleu`, `rouge`, `chrf` | contexts for `faithfulness`; question + answer for `answer_relevancy`; reference for correctness/similarity/factual/BLEU/ROUGE/chrF (these run without contexts) |
+| Triad | `context_relevance`, `response_groundedness`, `answer_relevancy` | question + answer for `answer_relevancy`; contexts for the other two; no reference |
 | Custom | `behavior_match`, `keypoint_coverage` | `metadata.expected_behavior`, `metadata.keypoints_covered` |
 | Timing | `retrieve_ms`, `rerank_ms`, `generate_ms`, `total_ms` | pipeline stage timings |
 
@@ -198,8 +204,8 @@ A metric with missing input is absent with a reason, never zero:
 | `no_expected_sources` | Every formula retrieval and rerank key |
 | `no_reference` | `context_precision`, `context_recall`, `context_entity_recall`, `answer_correctness`, `semantic_similarity`, `factual_correctness`, `bleu`, `rouge`, `chrf` |
 | `no_reference_contexts` | `nonllm_context_recall`, `nonllm_context_precision` |
-| `no_contexts` | Every retrieval and generation context metric (LLM and non-LLM) |
-| `refusal_row` | Every context metric (LLM and non-LLM) when `metadata.expected_behavior == "refuse_or_abstain"` |
+| `no_contexts` | Every metric that reads retrieved passages: LLM/non-LLM context precision/recall, `faithfulness`, `context_relevance`, `response_groundedness` |
+| `refusal_row` | Those same passage-reading metrics when `metadata.expected_behavior == "refuse_or_abstain"` |
 | `judge_timeout` | The metric whose judge call timed out |
 | `judge_error` | The metric whose judge call raised or returned an invalid/parseable response |
 
@@ -333,14 +339,14 @@ in `raw_ragas`. Read paths: `GET /chat/messages/{id}/metrics`, `GET /chat/stats?
 - A multi-turn run needs an enabled Redis destination on the Knowledge Product; without one it runs stateless.
 - Synthetic rows do not emit `question_type` or `category` in `_base_metadata`, so the per-category aggregate is empty unless `additional_metadata` supplies a label.
 - Uploaded re-upload of the same kind inside a version deletes the previous dataset and its runs; synthetic Regenerate is copy-on-write, but uploaded history requires creating a new version.
-- `eval_row_concurrency` defaults to 1; raising it depends on the proxy handling concurrent judge prompts (the old value 2 left the second row waiting with no outbound socket).
+- `eval_row_concurrency` defaults to 2; the judge client is scoped to each row's event loop, so two rows no longer share one httpx pool across loops. Lower it to 1 for a proxy that cannot hold concurrent judge prompts.
 
 ## Recreate checklist
 
 - [ ] Implement the contract (including the `reference_contexts` column, migration 017 and legacy `reference_context` mirror/splitting), aliases, metadata folding, mixed-kind rejection and JSONL output.
 - [ ] Create the dataset, profile and version tables with `version_id` linkage; accept all six sources; implement copy-on-write synthetic regeneration and validator trace enrichment.
 - [ ] Implement run creation, LiteLLM model-role resolution, coverage preview, enqueue and the polling response.
-- [ ] Implement the worker row loop with per-row saves, sampling and `ThreadPoolExecutor` (default concurrency 1).
+- [ ] Implement the worker row loop with per-row saves, sampling and `ThreadPoolExecutor` (default concurrency 2).
 - [ ] Implement every metric in section 8 (including judge-free `nonllm_context_*`) with its input requirement and skip reason; record `judge_timeout`/`judge_error`.
 - [ ] Compute `mean_*` with `stderr_*`/`ci95_*`, `p50_*`, `p95_*`, coverage, skipped, `judge_failures`/`judge_error_rate`, categories and the diagnosis block.
 - [ ] Implement multi-turn replay, the DeepEval synthesizer, the validator builder and the online metrics.

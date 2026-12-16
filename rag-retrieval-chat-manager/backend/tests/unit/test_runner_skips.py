@@ -7,7 +7,15 @@ RERANK = ["ndcg"]
 GENERATION = ["bleu"]
 
 
-def _reasons(*, expected=True, reference="a", reference_contexts=(), contexts=(), refusal=False):
+def _reasons(
+    *,
+    expected=True,
+    reference="a",
+    reference_contexts=(),
+    contexts=(),
+    refusal=False,
+    generation_context=(),
+):
     return _skip_reasons(
         expected=expected,
         refusal=refusal,
@@ -19,6 +27,7 @@ def _reasons(*, expected=True, reference="a", reference_contexts=(), contexts=()
         context=list(LLM_CONTEXT_METRICS),
         nonllm=list(NONLLM_CONTEXT_METRICS),
         generation=GENERATION,
+        generation_context=list(generation_context),
     )
 
 
@@ -53,3 +62,16 @@ def test_a_refusal_row_scores_no_context_metric():
 
     assert set(reasons) == set(LLM_CONTEXT_METRICS) | set(NONLLM_CONTEXT_METRICS)
     assert set(reasons.values()) == {"refusal_row"}
+
+
+def test_no_contexts_skips_context_dependent_generation_metrics():
+    reasons = _reasons(
+        reference_contexts=["p"],
+        contexts=[],
+        generation_context=["faithfulness", "context_relevance", "response_groundedness"],
+    )
+
+    assert reasons["faithfulness"] == "no_contexts"
+    assert reasons["context_relevance"] == "no_contexts"
+    assert reasons["response_groundedness"] == "no_contexts"
+    assert "answer_correctness" not in reasons

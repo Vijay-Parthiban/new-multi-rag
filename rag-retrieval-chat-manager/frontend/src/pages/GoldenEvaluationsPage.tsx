@@ -104,7 +104,13 @@ function StageKpis({
   metrics: Record<string, number> | undefined;
   itemCount?: number;
 }) {
-  const entries = Object.entries(metrics || {}).filter(([, v]) => typeof v === "number");
+  const hasAnswerCorrectness =
+    typeof (metrics || {}).mean_answer_correctness === "number";
+  const entries = Object.entries(metrics || {}).filter(
+    ([k, v]) =>
+      typeof v === "number" &&
+      !(k === "mean_accuracy" && hasAnswerCorrectness),
+  );
   const qualityValues = entries.filter(([k]) => isQualityKey(k)).map(([, v]) => v);
   const avgQuality = qualityValues.length > 0
     ? qualityValues.reduce((a, b) => a + b, 0) / qualityValues.length
@@ -240,8 +246,14 @@ function OverallKpis({ agg, baseline }: { agg: Agg; baseline?: Agg | null }) {
   // and the run detail, but they are string-overlap proxies, not headline quality.
   const AUXILIARY = /^(stderr_|ci95_low_|ci95_high_)/;
   const NOISE = /^mean_(bleu|rouge|chrf)$/;
+  const hasAnswerCorrectness =
+    typeof stageMetrics?.mean_answer_correctness === "number";
   const entries = Object.entries(stageMetrics || {}).filter(
-    ([k, v]) => typeof v === "number" && !AUXILIARY.test(k) && !NOISE.test(k),
+    ([k, v]) =>
+      typeof v === "number" &&
+      !AUXILIARY.test(k) &&
+      !NOISE.test(k) &&
+      !(k === "mean_accuracy" && hasAnswerCorrectness),
   );
   // The reasons a metric could not score are stored beside the numbers.
   const skips =
@@ -411,7 +423,9 @@ function RubricTable({ items, status }: { items: EvalRunItemRow[], status?: stri
       // Generation Score
       if (item.generation_metrics) {
         const gm = item.generation_metrics;
-        const gVals = [gm.faithfulness, gm.accuracy, gm.answer_relevancy].filter((v): v is number => typeof v === "number");
+        const gVals = [gm.faithfulness, gm.answer_correctness ?? gm.accuracy, gm.answer_relevancy].filter(
+          (v): v is number => typeof v === "number",
+        );
         if (gVals.length > 0) {
           const score = gVals.reduce((a, b) => a + b, 0) / gVals.length;
           buckets.generation.total++;

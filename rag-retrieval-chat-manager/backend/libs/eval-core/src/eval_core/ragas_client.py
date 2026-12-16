@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import math
 import os
+import threading
 import time
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
@@ -21,7 +24,14 @@ os.environ.setdefault("RAGAS_DO_NOT_TRACK", "True")
 EVAL_LABELS = frozenset({"correct", "partially_correct", "incorrect"})
 SKIP_PRECISION_RECALL_CATEGORIES = frozenset({"out_of_corpus", "unanswerable"})
 
+# One AsyncOpenAI client cannot be shared across event loops: httpx binds its pool to the
+# loop that opened the connection. Rows each run on their own loop (`asyncio.run` from
+# worker threads), so a module-global client made the second row wait on a closed loop and
+# was the reason row concurrency had to be pinned to one. Keep one client per loop, and a
+# fallback for callers that ask before any loop is running (tests, sync setup).
 _ragas_openai_client: AsyncOpenAI | None = None
+_ragas_loop_clients: WeakKeyDictionary[Any, Any] = WeakKeyDictionary()
+_ragas_client_lock = threading.Lock()
 
 # The output budget for one judge call. Every RAGAS metric answers in structured JSON, and
 # the longest answer is a claim list or a statement list, one entry per sentence of the
@@ -58,31 +68,93 @@ def _ragas_openai_v1_base_url(settings: "Settings") -> str:
     return f"{base}/v1"
 
 
-def get_ragas_openai_client(settings: "Settings") -> "AsyncOpenAI":
-    global _ragas_openai_client
-    if _ragas_openai_client is None:
-        from openai import AsyncOpenAI
+def _new_ragas_openai_client(settings: "Settings") -> "AsyncOpenAI":
+    from openai import AsyncOpenAI
 
-        _ragas_openai_client = AsyncOpenAI(
-            base_url=_ragas_openai_v1_base_url(settings),
-            api_key=_ragas_litellm_api_key(settings),
-            # The gateway stalls a request now and then: a run showed a 5.8-minute gap with
-            # no answer. The SDK default waits 600 s and retries twice, so one stall holds a
-            # row for half an hour. End the call at 180 s with one retry; the metric is
-            # absent with its reason in the log and the row moves on.
-            timeout=180.0,
-            max_retries=1,
-        )
-        logger.info(
-            "ragas_openai_client_ready base_url=%s",
-            _ragas_openai_v1_base_url(settings),
-        )
-    return _ragas_openai_client
+    return AsyncOpenAI(
+        base_url=_ragas_openai_v1_base_url(settings),
+        api_key=_ragas_litellm_api_key(settings),
+        # The gateway stalls a request now and then: a run showed a 5.8-minute gap with
+        # no answer. The SDK default waits 600 s and retries twice, so one stall holds a
+        # row for half an hour. End the call at 180 s with one retry; the metric is
+        # absent with its reason in the log and the row moves on.
+        timeout=180.0,
+        max_retries=1,
+    )
+
+
+def get_ragas_openai_client(settings: "Settings") -> "AsyncOpenAI":
+    """The judge HTTP client for the current event loop.
+
+    Each row's `asyncio.run` gets its own client, so two worker threads never share an
+    httpx pool between two loops. A caller outside a running loop keeps one fallback
+    singleton for compatibility.
+    """
+    global _ragas_openai_client
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop is None:
+        with _ragas_client_lock:
+            if _ragas_openai_client is None:
+                _ragas_openai_client = _new_ragas_openai_client(settings)
+                logger.info(
+                    "ragas_openai_client_ready base_url=%s",
+                    _ragas_openai_v1_base_url(settings),
+                )
+            return _ragas_openai_client
+
+    with _ragas_client_lock:
+        client = _ragas_loop_clients.get(loop)
+        if client is None:
+            client = _new_ragas_openai_client(settings)
+            _ragas_loop_clients[loop] = client
+            logger.info(
+                "ragas_openai_client_ready base_url=%s loop_scoped=true",
+                _ragas_openai_v1_base_url(settings),
+            )
+        return client
+
+
+async def close_ragas_openai_client() -> None:
+    """Close and forget this event loop's judge client after a scoring phase."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    with _ragas_client_lock:
+        client = _ragas_loop_clients.pop(loop, None)
+    if client is None:
+        return
+    closer = getattr(client, "close", None)
+    if closer is None:
+        return
+    try:
+        result = closer()
+        if inspect.isawaitable(result):
+            await result
+    except Exception as exc:  # noqa: BLE001 - cleanup must not hide a score
+        logger.warning("ragas_openai_client_close_failed error=%s", exc)
 
 
 def reset_ragas_openai_client() -> None:
     global _ragas_openai_client
-    _ragas_openai_client = None
+    with _ragas_client_lock:
+        _ragas_openai_client = None
+        _ragas_loop_clients.clear()
+
+
+def run_ragas_coro(coro):
+    """Run one synchronous judge phase on its own loop and close its HTTP client."""
+    async def runner():
+        try:
+            return await coro
+        finally:
+            await close_ragas_openai_client()
+
+    return asyncio.run(runner())
 
 
 def build_ragas_openai_client(settings: "Settings"):
@@ -317,46 +389,60 @@ async def calculate_generation_ragas_async(
         return {}
 
     if not answer or not answer.strip():
-        logger.warning("Skipping faithfulness — answer is empty")
+        logger.warning("Skipping generation metrics — answer is empty")
         return {}
 
     contexts = _normalize_contexts(contexts)
-    if not contexts:
-        logger.warning("Skipping generation metrics — no contexts")
+    reference = (ground_truth or "").strip()
+    if not contexts and not reference and not include_answer_relevancy:
         return {}
 
     llm = build_ragas_llm(settings, judge_model)
 
-    faithfulness_scorer = Faithfulness(llm=llm)
-    faith_task = faithfulness_scorer.ascore(
-        user_input=question,
-        response=answer,
-        retrieved_contexts=contexts,
-    )
+    # Faithfulness needs contexts; reference metrics do not. A row that retrieved no
+    # passage can still be scored for answer correctness, similarity and string overlap
+    # against its gold answer, so only faithfulness is dropped when contexts are empty.
+    jobs: list[tuple[str, Any]] = []
+    if contexts:
+        faithfulness_scorer = Faithfulness(llm=llm)
+        jobs.append(
+            (
+                "faithfulness",
+                faithfulness_scorer.ascore(
+                    user_input=question,
+                    response=answer,
+                    retrieved_contexts=contexts,
+                ),
+            )
+        )
 
     # The embedding model serves answer relevancy, answer correctness and semantic
     # similarity. Its failure must not lose the judge-only metrics, so it is optional.
     embeddings = None
-    try:
-        embeddings = build_ragas_embeddings(settings)
-    except Exception as exc:  # noqa: BLE001 — optional metrics, not the run
-        logger.warning("RAGAS embeddings unavailable: %s", exc)
+    embedding_error: Exception | None = None
+    if include_answer_relevancy or reference:
+        try:
+            embeddings = build_ragas_embeddings(settings)
+        except Exception as exc:  # noqa: BLE001 — optional metrics, not the run
+            embedding_error = exc
+            logger.warning("RAGAS embeddings unavailable: %s", exc)
 
-    # Every judge task carries its key, so a missing metric cannot shift another's score.
-    jobs: list[tuple[str, Any]] = [("faithfulness", faith_task)]
-    if include_answer_relevancy and embeddings is not None:
-        from ragas.metrics.collections import AnswerRelevancy
+    setup_failures: dict[str, str] = {}
+    if include_answer_relevancy:
+        if embeddings is not None:
+            from ragas.metrics.collections import AnswerRelevancy
 
-        relevancy_scorer = AnswerRelevancy(llm=llm, embeddings=embeddings)
-        # AnswerRelevancy.ascore only accepts user_input + response in ragas 0.4
-        jobs.append(
-            (
-                "answer_relevancy",
-                relevancy_scorer.ascore(user_input=question, response=answer),
+            relevancy_scorer = AnswerRelevancy(llm=llm, embeddings=embeddings)
+            # AnswerRelevancy.ascore only accepts user_input + response in ragas 0.4
+            jobs.append(
+                (
+                    "answer_relevancy",
+                    relevancy_scorer.ascore(user_input=question, response=answer),
+                )
             )
-        )
+        elif embedding_error is not None:
+            setup_failures["answer_relevancy"] = _failure_reason(embedding_error)
 
-    reference = (ground_truth or "").strip()
     if reference:
         from ragas.metrics.collections import (
             AnswerCorrectness,
@@ -387,6 +473,11 @@ async def calculate_generation_ragas_async(
                     ),
                 )
             )
+        elif embedding_error is not None:
+            reason = _failure_reason(embedding_error)
+            setup_failures.update(
+                {"answer_correctness": reason, "semantic_similarity": reason}
+            )
         jobs.extend(
             [
                 (
@@ -405,6 +496,9 @@ async def calculate_generation_ragas_async(
             ]
         )
 
+    if not jobs:
+        return {FAILURES_KEY: setup_failures} if setup_failures else {}
+
     results = await asyncio.gather(
         *(_timed_judge(name, task) for name, task in jobs), return_exceptions=True
     )
@@ -419,6 +513,8 @@ async def calculate_generation_ragas_async(
             output["accuracy"] = value
         output[name] = value
     _merge_failures(output, jobs, results)
+    if setup_failures:
+        output.setdefault(FAILURES_KEY, {}).update(setup_failures)
     return output
 
 
@@ -469,30 +565,45 @@ async def calculate_triad_async(
     if not answer_text:
         logger.warning("Skipping the triad — answer is empty")
         return {}
-    if not contexts:
-        logger.warning("Skipping the triad — no contexts")
-        return {}
+
+    # Answer relevancy reads only question + answer; context relevance and groundedness
+    # need passages. A contextless row therefore still gets its answer-relevancy score
+    # while the two context metrics are recorded as skipped by the runner.
+    embeddings = None
+    embedding_error: Exception | None = None
+    try:
+        embeddings = build_ragas_embeddings(settings)
+    except Exception as exc:  # noqa: BLE001 — answer relevancy is optional on this path
+        embedding_error = exc
+        logger.warning("RAGAS embeddings unavailable for triad: %s", exc)
+
+    needs_llm = bool(contexts) or embeddings is not None
+    if not needs_llm:
+        return (
+            {FAILURES_KEY: {"answer_relevancy": _failure_reason(embedding_error)}}
+            if embedding_error is not None
+            else {}
+        )
 
     llm = build_ragas_llm(settings, judge_model)
 
     # Each call is independent: one judge failure must not erase the other two, because
     # two scores with a gap are still a diagnosis and three blanks are not.
-    calls = {
-        "context_relevance": ContextRelevance(llm=llm).ascore(
+    calls: dict[str, Any] = {}
+    if contexts:
+        calls["context_relevance"] = ContextRelevance(llm=llm).ascore(
             user_input=question,
             retrieved_contexts=contexts,
-        ),
-        "response_groundedness": ResponseGroundedness(llm=llm).ascore(
+        )
+        calls["response_groundedness"] = ResponseGroundedness(llm=llm).ascore(
             response=answer_text,
             retrieved_contexts=contexts,
-        ),
-        "answer_relevancy": AnswerRelevancy(
-            llm=llm, embeddings=build_ragas_embeddings(settings)
-        ).ascore(
+        )
+    if embeddings is not None:
+        calls["answer_relevancy"] = AnswerRelevancy(llm=llm, embeddings=embeddings).ascore(
             user_input=question,
             response=answer_text,
-        ),
-    }
+        )
 
     names = list(calls)
     results = await asyncio.gather(
@@ -506,6 +617,10 @@ async def calculate_triad_async(
         if value is not None:
             output[name] = value
     _merge_failures(output, list(calls.items()), results)
+    if embedding_error is not None and "answer_relevancy" not in calls:
+        output.setdefault(FAILURES_KEY, {})["answer_relevancy"] = _failure_reason(
+            embedding_error
+        )
     return output
 
 
@@ -517,7 +632,7 @@ def compute_triad_metrics(
     contexts: list[str],
     judge_model: str | None = None,
 ) -> dict[str, float | None]:
-    return asyncio.run(
+    return run_ragas_coro(
         calculate_triad_async(
             settings,
             question=question,
@@ -602,7 +717,7 @@ async def calculate_row_metrics_async(
     The four groups are independent. Run together, a row waits on its slowest judge call
     instead of on the sum of three waves and the non-LLM pair.
     """
-    retrieval, generation, triad, nonllm = await asyncio.gather(
+    results = await asyncio.gather(
         calculate_retrieval_ragas_async(
             settings,
             question=question,
@@ -633,14 +748,44 @@ async def calculate_row_metrics_async(
             contexts=contexts,
             reference_contexts=reference_contexts or [],
         ),
+        return_exceptions=True,
     )
+    # A setup failure in one group (model factory, transport) must not fail the row and
+    # erase the other groups. Record it against the metrics that group owns, the same way
+    # a per-call judge failure is recorded.
+    group_specs = (
+        ("retrieval", ("context_precision", "context_recall", "context_entity_recall")),
+        (
+            "generation",
+            (
+                "faithfulness",
+                "answer_correctness",
+                "semantic_similarity",
+                "factual_correctness",
+                "bleu",
+                "rouge",
+                "chrf",
+            ),
+        ),
+        ("triad", ("context_relevance", "response_groundedness", "answer_relevancy")),
+        ("nonllm", ("nonllm_context_recall", "nonllm_context_precision")),
+    )
+    failures: dict[str, str] = {}
+    groups: list[dict[str, float | None]] = []
+    for (group_name, keys), result in zip(group_specs, results, strict=True):
+        if isinstance(result, BaseException):
+            reason = _failure_reason(result)
+            logger.warning("RAGAS %s group failed: %s", group_name, result)
+            failures.update({key: reason for key in keys})
+            groups.append({})
+            continue
+        failures.update(result.pop(FAILURES_KEY, None) or {})
+        groups.append(result)
+    retrieval, generation, triad, nonllm = groups
     # The non-LLM pair lands in the retrieval block: it scores the same two objects from
     # the dataset side, with no judge in the loop. A judge call that raised is pulled out
     # of every group and returned separately, so the caller can record it as a failed
     # measurement instead of letting the metric simply vanish.
-    failures: dict[str, str] = {}
-    for group in (retrieval, generation, triad, nonllm):
-        failures.update(group.pop(FAILURES_KEY, None) or {})
     retrieval = {**retrieval, **nonllm}
     return retrieval, generation, triad, failures
 
@@ -648,7 +793,7 @@ async def calculate_row_metrics_async(
 def compute_row_metrics(settings: "Settings", **kwargs: Any) -> tuple[
     dict[str, float | None], dict[str, float | None], dict[str, float | None], dict[str, str]
 ]:
-    return asyncio.run(calculate_row_metrics_async(settings, **kwargs))
+    return run_ragas_coro(calculate_row_metrics_async(settings, **kwargs))
 
 
 async def calculate_eval_metrics_async(
@@ -700,7 +845,7 @@ def compute_retrieval_ragas_metrics(
     include_context_recall: bool = True,
     judge_model: str | None = None,
 ) -> dict[str, float | None]:
-    return asyncio.run(
+    return run_ragas_coro(
         calculate_retrieval_ragas_async(
             settings,
             question=question,
@@ -724,7 +869,7 @@ def compute_generation_ragas_metrics(
     judge_model: str | None = None,
     include_answer_relevancy: bool = True,
 ) -> dict[str, float | None]:
-    return asyncio.run(
+    return run_ragas_coro(
         calculate_generation_ragas_async(
             settings,
             question=question,
@@ -779,7 +924,7 @@ def compute_faithfulness_metrics(
     answer: str,
     contexts: list[str],
 ) -> dict[str, float | None]:
-    return asyncio.run(
+    return run_ragas_coro(
         calculate_faithfulness_ragas_async(
             settings,
             question=question,
@@ -801,7 +946,7 @@ def compute_generation_metrics(
     include_context_recall: bool = True,
 ) -> dict[str, float | None]:
     """Sync wrapper used by eval worker and golden-item runner."""
-    return asyncio.run(
+    return run_ragas_coro(
         calculate_eval_metrics_async(
             settings,
             question=question,

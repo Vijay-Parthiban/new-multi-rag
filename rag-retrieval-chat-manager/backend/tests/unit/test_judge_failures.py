@@ -77,6 +77,116 @@ def test_a_failed_judge_call_becomes_a_skip_reason_on_its_block(monkeypatch):
     assert out.generation_metrics["skipped"]["response_groundedness"] == "judge_error"
 
 
+def test_a_skipped_context_metric_cannot_leak_a_numeric_score(monkeypatch):
+    def fake_row_metrics(*args, **kwargs):
+        return (
+            {"context_precision": 0.9, "context_recall": 0.8},
+            {"faithfulness": 0.5, "accuracy": 0.7, "answer_correctness": 0.7},
+            {"context_relevance": 0.4, "answer_relevancy": 0.9},
+            {},
+        )
+
+    monkeypatch.setattr("eval_core.runner.compute_row_metrics", fake_row_metrics)
+    reranked = RerankedChunk(**{**_chunk().model_dump(), "rerank_score": 0.8})
+    result = SimpleNamespace(
+        answer="I cannot answer that from the corpus.",
+        retrieved_chunks=[_chunk()],
+        reranked_chunks=[reranked],
+        effective_query=None,
+        latency_ms={},
+    )
+    item = GoldenItem(
+        question="What is the policy?",
+        ground_truth_answer="The policy says no.",
+        expected_sources=[{"name": "a.pdf", "page": 1}],
+        reference_contexts=["Paris is the capital of France."],
+        metadata={"expected_behavior": "refuse_or_abstain"},
+    )
+
+    out = GoldenItemEvaluator(Settings(ragas_enabled=False))._score(
+        result, item, [1, 5], None
+    )
+
+    assert "context_precision" not in out.retrieval_metrics
+    assert "context_recall" not in out.retrieval_metrics
+    assert "faithfulness" not in out.generation_metrics
+    assert "context_relevance" not in out.generation_metrics
+    assert out.generation_metrics["answer_correctness"] == 0.7
+    assert "accuracy" not in out.generation_metrics
+    assert out.generation_metrics["answer_relevancy"] == 0.9
+    assert out.retrieval_metrics["skipped"]["context_precision"] == "refusal_row"
+    assert out.generation_metrics["skipped"]["faithfulness"] == "refusal_row"
+
+
+def test_score_uses_the_rewritten_effective_query_for_judges(monkeypatch):
+    captured = {}
+
+    def fake_row_metrics(*args, **kwargs):
+        captured.update(kwargs)
+        return ({}, {}, {}, {})
+
+    monkeypatch.setattr("eval_core.runner.compute_row_metrics", fake_row_metrics)
+    reranked = RerankedChunk(**{**_chunk().model_dump(), "rerank_score": 0.8})
+    result = SimpleNamespace(
+        answer="She has a BSc.",
+        retrieved_chunks=[_chunk()],
+        reranked_chunks=[reranked],
+        effective_query="What is the candidate's education?",
+        latency_ms={},
+    )
+    item = GoldenItem(
+        question="What about her education?",
+        ground_truth_answer="BSc",
+        expected_sources=[{"name": "a.pdf", "page": 1}],
+        reference_contexts=["Paris is the capital of France."],
+        metadata={},
+    )
+
+    GoldenItemEvaluator(Settings(ragas_enabled=False))._score(result, item, [1, 5], None)
+
+    assert captured["question"] == "What is the candidate's education?"
+
+
+def test_one_failed_metric_group_does_not_discard_the_other_groups(monkeypatch):
+    async def failed_retrieval(settings, **kwargs):
+        raise RuntimeError("judge model unavailable")
+
+    async def good_generation(settings, **kwargs):
+        return {"faithfulness": 0.9}
+
+    async def good_triad(settings, **kwargs):
+        return {"answer_relevancy": 0.8}
+
+    async def good_nonllm(**kwargs):
+        return {"nonllm_context_recall": 0.5}
+
+    monkeypatch.setattr(
+        ragas_client, "calculate_retrieval_ragas_async", failed_retrieval
+    )
+    monkeypatch.setattr(
+        ragas_client, "calculate_generation_ragas_async", good_generation
+    )
+    monkeypatch.setattr(ragas_client, "calculate_triad_async", good_triad)
+    monkeypatch.setattr(ragas_client, "calculate_nonllm_context_async", good_nonllm)
+
+    retrieval, generation, triad, failures = asyncio.run(
+        ragas_client.calculate_row_metrics_async(
+            Settings(ragas_enabled=False),
+            question="q",
+            answer="a",
+            contexts=["c"],
+            reference="r",
+            reference_contexts=["c"],
+        )
+    )
+
+    assert retrieval["nonllm_context_recall"] == 0.5
+    assert generation["faithfulness"] == 0.9
+    assert triad["answer_relevancy"] == 0.8
+    assert failures["context_precision"] == "judge_error"
+    assert failures["context_recall"] == "judge_error"
+
+
 def test_row_metrics_pulls_failures_out_of_every_group(monkeypatch):
     async def fake_retrieval(settings, **kwargs):
         return {FAILURES_KEY: {"context_recall": "judge_timeout"}}

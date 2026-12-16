@@ -86,11 +86,10 @@ class Settings(BaseSettings):
     chat_temperature: float = 0.2
 
     ragas_judge_model: str = "cc-deepseek-v4-flash"
-    # Rows an evaluation job scores at the same time. Each row issues its judge calls
-    # together, so this multiplies the load on the proxy. Two rows in flight left the second
-    # waiting with no outbound socket on this deployment; one row at a time completes. Raise
-    # it only after the proxy is shown to hold concurrent judge prompts.
-    eval_row_concurrency: int = 1
+    # Rows an evaluation job scores at the same time. The judge client is now per event
+    # loop, so worker threads no longer share one httpx pool across loops; two rows is the
+    # measured default. Lower it to 1 for a proxy that cannot hold concurrent judge prompts.
+    eval_row_concurrency: int = 2
     ragas_enabled: bool = True
     # ContextEntityRecall is the slowest judge metric: one call per row, with a long
     # entity list, and a reasoning judge can spend the whole 16k budget and still

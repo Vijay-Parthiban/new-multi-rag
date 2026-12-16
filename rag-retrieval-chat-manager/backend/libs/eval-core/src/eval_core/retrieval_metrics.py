@@ -37,7 +37,10 @@ def precision_at_k(chunks: list[RetrievedChunk], expected: ExpectedSources, k: i
     if not top:
         return 0.0
     relevant = sum(1 for c in top if is_relevant_chunk(c, sources))
-    return relevant / len(top)
+    # Precision@k divides by k, not by however many chunks were returned. If a store
+    # returned one chunk for k=10 and that chunk is relevant, 1/1=1.0 would claim perfect
+    # precision@10 when nine of the ten required positions were empty.
+    return relevant / k
 
 
 def mrr(chunks: list[RetrievedChunk], expected: ExpectedSources) -> float:

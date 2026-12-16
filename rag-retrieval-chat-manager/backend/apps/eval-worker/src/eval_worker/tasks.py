@@ -156,7 +156,6 @@ def run_evaluation(run_id: str) -> None:
     settings = get_settings()
     session_factory = get_session_factory(settings)
     run_uuid = uuid.UUID(run_id)
-    evaluator = GoldenItemEvaluator(settings)
     run_started = time.monotonic()
 
     with session_factory() as db:
@@ -168,6 +167,17 @@ def run_evaluation(run_id: str) -> None:
         dataset_id = run.dataset_id
         eval_repo.mark_run_running(run_uuid)
         db.commit()
+
+    # The run pins the judge switch when it is created. The worker may be restarted with a
+    # different deployment setting, so use the run's value for every row in this job.
+    run_settings = settings.model_copy(
+        update={
+            "ragas_enabled": bool(
+                config_data.get("ragas_enabled", getattr(settings, "ragas_enabled", True))
+            )
+        }
+    )
+    evaluator = GoldenItemEvaluator(run_settings)
 
     # An assistant pipeline reads its Knowledge Product's stores. The strategy and the store
     # names travel together: with a strategy the pipeline reads those stores, and without one

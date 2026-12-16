@@ -8,6 +8,7 @@ from eval_core.ragas_client import (
     FAILURES_KEY,
     calculate_generation_ragas_async,
     calculate_retrieval_ragas_async,
+    run_ragas_coro,
 )
 from eval_core.rerank_metrics import kendall_tau_rank_correlation, compute_rerank_metrics
 
@@ -132,9 +133,7 @@ def compute_chat_pipeline_metrics(
     retrieved_chunks: list[dict],
     reranked_chunks: list[dict],
 ) -> dict[str, dict[str, float | None]]:
-    import asyncio
-
-    return asyncio.run(
+    return run_ragas_coro(
         compute_chat_pipeline_metrics_async(
             settings,
             question=question,
