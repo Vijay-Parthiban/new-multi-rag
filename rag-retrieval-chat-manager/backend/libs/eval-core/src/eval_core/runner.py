@@ -11,7 +11,12 @@ from rag_shared.config import Settings
 from rag_shared.types import RerankedChunk, RetrievedChunk
 
 from eval_core.custom_metrics import compute_custom_metrics
-from eval_core.ragas_client import TRIAD_METRICS, compute_row_metrics
+from eval_core.ragas_client import (
+    CONVERSATION_METRICS,
+    DEEP_GENERATION_METRICS,
+    TRIAD_METRICS,
+    compute_row_metrics,
+)
 from eval_core.rerank_metrics import compute_rerank_metrics
 from eval_core.retrieval_metrics import compute_retrieval_metrics
 from eval_core.source_match import ExpectedSource, parse_expected_sources
@@ -214,6 +219,16 @@ class GoldenItemEvaluator:
             "rouge",
             "chrf",
         ]
+        deep = getattr(self._settings, "ragas_deep_judge_enabled", False) is True
+        context_generation_names = [*CONTEXT_GENERATION_METRICS]
+        if deep:
+            reference_generation_names.extend(
+                ["noise_sensitivity_relevant", "noise_sensitivity_irrelevant"]
+            )
+            context_generation_names.extend(DEEP_GENERATION_METRICS)
+        conversation_metric_names = (
+            list(CONVERSATION_METRICS) if generated_turns else []
+        )
         llm_context_metrics = list(LLM_CONTEXT_METRICS)
         if not self._settings.ragas_context_entity_recall_enabled:
             llm_context_metrics.remove("context_entity_recall")
@@ -250,7 +265,7 @@ class GoldenItemEvaluator:
             context=llm_context_metrics,
             nonllm=list(NONLLM_CONTEXT_METRICS),
             generation=reference_generation_names,
-            generation_context=list(CONTEXT_GENERATION_METRICS),
+            generation_context=context_generation_names,
             refusal=(item.metadata.get("expected_behavior") == "refuse_or_abstain"),
         )
 
@@ -274,6 +289,7 @@ class GoldenItemEvaluator:
             category=item.category,
             ground_truth=item.ground_truth_answer,
             judge_model=judge_model,
+            conversation_turns=generated_turns,
         )
         # A judge call that raised is recorded against its metric: a timed-out
         # `context_recall` must read as a failed measurement, not as a row without a
@@ -297,9 +313,10 @@ class GoldenItemEvaluator:
         }
 
         generation_metric_names = [
-            *CONTEXT_GENERATION_METRICS,
+            *context_generation_names,
             *reference_generation_names,
             *TRIAD_METRICS,
+            *conversation_metric_names,
         ]
         for block, names in (
             (retrieval_metrics, retrieval_names + context_metric_names),
@@ -331,6 +348,12 @@ class GoldenItemEvaluator:
         )
         if total_ms > 0:
             generation_metrics["total_ms"] = total_ms
+        # Generation usage is copied from the pipeline's latency map so a run can report
+        # token consumption beside latency; zero means the provider returned no usage.
+        for token_key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            value = int(latency.get(token_key, 0) or 0)
+            if value > 0:
+                generation_metrics[token_key] = value
 
         return EvalItemResult(
             retrieved_chunks=result.retrieved_chunks,

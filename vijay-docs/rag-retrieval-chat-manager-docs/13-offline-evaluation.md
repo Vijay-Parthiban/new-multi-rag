@@ -83,13 +83,15 @@ prompt". The **Memory** row reads `enabled · <n> s TTL` or `none · <reason>`.
 | `GET` | `/evaluate/runs/{run_id}/items` | Per-item scores and chunks |
 | `GET` | `/evaluate/datasets/{dataset_id}/runs` | Runs of the chosen dataset |
 | `GET` | `/evaluate/datasets/{dataset_id}/coverage` | What the dataset's rows can score, before a run |
+| `GET` | `/evaluate/runs/{run_id}/compare?against={baseline_id}` | Paired per-metric comparison with the baseline run on the same dataset |
 
 `POST /evaluate/runs` body: `{dataset_id, config}`. The page fills `config` with `rag_strategy`,
 `retrieve_limit`, `rerank_enabled`, `rerank_model`, `top_k`, `generation_model`, `pipeline_slug`,
 the resolved store names (`collection`, `embedding_model`, `sparse_embedding_model`,
-`opensearch_index`, `pg_schema`, `pg_table`), `sample_size` and `judge_model`. It sends **no**
-`retrieval_mode` and **no** `seed`, so the deployment mode applies and every run draws a fresh
-random sample.
+`opensearch_index`, `pg_schema`, `pg_table`), `sample_size`, optional `seed`,
+`deep_judge_metrics` and `judge_model`. It sends **no** `retrieval_mode`; the deployment mode
+applies. A blank seed draws a fresh random sample; a fixed seed reproduces the same rows
+for baseline comparisons.
 
 ## 4. Backend behaviour
 
@@ -111,12 +113,19 @@ random sample.
 5. Stores the run `queued` and enqueues `eval_worker.tasks.run_evaluation` on the RQ `eval` queue
    (default timeout 3600 s).
 
+The route also resolves the selected pipeline's active prompt template (`_resolved_prompt_for`) and
+pins its id, name, version number, commit SHA and rendered `system_prompt` into the run config. It
+pins the resolved `generation_model`, the `deep_judge_metrics` switch and
+`judge_same_as_generator` for the page's self-preference warning when the effective judge model
+equals the pipeline's chat model.
+
 **Worker.** `run_evaluation(run_id)` marks the run `running`, rebuilds a `PipelineConfig` from the
-stored config including `strategy` and `stores`, reads the dataset items including `turns`, builds
+stored config including `strategy`, `stores` and `system_prompt`, reads the dataset items including `turns`, builds
 one `SessionMemory` for the run when a prefix is present, and calls
 `evaluate_item(..., session_memory=...)` per row. Each row gets its own `PipelineConfig` copy with
 empty history, so multi-turn replay cannot leak a previous row's conversation into another row,
-and the run's pinned `ragas_enabled` value applies even if the worker's deployment setting changed.
+and the run's pinned `ragas_enabled` and `deep_judge_metrics` values apply even if the worker's
+deployment setting changed.
 It aggregates and marks the run `completed`. A per-item exception is stored on that item as
 `failed` and the loop continues; an unhandled error marks the run `failed`.
 
@@ -156,8 +165,8 @@ same binary gain.
 | `recall_at_k` | expected sources matched in the top k / total expected |
 | `hit_at_k` | 1.0 if any expected source is in the top k |
 | `ndcg_at_k` | binary-gain DCG over the top k divided by the ideal DCG |
-| `nonllm_context_recall` | share of the row's `reference_contexts` that a retrieved passage covers, by text overlap (RAGAS `NonLLMContextRecall` via `rapidfuzz`) |
-| `nonllm_context_precision` | share of retrieved passages that cover a reference passage (RAGAS `NonLLMContextPrecisionWithReference`) |
+| `nonllm_context_recall` | share of the row's `reference_contexts` whose best retrieved passage similarity is above 0.5 (local `rapidfuzz` Levenshtein) |
+| `nonllm_context_precision` | average precision over retrieved passages whose best reference passage similarity is at least 0.5 |
 | `effective_query` | the standalone question a session turn was rewritten into; stored only when it changed |
 
 With no expected sources the block is **empty**, not zero. Source matching is name-substring after
@@ -196,6 +205,9 @@ Ragas metrics, one event loop per row:
 | `semantic_similarity` | answer, reference (embeddings) | reference |
 | `factual_correctness` | answer, reference | reference |
 | `bleu`, `rouge` (rougeL F), `chrf` | answer, reference | reference |
+| `conversation_completeness`, `conversation_relevancy`, `knowledge_retention` | generated multi-turn transcript | multi-turn rows; one structured judge call grades all three |
+| `context_utilization` | answer, post-rerank contexts | `deep_judge_metrics` on and contexts |
+| `noise_sensitivity_relevant`, `noise_sensitivity_irrelevant` | answer, reference, contexts | `deep_judge_metrics` on, reference and contexts |
 
 The RAG triad (`context_relevance`, `response_groundedness`, `answer_relevancy`) is merged into the
 same `generation_metrics` block. `context_relevance` reads the question and the retrieved contexts;
@@ -215,7 +227,11 @@ Custom metrics, computed in-process with no judge and no `ragas_enabled`:
 | `keypoint_coverage` | fraction of `metadata.keypoints_covered` values present in the answer; absent, not zero, when the row's keypoints are bare tags |
 
 Stage timings are copied from the pipeline: `retrieve_ms` in retrieval, `rerank_ms` in reranking,
-`generate_ms` and `total_ms` in generation.
+`generate_ms` and `total_ms` in generation. Provider usage is copied too when reported:
+`prompt_tokens`, `completion_tokens` and `total_tokens` land in the generation block and feed the
+run aggregate and trace metadata. The deep diagnostics (`ContextUtilization`, `NoiseSensitivity`)
+are off unless `deep_judge_metrics` is checked or pinned on the run config; they are claim-heavy
+judge calls kept for deliberate audits.
 
 ### 5.4 Skip reasons and coverage
 
@@ -299,6 +315,16 @@ all pass                                        -> healthy
 `GET /runs/{id}` returns the means, the per-stage counts and the dominant stage; `GET
 /runs/{id}/items` returns each row's `triad` and `diagnosis` with its reason and evidence.
 
+### 5.6 Paired run comparison
+
+`GET /evaluate/runs/{run_id}/compare?against={baseline_id}` pairs the two runs' completed rows by
+dataset item id and, for every numeric metric present in both runs, reports the candidate-minus-
+baseline mean delta, a paired bootstrap 95% CI and a two-sided sign-flip p-value from
+`eval_core.statistics.compare_run_blocks`. Runs from different datasets are rejected with
+`422 DIFFERENT_DATASET`; unmatched rows and non-numeric entries are ignored, so a comparison never
+invents a delta. The page shows the paired line beside the unpaired aggregate delta when a baseline
+is chosen, and the optional sample seed makes the sampled row set reproducible for that comparison.
+
 ## 6. Data and configuration touched
 
 | Item | Read | Written |
@@ -310,7 +336,9 @@ all pass                                        -> healthy
 | Redis session keys | replay and append during a multi-turn run | cleared in `finally` |
 
 Run config defaults: `k_values` `[1, 3, 5, 10]`, `sample_size` null (1–500), `seed` null,
-`rag_mode` `normal`, `self_corrective_max_loops` 3, `router_enabled` false.
+`deep_judge_metrics` false, `rag_mode` `normal`, `self_corrective_max_loops` 3,
+`router_enabled` false. The route pins the selected pipeline's prompt template id, name, version,
+commit and rendered `system_prompt` into the stored config.
 
 ## 7. Limits and notes
 
@@ -337,9 +365,16 @@ Run config defaults: `k_values` `[1, 3, 5, 10]`, `sample_size` null (1–500), `
   omitted unless enabled (it was slow and could exhaust a reasoning judge's budget). The judge-free
   `nonllm_context_recall` / `nonllm_context_precision` pair scores the row's `reference_contexts`
   and runs with the judge off.
-- Offline runs use the pipeline's retrieval strategy, stores, models and session memory, but **do
-  not apply the pipeline's prompt template or guardrails config**. Prompt/guardrail behaviour is
-  measured live or by Guard Evaluation; create a dataset case and run Guard Evaluation for safety.
+- Offline runs use the pipeline's retrieval strategy, stores, models, session memory and active
+  prompt template. They still **do not apply the pipeline's guardrails config**: guardrail
+  behaviour is measured live or by Guard Evaluation; create a dataset case and run Guard
+  Evaluation for safety.
+- `deep_judge_metrics` is off by default; context utilization and noise sensitivity add several
+  judge calls per row and are meant for targeted audits. When the effective judge model equals
+  the pipeline's chat model, the page warns about self-preference bias; prefer a separate judge for
+  release comparisons.
+- A blank **Sample seed** draws a new random row sample on every run; setting the same seed
+  reproduces the sample for paired baseline comparisons.
 - The page's **Rows to test** starts at **3** for every profile (the value is not stored on the
   dataset); a dataset smaller than the requested count is scored whole.
 - Synthetic rows do not emit `question_type` or `category` metadata, so the per-category aggregate

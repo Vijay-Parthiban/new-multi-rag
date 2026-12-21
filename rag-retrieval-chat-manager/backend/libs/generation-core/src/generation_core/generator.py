@@ -28,9 +28,9 @@ logger = logging.getLogger(__name__)
 _REWRITE_GROWTH_FACTOR = 4
 _REWRITE_SLACK_CHARS = 80
 
-# One question, one line. A dedicated cap keeps the rewrite from paying for the
-# generation budget. Raise it if a rewrite ever legitimately needs more.
-_REWRITE_MAX_TOKENS = 120
+# One question, one line. Reasoning models spend part of this budget before the
+# rewrite text, so a tight cap truncates the rewrite and corrupts retrieval.
+_REWRITE_MAX_TOKENS = 1024
 
 
 class Generator:
@@ -100,8 +100,16 @@ class Generator:
             logger.warning("query rewrite call failed error=%s", exc)
             return question
 
-        raw = (response.choices[0].message.content or "").strip()
+        choice = response.choices[0]
+        raw = (choice.message.content or "").strip()
         if not raw:
+            return question
+        if getattr(choice, "finish_reason", None) == "length":
+            logger.warning(
+                "query rewrite discarded as truncated question_chars=%s rewritten_chars=%s",
+                len(question),
+                len(raw),
+            )
             return question
         rewritten = raw.splitlines()[0].strip().strip('"').strip("'").strip()
         if not rewritten:
@@ -127,6 +135,7 @@ class Generator:
         top_k: int | None = None,
         system_prompt: str | None = None,
         history: list[dict[str, str]] | None = None,
+        usage: dict[str, int] | None = None,
     ) -> str:
         messages = build_rag_prompt(query, chunks, system_prompt=system_prompt, history=history)
         model_name = model or self._settings.chat_model
@@ -144,15 +153,16 @@ class Generator:
             )
             choice = response.choices[0]
             content = choice.message.content or ""
-            usage = getattr(response, "usage", None)
+            response_usage = getattr(response, "usage", None)
             response_model = getattr(response, "model", None)
             if response_model:
                 span.set_attribute("gen_ai.response.model", response_model)
             if getattr(choice, "finish_reason", None):
                 span.set_attribute("gen_ai.response.finish_reasons", [choice.finish_reason])
-            input_tokens = getattr(usage, "prompt_tokens", None)
-            output_tokens = getattr(usage, "completion_tokens", None)
-            details = getattr(usage, "completion_tokens_details", None)
+            input_tokens = getattr(response_usage, "prompt_tokens", None)
+            output_tokens = getattr(response_usage, "completion_tokens", None)
+            total_tokens = getattr(response_usage, "total_tokens", None)
+            details = getattr(response_usage, "completion_tokens_details", None)
             reasoning_tokens = getattr(details, "reasoning_tokens", None)
             if isinstance(input_tokens, int):
                 span.set_attribute("gen_ai.usage.input_tokens", input_tokens)
@@ -165,6 +175,13 @@ class Generator:
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
             )
+            if usage is not None:
+                if isinstance(input_tokens, int):
+                    usage["prompt_tokens"] = usage.get("prompt_tokens", 0) + input_tokens
+                if isinstance(output_tokens, int):
+                    usage["completion_tokens"] = usage.get("completion_tokens", 0) + output_tokens
+                if isinstance(total_tokens, int):
+                    usage["total_tokens"] = usage.get("total_tokens", 0) + total_tokens
             if not content:
                 # A reasoning model that spends the whole budget on thinking returns an empty
                 # string, which the caller cannot tell apart from "no passages were relevant".
@@ -207,6 +224,7 @@ class Generator:
         temperature: float | None = None,
         top_p: float | None = None,
         top_k: int | None = None,
+        usage: dict[str, int] | None = None,
     ) -> str:
         messages = build_fusion_prompt(
             query,
@@ -220,6 +238,17 @@ class Generator:
                 max_tokens=max_tokens, temperature=temperature, top_p=top_p, top_k=top_k
             ),
         )
+        if usage is not None:
+            response_usage = getattr(response, "usage", None)
+            input_tokens = getattr(response_usage, "prompt_tokens", None)
+            output_tokens = getattr(response_usage, "completion_tokens", None)
+            total_tokens = getattr(response_usage, "total_tokens", None)
+            if isinstance(input_tokens, int):
+                usage["prompt_tokens"] = usage.get("prompt_tokens", 0) + input_tokens
+            if isinstance(output_tokens, int):
+                usage["completion_tokens"] = usage.get("completion_tokens", 0) + output_tokens
+            if isinstance(total_tokens, int):
+                usage["total_tokens"] = usage.get("total_tokens", 0) + total_tokens
         return response.choices[0].message.content or ""
 
     def generate_stream(
@@ -304,6 +333,7 @@ class Generator:
         """
         text_chunks, image_chunks = split_chunks(chunks)
         latency: dict[str, int] = {}
+        usage: dict[str, int] = {}
 
         text_answer: str | None = None
         vision_answer: str | None = None
@@ -320,6 +350,7 @@ class Generator:
                 top_k=top_k,
                 system_prompt=system_prompt,
                 history=history,
+                usage=usage,
             )
             latency["generate_text"] = int((time.perf_counter() - t0) * 1000)
 
@@ -345,6 +376,7 @@ class Generator:
                 temperature=temperature,
                 top_p=top_p,
                 top_k=top_k,
+                usage=usage,
             )
             latency["generate_fusion"] = int((time.perf_counter() - t0) * 1000)
         elif text_answer:
@@ -355,6 +387,8 @@ class Generator:
             answer = NO_SOURCES_ANSWER
 
         latency["generate_total"] = sum(latency.values())
+        if usage:
+            latency.update(usage)
 
         return GenerationResult(
             answer=answer,

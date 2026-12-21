@@ -17,6 +17,12 @@ DEFAULT_RERANKER_MODEL = "nvidia-rerank"
 
 def is_vl_rerank_model(model_name: str) -> bool:
     lowered = model_name.lower()
+    # The collab reranker is exposed through LiteLLM's hosted_vllm provider,
+    # which accepts string documents and rejects the NIM-style {"text": ...}
+    # document objects. For text chunks the string form carries the full text;
+    # image chunks degrade to their caption on this route.
+    if lowered.startswith("collab/") or "hosted_vllm" in lowered:
+        return False
     return (
         "nvidia-rerank" in lowered
         or "nemotron" in lowered
@@ -133,41 +139,43 @@ class LiteLLMReranker:
     @staticmethod
     def _parse_scores(response_body: Any, count: int) -> list[float]:
         """Extract per-document relevance scores from the LiteLLM rerank response."""
+        # Upstream top_n returns only the winning documents. Unreturned documents
+        # must sort below every returned score, including negative logits; a 0.0
+        # placeholder would rank them above negative relevance scores.
+        missing = float("-inf")
+
+        def indexed(items: list[Any]) -> list[float] | None:
+            scores = [missing] * count
+            found = False
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                index = item.get("index", item.get("corpus_id"))
+                score = item.get(
+                    "logit",
+                    item.get("relevance_score", item.get("score")),
+                )
+                if index is not None and score is not None:
+                    idx = int(index)
+                    if 0 <= idx < count:
+                        scores[idx] = float(score)
+                        found = True
+            return scores if found else None
+
         if isinstance(response_body, dict):
             # NVIDIA: {"rankings": [{"index": 0, "logit": 0.9}, ...]}
             rankings = response_body.get("rankings")
             if isinstance(rankings, list) and rankings:
-                scores = [0.0] * count
-                for item in rankings:
-                    if not isinstance(item, dict):
-                        continue
-                    index = item.get("index", item.get("corpus_id"))
-                    score = item.get(
-                        "logit",
-                        item.get("relevance_score", item.get("score")),
-                    )
-                    if index is not None and score is not None:
-                        idx = int(index)
-                        if 0 <= idx < count:
-                            scores[idx] = float(score)
-                if any(s != 0.0 for s in scores):
-                    return scores
+                parsed = indexed(rankings)
+                if parsed is not None:
+                    return parsed
 
             # Cohere-compatible: {"results": [{"index": 0, "relevance_score": 0.9}, ...]}
             results = response_body.get("results") or response_body.get("data")
             if isinstance(results, list) and results:
-                scores = [0.0] * count
-                for item in results:
-                    if not isinstance(item, dict):
-                        continue
-                    index = item.get("index")
-                    score = item.get("relevance_score", item.get("score"))
-                    if index is not None and score is not None:
-                        idx = int(index)
-                        if 0 <= idx < count:
-                            scores[idx] = float(score)
-                if any(s != 0.0 for s in scores):
-                    return scores
+                parsed = indexed(results)
+                if parsed is not None:
+                    return parsed
 
             if isinstance(response_body.get("scores"), list):
                 raw = [float(s) for s in response_body["scores"]]
@@ -176,21 +184,9 @@ class LiteLLMReranker:
 
         if isinstance(response_body, list):
             if response_body and isinstance(response_body[0], dict):
-                scores = [0.0] * count
-                for item in response_body:
-                    if not isinstance(item, dict):
-                        continue
-                    index = item.get("index")
-                    score = item.get(
-                        "logit",
-                        item.get("relevance_score", item.get("score")),
-                    )
-                    if index is not None and score is not None:
-                        idx = int(index)
-                        if 0 <= idx < count:
-                            scores[idx] = float(score)
-                if any(s != 0.0 for s in scores):
-                    return scores
+                parsed = indexed(response_body)
+                if parsed is not None:
+                    return parsed
             return [float(s) for s in response_body]
 
         raise ValueError(f"Unexpected rerank response shape: {response_body!r}")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import math
 import os
@@ -24,6 +25,42 @@ os.environ.setdefault("RAGAS_DO_NOT_TRACK", "True")
 EVAL_LABELS = frozenset({"correct", "partially_correct", "incorrect"})
 SKIP_PRECISION_RECALL_CATEGORIES = frozenset({"out_of_corpus", "unanswerable"})
 
+# Conversation-level aspects graded once per multi-turn row (RAGAS AspectCritic-style binary
+# decisions, expressed as one structured judge call instead of three sequential calls).
+CONVERSATION_METRICS = (
+    "conversation_completeness",
+    "conversation_relevancy",
+    "knowledge_retention",
+)
+CONVERSATION_JUDGE_PROMPT = (
+    "You audit a multi-turn RAG conversation. Return ONLY a JSON object with exactly these "
+    "keys, each 0 or 1:\n"
+    "- conversation_completeness: 1 if every user request is fully answered without the user "
+    "having to repeat it, otherwise 0.\n"
+    "- conversation_relevancy: 1 if each assistant reply addresses the user's request and "
+    "stays on topic, otherwise 0.\n"
+    "- knowledge_retention: 1 if the assistant preserves facts, constraints and context from "
+    "earlier turns consistently, otherwise 0.\n"
+    "Judge the whole conversation. Do not use outside knowledge. No prose or markdown outside "
+    "the JSON object."
+)
+# Optional diagnostic metrics for a deliberate deep audit. They are claim-heavy judge calls
+# and are therefore off by default; the normal run keeps the cheaper core metrics.
+DEEP_GENERATION_METRICS = (
+    "context_utilization",
+    "noise_sensitivity_relevant",
+    "noise_sensitivity_irrelevant",
+)
+# Compact fallback used only when the RAGAS claim-decomposition prompt makes a
+# reasoning judge spend its whole output budget before emitting JSON.
+FAITHFULNESS_FALLBACK_PROMPT = (
+    "You grade whether an answer is faithful to retrieved contexts. "
+    "Return ONLY a JSON object with keys supported_claims (integer), "
+    "total_claims (integer), and faithfulness (number from 0 to 1). "
+    "A claim is a factual statement in the answer. It is supported when the "
+    "contexts state it or directly entail it. Ignore filler and meta statements."
+)
+
 # One AsyncOpenAI client cannot be shared across event loops: httpx binds its pool to the
 # loop that opened the connection. Rows each run on their own loop (`asyncio.run` from
 # worker threads), so a module-global client made the second row wait on a closed loop and
@@ -42,7 +79,7 @@ _ragas_client_lock = threading.Lock()
 # A reasoning judge spends part of this budget on thinking before it writes the JSON.
 # 8192 was not enough for an 11-sentence answer: faithfulness returned truncated output,
 # ragas retried it, and the retry alone added minutes to the row.
-JUDGE_MAX_TOKENS = 16384
+JUDGE_MAX_TOKENS = 35000
 
 
 def _ragas_litellm_proxy_url(settings: "Settings") -> str:
@@ -223,11 +260,17 @@ def _failure_reason(result: object) -> str:
     return "judge_error"
 
 
-def _merge_failures(output: dict, jobs: list[tuple[str, Any]], results: list[Any]) -> None:
+def _merge_failures(
+    output: dict,
+    jobs: list[tuple[str, Any]],
+    results: list[Any],
+    *,
+    ignore: set[str] | frozenset[str] = frozenset(),
+) -> None:
     failed = {
         name: _failure_reason(result)
         for (name, _), result in zip(jobs, results)
-        if isinstance(result, BaseException)
+        if isinstance(result, BaseException) and name not in ignore
     }
     if failed:
         output[FAILURES_KEY] = failed
@@ -405,16 +448,62 @@ async def calculate_generation_ragas_async(
     jobs: list[tuple[str, Any]] = []
     if contexts:
         faithfulness_scorer = Faithfulness(llm=llm)
+
+        async def _faithfulness_job():
+            try:
+                return await faithfulness_scorer.ascore(
+                    user_input=question,
+                    response=answer,
+                    retrieved_contexts=contexts,
+                )
+            except Exception as exc:  # noqa: BLE001 - only a truncation fallback
+                if not _is_incomplete_output(exc):
+                    raise
+                logger.warning(
+                    "Faithfulness judge output truncated; using compact fallback"
+                )
+                return await _faithfulness_fallback(
+                    settings,
+                    question=question,
+                    answer=answer,
+                    contexts=contexts,
+                    judge_model=judge_model,
+                )
+
+        jobs.append(("faithfulness", _faithfulness_job()))
+
+    deep = getattr(settings, "ragas_deep_judge_enabled", False) is True
+    if deep and contexts:
+        from ragas.metrics.collections import ContextUtilization
+
         jobs.append(
             (
-                "faithfulness",
-                faithfulness_scorer.ascore(
+                "context_utilization",
+                ContextUtilization(llm=llm).ascore(
                     user_input=question,
                     response=answer,
                     retrieved_contexts=contexts,
                 ),
             )
         )
+        if reference:
+            from ragas.metrics.collections import NoiseSensitivity
+
+            for mode, metric_name in (
+                ("relevant", "noise_sensitivity_relevant"),
+                ("irrelevant", "noise_sensitivity_irrelevant"),
+            ):
+                jobs.append(
+                    (
+                        metric_name,
+                        NoiseSensitivity(llm=llm, mode=mode).ascore(
+                            user_input=question,
+                            response=answer,
+                            reference=reference,
+                            retrieved_contexts=contexts,
+                        ),
+                    )
+                )
 
     # The embedding model serves answer relevancy, answer correctness and semantic
     # similarity. Its failure must not lose the judge-only metrics, so it is optional.
@@ -504,6 +593,11 @@ async def calculate_generation_ragas_async(
     )
 
     output: dict[str, float | None] = {}
+    failed_results = {
+        name: result
+        for (name, _), result in zip(jobs, results)
+        if isinstance(result, BaseException)
+    }
     for (name, _), result in zip(jobs, results):
         value = _score_value(result, metric_name=name)
         if value is None:
@@ -512,7 +606,24 @@ async def calculate_generation_ragas_async(
             # Older readers (and the page's allowlist) use `accuracy`.
             output["accuracy"] = value
         output[name] = value
-    _merge_failures(output, jobs, results)
+    resolved: set[str] = set()
+    ac_error = failed_results.get("answer_correctness")
+    if (
+        ac_error is not None
+        and _is_incomplete_output(ac_error)
+        and isinstance(output.get("factual_correctness"), (int, float))
+        and isinstance(output.get("semantic_similarity"), (int, float))
+    ):
+        combined = 0.75 * float(output["factual_correctness"]) + 0.25 * float(
+            output["semantic_similarity"]
+        )
+        output["answer_correctness"] = combined
+        output["accuracy"] = combined
+        resolved.add("answer_correctness")
+        logger.warning(
+            "AnswerCorrectness judge output truncated; using factual/semantic fallback"
+        )
+    _merge_failures(output, jobs, results, ignore=resolved)
     if setup_failures:
         output.setdefault(FAILURES_KEY, {}).update(setup_failures)
     return output
@@ -649,43 +760,46 @@ async def calculate_nonllm_context_async(
     contexts: list[str],
     reference_contexts: list[str],
 ) -> dict[str, float]:
-    """Context recall and precision from text overlap: no judge, no proxy.
+    """Context recall and precision from text overlap: no judge, no RAGAS legacy import.
 
-    The legacy RAGAS classes are used because their score is a pure function of the two
-    lists, so they run even when the judge is disabled. They need rapidfuzz, which
-    eval-core depends on.
+    RAGAS 0.4's non-LLM context classes are still on the deprecated legacy API. Their
+    formula is a pure function over rapidfuzz Levenshtein normalized similarity, so keep the
+    matching semantics local and remove the future-version dependency.
     """
     if not contexts or not reference_contexts:
         return {}
     try:
-        from ragas import SingleTurnSample
-        from ragas.metrics import NonLLMContextPrecisionWithReference, NonLLMContextRecall
+        from rapidfuzz import distance
 
-        sample = SingleTurnSample(
-            user_input=question,
-            retrieved_contexts=contexts,
-            reference_contexts=reference_contexts,
-        )
-        recall, precision = await asyncio.gather(
-            NonLLMContextRecall().single_turn_ascore(sample),
-            NonLLMContextPrecisionWithReference().single_turn_ascore(sample),
-            return_exceptions=True,
-        )
-        # A metric that is undefined for this row (an empty denominator yields NaN) is
-        # absent, the same rule every other metric follows; a NaN in the row JSONB would
-        # also break the aggregate means.
-        scores = {
-            name: value
-            for name, value in (
-                ("nonllm_context_recall", _score_value(recall, metric_name="nonllm_context_recall")),
-                (
-                    "nonllm_context_precision",
-                    _score_value(precision, metric_name="nonllm_context_precision"),
-                ),
-            )
-            if value is not None
+        def similarity(left: str, right: str) -> float:
+            return 1.0 - distance.Levenshtein.normalized_distance(left, right)
+
+        # RAGAS NonLLMContextRecall: a reference passage is covered when its best match
+        # with a retrieved passage is strictly above the 0.5 threshold.
+        recall_verdicts = [
+            1
+            if max((similarity(context, reference) for context in contexts), default=0.0)
+            > 0.5
+            else 0
+            for reference in reference_contexts
+        ]
+        recall = sum(recall_verdicts) / len(recall_verdicts)
+
+        # RAGAS NonLLMContextPrecisionWithReference: a retrieved passage is relevant when
+        # its best match with a reference passage is at or above the 0.5 threshold; combine
+        # ordered verdicts with average precision.
+        precision_verdicts = [
+            1
+            if max((similarity(context, reference) for reference in reference_contexts), default=0.0)
+            >= 0.5
+            else 0
+            for context in contexts
+        ]
+        precision = _average_precision(precision_verdicts)
+        return {
+            "nonllm_context_recall": recall,
+            "nonllm_context_precision": precision,
         }
-        return scores
     except Exception:
         # The metric is absent, not zero: the aggregate averages only the rows that scored.
         logger.warning("Non-LLM context metrics failed", exc_info=True)
@@ -695,6 +809,146 @@ async def calculate_nonllm_context_async(
                 "nonllm_context_precision": "nonllm_error",
             }
         }
+
+
+def _parse_json_object(text: str) -> dict[str, Any]:
+    """Parse a judge JSON response, tolerating a markdown code fence around it."""
+    stripped = (text or "").strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("judge returned no JSON object")
+    payload = json.loads(stripped[start : end + 1])
+    if not isinstance(payload, dict):
+        raise ValueError("judge JSON is not an object")
+    return payload
+
+
+def _is_incomplete_output(exc: BaseException) -> bool:
+    return (
+        "incompleteoutput" in type(exc).__name__.lower()
+        or "max_tokens length limit" in str(exc).lower()
+    )
+
+
+async def _faithfulness_fallback(
+    settings: "Settings",
+    *,
+    question: str,
+    answer: str,
+    contexts: list[str],
+    judge_model: str | None = None,
+) -> float:
+    """Score faithfulness with one compact judge call after a truncated RAGAS call."""
+    client = build_ragas_openai_client(settings)
+    model = judge_model or settings.ragas_judge_model
+    payload = json.dumps(
+        {"question": question, "contexts": contexts, "answer": answer},
+        ensure_ascii=False,
+    )
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": FAITHFULNESS_FALLBACK_PROMPT},
+            {"role": "user", "content": payload},
+        ],
+        max_tokens=JUDGE_MAX_TOKENS,
+        temperature=0.0,
+        extra_body={"reasoning_effort": "low"},
+    )
+    parsed = _parse_json_object(response.choices[0].message.content or "")
+    value = parsed.get("faithfulness")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        supported = parsed.get("supported_claims")
+        total = parsed.get("total_claims")
+        if (
+            isinstance(supported, (int, float))
+            and isinstance(total, (int, float))
+            and total > 0
+        ):
+            value = supported / total
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("faithfulness fallback returned no numeric score")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise ValueError("faithfulness fallback returned a non-finite score")
+    return max(0.0, min(1.0, numeric))
+
+
+async def calculate_conversation_metrics_async(
+    settings: "Settings",
+    *,
+    turns: list[dict[str, str]] | None,
+    judge_model: str | None = None,
+) -> dict[str, float | None]:
+    """Grade conversation-level behaviour on the generated transcript.
+
+    One structured judge call returns the three binary aspects; this measures what the
+    single-turn final-answer metrics cannot see in a multi-turn conversation.
+    """
+    if not getattr(settings, "ragas_enabled", False) or not turns:
+        return {}
+    transcript = "\n".join(
+        f"{str(turn.get('role') or 'user')}: {str(turn.get('content') or '')}"
+        for turn in turns
+    )
+    model = judge_model or settings.ragas_judge_model
+    try:
+        client = build_ragas_openai_client(settings)
+        response = await _timed_judge(
+            "conversation_aspects",
+            client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": CONVERSATION_JUDGE_PROMPT},
+                    {"role": "user", "content": json.dumps({"turns": transcript}, ensure_ascii=False)},
+                ],
+                temperature=0.0,
+                max_tokens=JUDGE_MAX_TOKENS,
+            ),
+        )
+        content = response.choices[0].message.content or ""
+        parsed = _parse_json_object(content)
+        scores: dict[str, float | None] = {}
+        failures: dict[str, str] = {}
+        for name in CONVERSATION_METRICS:
+            value = parsed.get(name)
+            if isinstance(value, bool):
+                value = int(value)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= float(value) <= 1:
+                scores[name] = float(value)
+            else:
+                failures[name] = "judge_error"
+        if failures:
+            scores[FAILURES_KEY] = failures  # type: ignore[assignment]
+        return scores
+    except Exception as exc:  # noqa: BLE001 - a judge failure is a missing score, not a failed row
+        logger.warning("Conversation judge failed: %s", exc)
+        return {
+            FAILURES_KEY: {name: _failure_reason(exc) for name in CONVERSATION_METRICS},
+        }
+
+
+def compute_conversation_metrics(
+    settings: "Settings",
+    *,
+    turns: list[dict[str, str]] | None,
+    judge_model: str | None = None,
+) -> dict[str, float | None]:
+    return run_ragas_coro(
+        calculate_conversation_metrics_async(
+            settings,
+            turns=turns,
+            judge_model=judge_model,
+        )
+    )
 
 
 async def calculate_row_metrics_async(
@@ -709,6 +963,7 @@ async def calculate_row_metrics_async(
     category: str | None = None,
     ground_truth: str | None = None,
     judge_model: str | None = None,
+    conversation_turns: list[dict[str, str]] | None = None,
 ) -> tuple[
     dict[str, float | None], dict[str, float | None], dict[str, float | None], dict[str, str]
 ]:
@@ -748,6 +1003,11 @@ async def calculate_row_metrics_async(
             contexts=contexts,
             reference_contexts=reference_contexts or [],
         ),
+        calculate_conversation_metrics_async(
+            settings,
+            turns=conversation_turns,
+            judge_model=judge_model,
+        ),
         return_exceptions=True,
     )
     # A setup failure in one group (model factory, transport) must not fail the row and
@@ -765,10 +1025,12 @@ async def calculate_row_metrics_async(
                 "bleu",
                 "rouge",
                 "chrf",
+                *DEEP_GENERATION_METRICS,
             ),
         ),
         ("triad", ("context_relevance", "response_groundedness", "answer_relevancy")),
         ("nonllm", ("nonllm_context_recall", "nonllm_context_precision")),
+        ("conversation", CONVERSATION_METRICS),
     )
     failures: dict[str, str] = {}
     groups: list[dict[str, float | None]] = []
@@ -781,7 +1043,8 @@ async def calculate_row_metrics_async(
             continue
         failures.update(result.pop(FAILURES_KEY, None) or {})
         groups.append(result)
-    retrieval, generation, triad, nonllm = groups
+    retrieval, generation, triad, nonllm, conversation = groups
+    generation = {**generation, **conversation}
     # The non-LLM pair lands in the retrieval block: it scores the same two objects from
     # the dataset side, with no judge in the loop. A judge call that raised is pulled out
     # of every group and returned separately, so the caller can record it as a failed

@@ -79,13 +79,13 @@ class Settings(BaseSettings):
     # nothing. 0.5 sits at the midpoint of the grader's 0 to 1 scale.
     relevance_threshold: float = 0.5
 
-    chat_model: str = "cc-deepseek-v4-flash"
+    chat_model: str = "og-hy4-flash"
     vision_model: str = "groq-vision"
     fusion_model: str = "llama-3.3-70b-versatile"
-    chat_max_tokens: int = 1024
+    chat_max_tokens: int = 35000
     chat_temperature: float = 0.2
 
-    ragas_judge_model: str = "cc-deepseek-v4-flash"
+    ragas_judge_model: str = "og-hy4-flash"
     # Rows an evaluation job scores at the same time. The judge client is now per event
     # loop, so worker threads no longer share one httpx pool across loops; two rows is the
     # measured default. Lower it to 1 for a proxy that cannot hold concurrent judge prompts.
@@ -97,6 +97,9 @@ class Settings(BaseSettings):
     # non-LLM recall (when the dataset carries reference contexts) and the LLM context
     # precision/recall still cover the same ground.
     ragas_context_entity_recall_enabled: bool = False
+    # Optional claim-heavy diagnostics (context utilization and noise sensitivity). Off by
+    # default so routine runs stay fast; pin the choice on each run through the run config.
+    ragas_deep_judge_enabled: bool = False
     chat_metrics_async: bool = True
 
     eval_worker_concurrency: int = 2

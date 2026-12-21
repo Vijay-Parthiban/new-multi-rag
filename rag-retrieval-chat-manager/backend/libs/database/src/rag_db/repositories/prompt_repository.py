@@ -14,6 +14,7 @@ from rag_shared.prompt_git import PromptSnapshotTemplate
 class ResolvedPrompt:
     content: str
     template_id: uuid.UUID
+    name: str | None = None
     knowledge_product_id: str | None = None
     version_id: uuid.UUID | None = None
     version_no: int | None = None
@@ -57,6 +58,7 @@ class PromptRepository:
             return ResolvedPrompt(
                 content=template.content,
                 template_id=template.id,
+                name=template.name,
                 knowledge_product_id=None,
             )
 
@@ -73,6 +75,7 @@ class PromptRepository:
         return ResolvedPrompt(
             content=template.content,
             template_id=template.id,
+            name=template.name,
             knowledge_product_id=template.knowledge_product_id,
             version_id=version.id if version else None,
             version_no=version.version_no if version else None,

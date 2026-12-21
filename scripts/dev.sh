@@ -60,6 +60,68 @@ require_dir() {
   [ -d "$1" ] || { echo "missing directory: $1" >&2; exit 1; }
 }
 
+_DEV_PYTHON=""
+detect_python() {
+  if [ -n "$_DEV_PYTHON" ]; then
+    return 0
+  fi
+  local candidate
+  for candidate in python python3; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(0)' >/dev/null 2>&1; then
+      _DEV_PYTHON="$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+port_up() {
+  local port="$1"
+  if detect_python; then
+    "$_DEV_PYTHON" - "$port" <<'PY' >/dev/null 2>&1
+import socket
+import sys
+sock = socket.socket()
+sock.settimeout(0.3)
+try:
+    sock.connect(("127.0.0.1", int(sys.argv[1])))
+except OSError:
+    sys.exit(1)
+finally:
+    sock.close()
+PY
+  else
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null
+  fi
+}
+
+probe_ports() {
+  if detect_python; then
+    "$_DEV_PYTHON" - "$@" <<'PY'
+import socket
+import sys
+for value in sys.argv[1:]:
+    sock = socket.socket()
+    sock.settimeout(0.3)
+    try:
+        sock.connect(("127.0.0.1", int(value)))
+        print(f"{value} up")
+    except OSError:
+        print(f"{value} down")
+    finally:
+        sock.close()
+PY
+  else
+    for value in "$@"; do
+      if (exec 3<>"/dev/tcp/127.0.0.1/$value") 2>/dev/null; then
+        echo "$value up"
+      else
+        echo "$value down"
+      fi
+    done
+  fi
+}
+
 cmd_deps() {
   require_dir "$INGESTION"
   echo "Starting dependency containers from rag-ingestion-manager/docker-compose.yaml"
@@ -81,9 +143,9 @@ cmd_status() {
     || echo "  none of the dependency containers are running"
   echo
   echo "=== host ports ==="
-  for p in "${HOST_PORTS[@]}"; do
-    if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
-      exec 3>&- 3<&- 2>/dev/null || true
+  probe_ports "${HOST_PORTS[@]}" | while read -r p state; do
+    state="${state%$'\r'}"
+    if [ "$state" = "up" ]; then
       printf "  %-6s up\n" "$p"
     else
       printf "  %-6s DOWN\n" "$p"
@@ -91,9 +153,9 @@ cmd_status() {
   done
   echo
   echo "=== the app processes (run these in their own terminals) ==="
-  for p in 8007 8000 8001 5173 5174; do
-    if (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
-      exec 3>&- 3<&- 2>/dev/null || true
+  probe_ports 8007 8000 8001 5173 5174 | while read -r p state; do
+    state="${state%$'\r'}"
+    if [ "$state" = "up" ]; then
       printf "  %-6s up\n" "$p"
     else
       printf "  %-6s not running\n" "$p"
@@ -149,7 +211,13 @@ cmd_scraper_worker() {
 cmd_retrieval_api() {
   require_dir "$RETRIEVAL/backend"
   cd "$RETRIEVAL/backend"
+  echo "[retrieval-api] Applying database migrations..."
   uv run rag-db-migrate
+  if port_up 8001; then
+    echo "[retrieval-api] Port 8001 is already in use. Stop the existing API process first." >&2
+    exit 1
+  fi
+  echo "[retrieval-api] Migrations complete. Starting uvicorn on http://localhost:8001 (startup import can take 30-60s on Windows)..."
   exec uv run uvicorn rag_api.main:app --host 0.0.0.0 --port 8001 --reload
 }
 

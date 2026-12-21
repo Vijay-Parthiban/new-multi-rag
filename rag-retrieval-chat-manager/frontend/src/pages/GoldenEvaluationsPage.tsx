@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import PageHeader from "../components/PageHeader";
 import TriadPanel from "../components/TriadPanel";
 import {
+  compareEvaluationRuns,
   createEvaluationRun,
   DatasetKind,
   DatasetProfileFile,
@@ -13,6 +14,7 @@ import {
   EvalRunResponse,
   DatasetCoveragePreview,
   GuardrailsConfig,
+  RunComparisonResponse,
   RunDiagnosis,
   getDatasetCoverage,
   getEvalPipelineDefaults,
@@ -236,7 +238,15 @@ function MetricsBarChart({ data }: { data: { label: string; value: number }[] })
 // ── Stage-filtered KPI panel with chart toggle ────────────────────────────
 type Stage = "retrieval" | "reranker" | "generation";
 
-function OverallKpis({ agg, baseline }: { agg: Agg; baseline?: Agg | null }) {
+function OverallKpis({
+  agg,
+  baseline,
+  comparison,
+}: {
+  agg: Agg;
+  baseline?: Agg | null;
+  comparison?: RunComparisonResponse | null;
+}) {
   const [stage, setStage] = useState<Stage>("retrieval");
   const [showChart, setShowChart] = useState(false);
 
@@ -311,6 +321,7 @@ function OverallKpis({ agg, baseline }: { agg: Agg; baseline?: Agg | null }) {
               const count = agg.coverage?.[stage]?.[short];
               const base = baseline?.[stage]?.[k];
               const delta = typeof base === "number" ? v - base : null;
+              const paired = comparison?.stages?.[stage]?.[short];
               return (
               <div
                 key={k}
@@ -346,6 +357,16 @@ function OverallKpis({ agg, baseline }: { agg: Agg; baseline?: Agg | null }) {
                   >
                     Δ {delta >= 0 ? "+" : ""}
                     {delta.toFixed(3)}
+                  </span>
+                )}
+                {paired && (
+                  <span
+                    className="mono muted"
+                    style={{ fontSize: "0.68rem", lineHeight: 1.4 }}
+                    title="Candidate minus baseline over matched rows; paired bootstrap 95% CI and sign-flip p-value"
+                  >
+                    paired n={paired.n} · CI [{paired.ci95_low.toFixed(3)},{" "}
+                    {paired.ci95_high.toFixed(3)}] · p={paired.p_value.toFixed(3)}
                   </span>
                 )}
                 <div style={{
@@ -688,6 +709,9 @@ export default function GoldenEvaluationsPage() {
   const [selectedRun, setSelectedRun] = useState<EvalRunResponse | null>(null);
   const [baselineId, setBaselineId] = useState("");
   const [baselineAgg, setBaselineAgg] = useState<Agg | null>(null);
+  const [sampleSeed, setSampleSeed] = useState("");
+  const [deepJudge, setDeepJudge] = useState(false);
+  const [comparison, setComparison] = useState<RunComparisonResponse | null>(null);
 
   const navigate = useNavigate();
 
@@ -719,6 +743,13 @@ export default function GoldenEvaluationsPage() {
   const selectedPipeline = useMemo(
     () => pipelines.find((p) => p.id === pipelineId) || null,
     [pipelines, pipelineId],
+  );
+  const effectiveJudgeModel =
+    judgeModel || pipelineDefaults?.judge_model || selectedPipeline?.chat_model || "";
+  const judgeSameAsGenerator = Boolean(
+    effectiveJudgeModel &&
+      selectedPipeline?.chat_model &&
+      effectiveJudgeModel === selectedPipeline.chat_model,
   );
 
   // What the selected pipeline actually reads, and how large the selected set is.
@@ -993,6 +1024,26 @@ export default function GoldenEvaluationsPage() {
     return () => window.clearInterval(id);
   }, [activeRunId, selectedDatasetId, page, loadRuns]);
 
+  const selectedRunId = selectedRun?.run_id ?? null;
+  const selectedRunCompleted = selectedRun?.status === "completed";
+  useEffect(() => {
+    if (!baselineId || !selectedRunId || !selectedRunCompleted) {
+      setComparison(null);
+      return;
+    }
+    let alive = true;
+    void compareEvaluationRuns(selectedRunId, baselineId)
+      .then((res) => {
+        if (alive) setComparison(res);
+      })
+      .catch(() => {
+        if (alive) setComparison(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [baselineId, selectedRunId, selectedRunCompleted]);
+
   const totalPages = Math.max(1, Math.ceil(runsCount / PAGE_SIZE));
 
 
@@ -1036,8 +1087,13 @@ export default function GoldenEvaluationsPage() {
         opensearch_index: stores.opensearch,
         pg_schema: stores.pgSchema,
         pg_table: stores.pgTable,
-        // A random sample, so a run stays cheap. No seed, so each run draws a fresh one.
+        // A random sample, so a run stays cheap. A fixed seed reproduces the same sample.
         sample_size: rowsToTest,
+        seed:
+          sampleSeed.trim() === "" || !Number.isFinite(Number(sampleSeed))
+            ? null
+            : Math.trunc(Number(sampleSeed)),
+        deep_judge_metrics: deepJudge,
         // Empty means the service default judge.
         judge_model: judgeModel || null,
       });
@@ -1265,24 +1321,50 @@ export default function GoldenEvaluationsPage() {
             <h3 className="panel-title">Run</h3>
           </div>
           <div style={{ padding: "1rem", display: "grid", gap: "0.75rem" }}>
-            <label className="muted" style={{ display: "grid", gap: "0.25rem" }}>
-              Rows to test
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem", maxWidth: 420 }}>
+              <label className="muted" style={{ display: "grid", gap: "0.25rem" }}>
+                Rows to test
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={500}
+                  value={rowsToTest}
+                  onChange={(e) => setRowsToTest(Math.max(1, Number(e.target.value) || 1))}
+                  style={{ width: 110 }}
+                />
+              </label>
+              <label className="muted" style={{ display: "grid", gap: "0.25rem" }}>
+                Sample seed (optional)
+                <input
+                  className="input"
+                  type="number"
+                  placeholder="random"
+                  value={sampleSeed}
+                  onChange={(e) => setSampleSeed(e.target.value)}
+                  style={{ width: 160 }}
+                />
+              </label>
+            </div>
+            <label className="muted" style={{ display: "flex", gap: "0.5rem", alignItems: "center", fontSize: "0.8rem" }}>
               <input
-                className="input"
-                type="number"
-                min={1}
-                max={500}
-                value={rowsToTest}
-                onChange={(e) => setRowsToTest(Math.max(1, Number(e.target.value) || 1))}
-                style={{ width: 110 }}
+                type="checkbox"
+                checked={deepJudge}
+                onChange={(e) => setDeepJudge(e.target.checked)}
               />
+              Deep judge metrics (context utilization, noise sensitivity)
             </label>
             <p className="muted" style={{ fontSize: "0.75rem", margin: 0 }}>
-              {effectiveRows} of {selectedDatasetCount} rows, chosen at random on every run. Each
-              row costs one retrieval, one generation and one scoring pass.
+              {effectiveRows} of {selectedDatasetCount} rows, chosen at random. A fixed sample seed
+              reproduces the same row set for baseline comparisons. Each row costs one
+              retrieval, one generation and one scoring pass.
               {effectiveRows < rowsToTest
                 ? ` This set holds ${selectedDatasetCount} row${selectedDatasetCount === 1 ? "" : "s"}, so all of them run.`
                 : ""}
+            </p>
+            <p className="muted" style={{ fontSize: "0.75rem", margin: 0 }}>
+              Deep judge metrics add context utilization and noise sensitivity to the generation
+              scores. Leave them off for routine runs; each row issues several extra judge calls.
             </p>
             {/* The retrieval settings are not controls. A run measures the pipeline above as it
                 stands, so the route resolves the mode, the chunk limit, the rerank switch and
@@ -1309,6 +1391,12 @@ export default function GoldenEvaluationsPage() {
               retrieval scores. A stronger judge is slower and costs more; the same judge across
               two runs is what makes their scores comparable.
             </p>
+            {judgeSameAsGenerator && (
+              <div className="alert alert-warn" style={{ fontSize: "0.75rem", margin: 0 }}>
+                This judge matches the pipeline's chat model. Use a separate judge for release
+                decisions to avoid self-preference bias; change it in the dropdown above.
+              </div>
+            )}
             {blockMessage && (
               <div className="alert alert-warn" style={{ fontSize: "0.8rem", margin: 0 }}>
                 {blockMessage}
@@ -1483,7 +1571,7 @@ export default function GoldenEvaluationsPage() {
                   </label>
                 </div>
               )}
-              <OverallKpis agg={agg} baseline={baselineAgg} />
+              <OverallKpis agg={agg} baseline={baselineAgg} comparison={comparison} />
 
 
               {/* ── Per-Category KPIs ───────────────────────────────────── */}

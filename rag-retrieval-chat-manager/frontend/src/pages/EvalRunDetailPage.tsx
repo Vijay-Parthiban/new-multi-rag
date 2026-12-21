@@ -300,13 +300,44 @@ export default function EvalRunDetailPage() {
             <Stat label="Rows done" value={`${run.progress.items_completed} / ${run.progress.items_total}`} />
             <Stat label="Failed" value={String(run.progress.items_failed)} />
             <Stat label="Elapsed" value={duration(run.started_at, run.completed_at)} />
+            {typeof run.config?.sample_size === "number" && (
+              <Stat
+                label="Sample"
+                value={`${run.config.sample_size} rows${
+                  run.config.seed !== null && run.config.seed !== undefined
+                    ? ` · seed ${run.config.seed}`
+                    : ""
+                }`}
+              />
+            )}
             <Stat label="Pipeline" value={String(run.config?.rag_strategy ?? "—")} />
             <Stat label="Retrieval" value={String(run.config?.retrieval_mode ?? "—")} />
             <Stat label="Rerank" value={run.config?.rerank_enabled ? "on" : "off"} />
             <Stat label="Chat model" value={String(run.config?.generation_model ?? "—")} />
             <Stat label="Judge" value={String(run.config?.judge_model ?? "service default")} />
+            <Stat
+              label="Prompt"
+              value={
+                run.config?.prompt_template_name
+                  ? `${run.config.prompt_template_name}${
+                      run.config.prompt_version_no ? ` v${run.config.prompt_version_no}` : ""
+                    }`
+                  : run.config?.prompt_template_id
+                    ? `template ${String(run.config.prompt_template_id).slice(0, 8)}`
+                    : run.config?.system_prompt
+                      ? "custom"
+                      : "built-in"
+              }
+            />
+            <Stat label="Deep judge" value={run.config?.deep_judge_metrics ? "on" : "off"} />
             <Stat label="Started" value={when(run.started_at)} />
           </div>
+          {run.config?.judge_same_as_generator && (
+            <div className="alert alert-warn" style={{ fontSize: "0.75rem", margin: 0 }}>
+              The judge model matches the pipeline chat model. Use a separate judge for release
+              decisions to avoid self-preference bias.
+            </div>
+          )}
           <div style={{ fontSize: "0.72rem", color: "#64748b" }}>
             reads {String(run.config?.collection ?? "the service default collection")}
             {run.config?.embedding_model ? ` · embedding ${run.config.embedding_model}` : ""}

@@ -174,7 +174,13 @@ def run_evaluation(run_id: str) -> None:
         update={
             "ragas_enabled": bool(
                 config_data.get("ragas_enabled", getattr(settings, "ragas_enabled", True))
-            )
+            ),
+            "ragas_deep_judge_enabled": bool(
+                config_data.get(
+                    "deep_judge_metrics",
+                    getattr(settings, "ragas_deep_judge_enabled", False),
+                )
+            ),
         }
     )
     evaluator = GoldenItemEvaluator(run_settings)
@@ -210,6 +216,7 @@ def run_evaluation(run_id: str) -> None:
         collection=config_data.get("collection"),
         embedding_model=config_data.get("embedding_model"),
         sparse_embedding_model=config_data.get("sparse_embedding_model"),
+        system_prompt=config_data.get("system_prompt"),
         # The strategy picks the store the run reads and, for self_rag and corrective, the
         # grading and revision the pipeline performs on what that store returned.
         strategy=kp_strategy,
@@ -322,10 +329,15 @@ def run_evaluation(run_id: str) -> None:
                 trace_info = {
                     "retrieval_mode": config.retrieval_mode.value,
                     "rerank_enabled": config.rerank_enabled,
-                    "generation_model": config.generation_model,
+                    "generation_model": config.generation_model or settings.chat_model,
                     "route": (result.generation_metrics or {}).get("route", "normal"),
                     "prompt_tokens": latency_ms.get("prompt_tokens"),
                     "completion_tokens": latency_ms.get("completion_tokens"),
+                    "total_tokens": latency_ms.get("total_tokens"),
+                    "prompt_template_id": config_data.get("prompt_template_id"),
+                    "prompt_template_name": config_data.get("prompt_template_name"),
+                    "prompt_version_no": config_data.get("prompt_version_no"),
+                    "prompt_commit_sha": config_data.get("prompt_commit_sha"),
                 }
 
                 emit_otel_synthetic_trace(

@@ -61,6 +61,12 @@ JUDGE_METRIC_KEYS = frozenset(
         "answer_relevancy",
         "context_relevance",
         "response_groundedness",
+        "context_utilization",
+        "noise_sensitivity_relevant",
+        "noise_sensitivity_irrelevant",
+        "conversation_completeness",
+        "conversation_relevancy",
+        "knowledge_retention",
     }
 )
 
@@ -213,6 +219,27 @@ class EvaluationRepository:
             )
             for row in rows
         ]
+
+    def completed_metric_blocks(self, run_id: uuid.UUID) -> dict[str, dict[str, dict]]:
+        """Return stored metric blocks for every completed row, keyed by dataset item id."""
+        rows = (
+            self._session.query(
+                EvaluationRunItem.dataset_item_id,
+                EvaluationRunItem.retrieval_metrics,
+                EvaluationRunItem.rerank_metrics,
+                EvaluationRunItem.generation_metrics,
+            )
+            .filter(EvaluationRunItem.run_id == run_id, EvaluationRunItem.status == "completed")
+            .all()
+        )
+        blocks: dict[str, dict[str, dict]] = {}
+        for item_id, retrieval, rerank, generation in rows:
+            blocks[str(item_id)] = {
+                "retrieval": retrieval or {},
+                "reranker": rerank or {},
+                "generation": generation or {},
+            }
+        return blocks
 
     def import_dataset(
         self,

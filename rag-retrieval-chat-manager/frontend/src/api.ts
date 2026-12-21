@@ -1786,6 +1786,8 @@ export async function createEvaluationRun(
     router_mode?: string | null;
     /** The LLM-as-judge for RAGAS. Omit to use the service default. */
     judge_model?: string | null;
+    /** Optional claim-heavy diagnostics; off unless explicitly checked. */
+    deep_judge_metrics?: boolean | null;
     /**
      * The pipeline whose session memory this run drives. The route resolves the Redis
      * namespace from it, so a multi-turn run uses the same memory a live turn would.
@@ -1802,6 +1804,35 @@ export async function createEvaluationRun(
 
 export async function getEvaluationRun(runId: string): Promise<EvalRunResponse> {
   return ragFetch<EvalRunResponse>(`/evaluate/runs/${runId}`);
+}
+
+export interface MetricComparison {
+  n: number;
+  baseline_mean: number;
+  candidate_mean: number;
+  delta: number;
+  ci95_low: number;
+  ci95_high: number;
+  p_value: number;
+}
+
+export interface RunComparisonResponse {
+  run_id: string;
+  baseline_id: string;
+  dataset_id: string;
+  matched_items: number;
+  baseline_completed_items: number;
+  candidate_completed_items: number;
+  stages: Record<string, Record<string, MetricComparison>>;
+}
+
+export async function compareEvaluationRuns(
+  runId: string,
+  against: string,
+): Promise<RunComparisonResponse> {
+  return ragFetch<RunComparisonResponse>(
+    `/evaluate/runs/${runId}/compare?against=${encodeURIComponent(against)}`,
+  );
 }
 
 // --- Prompt Templates Registry ---

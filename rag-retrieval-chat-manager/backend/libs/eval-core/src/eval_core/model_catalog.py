@@ -27,7 +27,7 @@ RERANK = "rerank"
 
 # The names `dev.sh` and the compose files ship with. Used only when the catalog cannot be
 # read, so a proxy that is briefly unreachable does not turn every run into a 400.
-FALLBACK_CHAT_MODEL = "cc-deepseek-v4-flash"
+FALLBACK_CHAT_MODEL = "og-hy4-flash"
 FALLBACK_RERANK_MODEL = "nvidia-nemotron-3.5-rerank-8b"
 FALLBACK_EMBEDDING_MODEL = "nvidia-embed-nemo3.5-1B-multimodal"
 

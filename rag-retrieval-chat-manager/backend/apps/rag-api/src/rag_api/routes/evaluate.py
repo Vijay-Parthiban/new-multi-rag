@@ -13,6 +13,7 @@ from eval_core.attribution import (
     stage_counts,
 )
 from eval_core.coverage import preview_coverage
+from eval_core.statistics import compare_run_blocks
 from eval_core.model_catalog import (
     CHAT,
     FALLBACK_CHAT_MODEL,
@@ -92,6 +93,19 @@ class EvalRunConfig(BaseModel):
     # The deployment switch, pinned into the run: a run with the judge off is not comparable
     # with one that scored judge metrics.
     ragas_enabled: bool | None = None
+    # Optional claim-heavy diagnostics (context utilization, noise sensitivity). Absent
+    # means the deployment switch; pinned so a run records what actually scored it.
+    deep_judge_metrics: bool | None = None
+    # The prompt template and rendered system prompt content the run applied. Resolved
+    # from the selected pipeline, so a run can be compared only with the prompt that scored it.
+    system_prompt: str | None = None
+    prompt_template_id: str | None = None
+    prompt_template_name: str | None = None
+    prompt_version_no: int | None = None
+    prompt_commit_sha: str | None = None
+    # True when the same model generates the answer and judges it; already stored so the
+    # page can warn about self-preference bias without re-resolving the catalog.
+    judge_same_as_generator: bool | None = None
     # The pipeline whose session memory this run drives. The page sends the slug; the route
     # resolves the handle, so the Redis namespace never leaves the server.
     pipeline_slug: str | None = None
@@ -159,6 +173,26 @@ class EvaluationStatsResponse(BaseModel):
     limit: int
     count: int
     items: list[EvaluationRunStatItem]
+
+
+class MetricComparison(BaseModel):
+    n: int
+    baseline_mean: float
+    candidate_mean: float
+    delta: float
+    ci95_low: float
+    ci95_high: float
+    p_value: float
+
+
+class RunComparisonResponse(BaseModel):
+    run_id: uuid.UUID
+    baseline_id: uuid.UUID
+    dataset_id: uuid.UUID
+    matched_items: int
+    baseline_completed_items: int
+    candidate_completed_items: int
+    stages: dict[str, dict[str, MetricComparison]]
 
 
 class DatasetSummary(BaseModel):
@@ -697,11 +731,12 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
         "top_k": body.config.top_k or settings.rerank_top_k,
     }
 
+    pipeline: dict[str, Any] | None = None
     if body.config.pipeline_slug:
         # The pipeline's session memory, resolved here so the Redis namespace never leaves
         # the server. A pipeline whose Knowledge Product has no enabled Redis destination
         # leaves the run stateless, which is all a single-turn dataset needs.
-        from rag_api.routes.assistants import _resolve_assistant
+        from rag_api.routes.assistants import _resolve_assistant, _resolved_prompt_for
 
         pipeline = await _resolve_assistant(request, body.config.pipeline_slug)
         memory = pipeline.get("_session_memory")
@@ -713,6 +748,15 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
             updates["embedding_model"] = pipeline["embedding_model"]
         if pipeline.get("sparse_embedding_model"):
             updates["sparse_embedding_model"] = pipeline["sparse_embedding_model"]
+        # The active prompt version is part of the pipeline a live turn uses, so an
+        # evaluation run applies the same system prompt rather than the built-in fallback.
+        prompt = _resolved_prompt_for(settings, pipeline)
+        if prompt:
+            updates["prompt_template_id"] = str(prompt.template_id)
+            updates["prompt_template_name"] = prompt.name
+            updates["prompt_version_no"] = prompt.version_no
+            updates["prompt_commit_sha"] = prompt.commit_sha
+            updates["system_prompt"] = prompt.content
 
     # Resolve the two roles the proxy can outlive. A pipeline that still pins `nvidia-rerank`
     # or a deployment whose judge was retired would otherwise fail after retrieval, which
@@ -734,6 +778,17 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
     updates["rerank_model"] = rerank_model
     updates["rerank_model_replaced"] = rerank_replaced
     updates["ragas_enabled"] = settings.ragas_enabled
+    updates["generation_model"] = (
+        body.config.generation_model
+        or (pipeline.get("chat_model") if pipeline else None)
+        or settings.chat_model
+    )
+    updates["deep_judge_metrics"] = (
+        bool(body.config.deep_judge_metrics)
+        if body.config.deep_judge_metrics is not None
+        else bool(getattr(settings, "ragas_deep_judge_enabled", False))
+    )
+    updates["judge_same_as_generator"] = judge_model == updates["generation_model"]
 
     config = body.config.model_copy(update=updates)
 
@@ -767,6 +822,52 @@ def get_eval_run(run_id: uuid.UUID, request: Request) -> EvalRunResponse:
         # rows here would pull every chunk's text on a route the page polls every 2.5 s.
         items = repo.list_run_item_metrics(run.id)
         return _build_run_response(run, progress, items)
+
+
+@router.get("/runs/{run_id}/compare", response_model=RunComparisonResponse)
+def compare_eval_runs(
+    run_id: uuid.UUID,
+    request: Request,
+    against: uuid.UUID = Query(...),
+) -> RunComparisonResponse:
+    from rag_db.repositories.evaluation_repository import EvaluationRepository
+    from rag_db.services.database import get_session_factory
+
+    settings = request.app.state.settings
+    session_factory = get_session_factory(settings)
+    with session_factory() as db:
+        repo = EvaluationRepository(db)
+        run = repo.get_run(run_id)
+        baseline = repo.get_run(against)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        if not baseline:
+            raise HTTPException(status_code=404, detail="Baseline run not found")
+        if run.dataset_id != baseline.dataset_id:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "DIFFERENT_DATASET",
+                    "message": "Compare runs only when both scored the same dataset.",
+                },
+            )
+        base_rows = repo.completed_metric_blocks(baseline.id)
+        candidate_rows = repo.completed_metric_blocks(run.id)
+    seed = (run.config or {}).get("seed")
+    result = compare_run_blocks(
+        base_rows,
+        candidate_rows,
+        seed=seed if isinstance(seed, int) else 0,
+    )
+    return RunComparisonResponse(
+        run_id=run.id,
+        baseline_id=baseline.id,
+        dataset_id=run.dataset_id,
+        matched_items=result["matched_items"],
+        baseline_completed_items=result["baseline_items"],
+        candidate_completed_items=result["candidate_items"],
+        stages=result["stages"],
+    )
 
 
 def _dt_iso(value) -> str | None:

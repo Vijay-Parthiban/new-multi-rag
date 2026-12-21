@@ -40,10 +40,11 @@ def _client(settings: Settings) -> OpenAI:
 # be small: a reasoning model spends the budget on its own preamble before it emits
 # anything, and it returns empty content with finish_reason=length when it runs out.
 # Measured against Gpt-oss-20b and a realistic prompt (two long passages plus a long
-# answer, about 3.1k characters): 256 truncates, 512 answers. 1024 is used for
-# headroom, because the passage count and length vary per turn.
-_GRADE_MAX_TOKENS = 1024
-_GROUNDING_MAX_TOKENS = 1024
+# answer, about 3.1k characters): 256 truncates, 512 answers. A reasoning model such
+# as og-hy4-flash can spend more than 1024 tokens before its verdict, so 8192 keeps
+# the grader from silently truncating to the fail-open path.
+_GRADE_MAX_TOKENS = 8192
+_GROUNDING_MAX_TOKENS = 8192
 
 _VERDICT_RE = re.compile(r"\b(UNGROUNDED|GROUNDED)\b")
 

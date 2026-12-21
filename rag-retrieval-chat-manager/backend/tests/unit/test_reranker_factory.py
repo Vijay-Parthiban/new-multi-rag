@@ -23,3 +23,9 @@ def test_build_reranker_selects_backend():
     assert isinstance(custom, LiteLLMReranker)
     assert custom.model_name == "bge-reranker-v2-m3"
     assert custom._vl is False
+
+    collab = build_reranker(
+        settings, enabled=True, model="collab/Nemotron-3.5-Rerank-1B-BF16"
+    )
+    assert isinstance(collab, LiteLLMReranker)
+    assert collab._vl is False
