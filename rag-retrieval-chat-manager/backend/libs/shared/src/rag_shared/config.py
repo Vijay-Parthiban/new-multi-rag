@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     opensearch_username: str = ""
     opensearch_password: str = ""
 
-    ingestion_service_url: str = "http://localhost:8007"
+    ingestion_service_url: str = "http://127.0.0.1:8007"
     ingestion_database_url: str = "postgresql://ingestion:ingestion@localhost:5432/ingestion"
 
     guardrails_url: str = "http://localhost:18000"
@@ -86,6 +86,10 @@ class Settings(BaseSettings):
     chat_temperature: float = 0.2
 
     ragas_judge_model: str = "og-hy4-flash"
+    # RAGAS answer_relevancy/semantic_similarity/answer_correctness need an embedding
+    # model. It must be a model the LiteLLM proxy serves; the old NVIDIA embedding
+    # function is degraded, so evaluation uses the collab embedding model.
+    ragas_embedding_model: str = "collab-embeddinggemma-2"
     # Rows an evaluation job scores at the same time. The judge client is now per event
     # loop, so worker threads no longer share one httpx pool across loops; two rows is the
     # measured default. Lower it to 1 for a proxy that cannot hold concurrent judge prompts.

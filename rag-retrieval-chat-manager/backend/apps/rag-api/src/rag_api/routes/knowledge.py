@@ -20,8 +20,8 @@ router = APIRouter(prefix="/api/knowledge-products", tags=["knowledge-products-p
 
 
 def get_ingestion_url(settings: Settings = Depends(get_settings)) -> str:
-    # Default to http://localhost:8007 if not specified
-    base_url = getattr(settings, "ingestion_service_url", None) or "http://localhost:8007"
+    # Default to IPv4 loopback (localhost can resolve to ::1 first on Windows).
+    base_url = getattr(settings, "ingestion_service_url", None) or "http://127.0.0.1:8007"
     return base_url.rstrip("/")
 
 

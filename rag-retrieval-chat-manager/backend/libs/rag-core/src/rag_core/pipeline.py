@@ -160,13 +160,15 @@ class RAGPipeline:
         chunks: list,
         cfg: PipelineConfig,
         latency: dict[str, int],
-    ) -> list | None:
+    ) -> tuple[list | None, bool | None]:
         """Drop the passages the grader rejects. None means the pattern abstains.
 
-        A plain retrieval mode keeps everything and pays no grading call.
+        Returns ``(kept_or_none, scored)``. ``scored`` is None for a plain retrieval
+        mode, True when the grader produced a verdict, and False when the grader
+        failed open and kept every passage.
         """
         if cfg.strategy not in AGENTIC_STRATEGIES:
-            return chunks
+            return chunks, None
         t0 = time.perf_counter()
         grading = grade_relevance(
             self._settings, query=query, chunks=chunks, model=cfg.generation_model
@@ -174,7 +176,7 @@ class RAGPipeline:
         latency["grade"] = int((time.perf_counter() - t0) * 1000)
         # An empty list is the corrective pattern's whole point, so it becomes the
         # caller's signal to abstain rather than an empty prompt.
-        return grading.kept or None
+        return grading.kept or None, grading.scored
 
     def _review_answer(
         self,
@@ -183,22 +185,22 @@ class RAGPipeline:
         chunks: list,
         cfg: PipelineConfig,
         latency: dict[str, int],
-    ) -> str:
+    ) -> tuple[str, bool | None, bool]:
         """Rewrite the answer once when the passages do not support it.
 
         Only the self-reflective pattern does this, and only a definite
-        ungrounded verdict triggers it. One revision, never a loop: a second pass
-        has never been shown to help and it doubles the latency.
+        ungrounded verdict triggers it. Returns ``(answer, verdict, revised)``;
+        verdict is None when the check did not run or could not decide.
         """
         if cfg.strategy != KpStrategy.SELF_RAG:
-            return answer
+            return answer, None, False
         t0 = time.perf_counter()
         grounded = answer_is_grounded(
             self._settings, query=query, answer=answer, chunks=chunks, model=cfg.generation_model
         )
         latency["grounding"] = int((time.perf_counter() - t0) * 1000)
         if grounded is not False:
-            return answer
+            return answer, grounded, False
 
         t0 = time.perf_counter()
         revised = self._generator.generate(
@@ -212,7 +214,7 @@ class RAGPipeline:
         )
         latency["revise"] = int((time.perf_counter() - t0) * 1000)
         latency.update({f"revise_{k}": v for k, v in revised.latency_ms.items()})
-        return revised.answer or answer
+        return revised.answer or answer, False, True
 
     def chat(
         self,
@@ -250,7 +252,8 @@ class RAGPipeline:
             # the passages, so the answer is built from the text the guardrails allow.
             reranked = chunk_filter(reranked)
 
-        graded = self._grade_passages(query, reranked, cfg, latency)
+        pre_grade = reranked
+        graded, grader_scored = self._grade_passages(query, reranked, cfg, latency)
         if graded is None:
             latency["total"] = int((time.perf_counter() - total_start) * 1000)
             return ChatResult(
@@ -259,6 +262,10 @@ class RAGPipeline:
                 reranked_chunks=[],
                 latency_ms=latency,
                 effective_query=effective_query,
+                strategy=cfg.strategy,
+                pre_grade_chunks=pre_grade,
+                route="abstained",
+                grader_scored=grader_scored,
             )
         reranked = graded
 
@@ -276,7 +283,9 @@ class RAGPipeline:
         latency.update(generation.latency_ms)
         latency["generate"] = generation.latency_ms.get("generate_total", 0)
 
-        answer = self._review_answer(query, generation.answer, reranked, cfg, latency)
+        answer, grounding_verdict, revised = self._review_answer(
+            query, generation.answer, reranked, cfg, latency
+        )
         latency["total"] = int((time.perf_counter() - total_start) * 1000)
 
         return ChatResult(
@@ -289,6 +298,12 @@ class RAGPipeline:
             text_chunk_count=generation.text_chunk_count,
             image_chunk_count=generation.image_chunk_count,
             effective_query=effective_query,
+            strategy=cfg.strategy,
+            pre_grade_chunks=pre_grade,
+            route="normal",
+            grader_scored=grader_scored,
+            grounding_verdict=grounding_verdict,
+            revised=revised,
         )
 
     def stream_chat(
@@ -335,7 +350,8 @@ class RAGPipeline:
             # the passages, so the answer is built from the text the guardrails allow.
             reranked = chunk_filter(reranked)
 
-        graded = self._grade_passages(query, reranked, cfg, latency)
+        pre_grade = reranked
+        graded, grader_scored = self._grade_passages(query, reranked, cfg, latency)
         if graded is None:
             latency["total"] = int((time.perf_counter() - total_start) * 1000)
             yield StreamEvent(
@@ -345,8 +361,10 @@ class RAGPipeline:
                     "sources": [],
                     "retrieved_chunks": [chunk.model_dump() for chunk in retrieved],
                     "reranked_chunks": [],
+                    "pre_grade_chunks": [chunk.model_dump() for chunk in pre_grade],
                     "latency_ms": latency,
                     "route": "abstained",
+                    "grader_scored": grader_scored,
                     "effective_query": query if query != stream_original_query else None,
                 },
             )
@@ -354,6 +372,8 @@ class RAGPipeline:
         reranked = graded
 
         t0 = time.perf_counter()
+        stream_grounding_verdict: bool | None = None
+        stream_revised = False
         if cfg.strategy == KpStrategy.SELF_RAG:
             # The grounding check needs the finished draft, so this pattern cannot
             # emit tokens as they are produced: it would have nothing to retract
@@ -371,7 +391,11 @@ class RAGPipeline:
                 **cfg.sampling_kwargs(),
             )
             latency.update(generation.latency_ms)
-            answer = self._review_answer(query, generation.answer, reranked, cfg, latency)
+            answer, grounding_verdict, revised = self._review_answer(
+                query, generation.answer, reranked, cfg, latency
+            )
+            stream_grounding_verdict = grounding_verdict
+            stream_revised = revised
             yield StreamEvent(type="token", content=answer)
         else:
             yield StreamEvent(type="status", message="Generating answer")
@@ -405,8 +429,12 @@ class RAGPipeline:
                 ],
                 "retrieved_chunks": [chunk.model_dump() for chunk in retrieved],
                 "reranked_chunks": [chunk.model_dump() for chunk in reranked],
+                "pre_grade_chunks": [chunk.model_dump() for chunk in pre_grade],
                 "latency_ms": latency,
                 "route": "normal",
+                "grader_scored": grader_scored,
+                "grounding_verdict": stream_grounding_verdict,
+                "revised": stream_revised,
                 "effective_query": query if query != stream_original_query else None,
             },
         )

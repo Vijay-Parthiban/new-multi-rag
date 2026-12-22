@@ -235,27 +235,38 @@ def run_evaluation(run_id: str) -> None:
 
     k_values = config_data.get("k_values", [1, 3, 5, 10])
 
+    dataset_ids = [dataset_id]
+    paired_id_raw = config_data.get("paired_dataset_id")
+    if paired_id_raw:
+        try:
+            paired_dataset_id = uuid.UUID(str(paired_id_raw))
+            if paired_dataset_id not in dataset_ids:
+                dataset_ids.append(paired_dataset_id)
+        except (TypeError, ValueError):
+            logger.warning("run=%s has an invalid paired_dataset_id", run_uuid)
+
+    dataset_items: list[dict] = []
+    sample_size = config_data.get("sample_size")
+    sample_seed = config_data.get("seed")
     with session_factory() as db:
         eval_repo = EvaluationRepository(db)
-        raw_items = eval_repo.list_dataset_items(dataset_id)
-        dataset_items = [
-            {
-                "id": item.id,
-                "question": item.question,
-                "ground_truth_answer": item.ground_truth_answer or "",
-                "expected_sources": item.expected_sources or [],
-                "reference_contexts": item.reference_contexts or [],
-                "turns": item.turns or None,
-                "metadata": item.metadata_ or {},
-            }
-            for item in raw_items
-        ]
-
-    # A run may evaluate a random sample instead of the whole set. This happens before the
-    # progress count is taken, so the count describes what will actually run.
-    dataset_items = _sample(
-        dataset_items, config_data.get("sample_size"), config_data.get("seed")
-    )
+        for current_id in dataset_ids:
+            raw_items = eval_repo.list_dataset_items(current_id)
+            items = [
+                {
+                    "id": item.id,
+                    "question": item.question,
+                    "ground_truth_answer": item.ground_truth_answer or "",
+                    "expected_sources": item.expected_sources or [],
+                    "reference_contexts": item.reference_contexts or [],
+                    "turns": item.turns or None,
+                    "metadata": item.metadata_ or {},
+                }
+                for item in raw_items
+            ]
+            # The row limit applies to each profile in a paired run: 7 rows means 7
+            # Core rows plus 7 strategy rows, not a split of 7 across both.
+            dataset_items.extend(_sample(items, sample_size, sample_seed))
 
     total_items = len(dataset_items)
     logger.info("Starting evaluation run=%s dataset_items=%d", run_uuid, total_items)
@@ -413,6 +424,28 @@ def run_evaluation(run_id: str) -> None:
         raise
 
 
+def _resolve_live_pipeline_strategy(settings, slug: str) -> str | None:
+    """Read a linked pipeline's RAG strategy, falling back to the stored snapshot."""
+    import httpx
+
+    base = settings.ingestion_service_url.rstrip("/")
+    headers = {"X-API-Key": settings.api_key} if settings.api_key else {}
+    try:
+        response = httpx.get(
+            f"{base}/api/pipelines/by-slug/{slug}",
+            headers=headers,
+            timeout=10.0,
+        )
+    except httpx.RequestError:
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        return response.json().get("rag_strategy")
+    except ValueError:
+        return None
+
+
 def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:
     """Generate one or both datasets of a version.
 
@@ -428,6 +461,7 @@ def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:
     from sqlalchemy import text
 
     from eval_core.synthesis_constants import KIND_CONFIG_KEY
+    from eval_core.synthesis_strategy import preset_for_profile
     from rag_db.repositories.synthetic_dataset_repository import SyntheticDatasetRepository
 
     def now() -> datetime:
@@ -448,6 +482,21 @@ def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:
         if not profile:
             logger.warning("synthesis profile missing version=%s", version_id)
             return
+
+        profile_type = getattr(profile, "profile_type", None) or "core"
+        pipeline_strategy = getattr(profile, "pipeline_strategy", None)
+        if (
+            profile_type == "strategy"
+            and not pipeline_strategy
+            and getattr(profile, "pipeline_slug", None)
+        ):
+            pipeline_strategy = _resolve_live_pipeline_strategy(
+                settings, profile.pipeline_slug
+            )
+            if pipeline_strategy:
+                profile.pipeline_strategy = pipeline_strategy
+                db.commit()
+        preset = preset_for_profile(profile_type, pipeline_strategy)
 
         stored = dict(version.config or {})
         model_name = str(stored.get("model") or "")
@@ -522,13 +571,26 @@ def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:
                 build_synthesizer,
                 chunks_for_product,
                 synthesize_multi,
+                synthesize_refusal_rows,
                 synthesize_single,
             )
+            from eval_core.synthesis_strategy import (
+                merge_preset_into_config,
+                refusal_row_count,
+            )
 
-            cfg = dict(stored.get(KIND_CONFIG_KEY[kind]) or {})
+            cfg = merge_preset_into_config(
+                dict(stored.get(KIND_CONFIG_KEY[kind]) or {}), preset
+            )
             target = int(cfg.get("rows") or 0)
             if target < 1:
                 raise SynthesisError("This dataset has no row count. Set one and run it again.")
+            refusal_target = (
+                refusal_row_count(target, preset.refusal_ratio)
+                if profile_type == "strategy"
+                else 0
+            )
+            answer_target = max(1, target - refusal_target)
 
             dataset = datasets[kind]
             repo.clear_dataset_items(dataset.id)
@@ -560,36 +622,82 @@ def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:
 
             synth = build_synthesizer({**cfg, "model": model_name}, model)
             per_context = int(cfg.get("max_goldens_per_context") or 2)
+            progress_callback = callback_for(kind)
 
             if kind == "single_turn":
                 kind_progress[kind]["phase"] = "generating_single"
                 rows = synthesize_single(
                     synth,
                     groups,
-                    needed=target,
+                    needed=answer_target,
                     per_context=per_context,
                     model=model_name,
                     profile_id=str(profile.id),
                     version_id=str(version_uuid),
-                    on_progress=callback_for(kind),
+                    on_progress=progress_callback,
+                    profile_type=profile_type,
+                    target_strategy=pipeline_strategy,
+                    capability=preset.capability,
                 )
+                refusal_skipped = 0
+                if refusal_target and len(rows) < target:
+                    refusals, refusal_skipped = synthesize_refusal_rows(
+                        model,
+                        groups,
+                        needed=min(refusal_target, target - len(rows)),
+                        kind="single_turn",
+                        turns=0,
+                        profile_id=str(profile.id),
+                        version_id=str(version_uuid),
+                        profile_type=profile_type,
+                        target_strategy=pipeline_strategy,
+                        capability=preset.capability,
+                    )
+                    if refusals:
+                        rows.extend(refusals)
+                        progress_callback(rows, len(groups), len(groups) - 1)
+                kind_progress[kind]["skipped"] = refusal_skipped
             else:
                 kind_progress[kind]["phase"] = "generating_multi"
                 rows, skipped = synthesize_multi(
                     synth,
                     groups,
-                    needed=target,
+                    needed=answer_target,
                     turns=int(cfg.get("turns") or 2),
                     per_context=per_context,
                     model=model,
                     profile_id=str(profile.id),
                     version_id=str(version_uuid),
-                    on_progress=callback_for(kind),
+                    on_progress=progress_callback,
+                    profile_type=profile_type,
+                    target_strategy=pipeline_strategy,
+                    capability=preset.capability,
                 )
+                if refusal_target and len(rows) < target:
+                    refusals, refusal_skipped = synthesize_refusal_rows(
+                        model,
+                        groups,
+                        needed=min(refusal_target, target - len(rows)),
+                        kind="multi_turn",
+                        turns=int(cfg.get("turns") or 2),
+                        profile_id=str(profile.id),
+                        version_id=str(version_uuid),
+                        profile_type=profile_type,
+                        target_strategy=pipeline_strategy,
+                        capability=preset.capability,
+                    )
+                    skipped += refusal_skipped
+                    if refusals:
+                        rows.extend(refusals)
+                        progress_callback(rows, len(groups), len(groups) - 1)
                 kind_progress[kind]["skipped"] = skipped
 
             if len(rows) < target:
-                kind_progress[kind]["warning"] = "contexts exhausted"
+                kind_progress[kind]["warning"] = (
+                    "strategy refusal rows could not be generated"
+                    if refusal_target
+                    else "contexts exhausted"
+                )
 
             kind_progress[kind]["phase"] = "saving"
             save_progress()

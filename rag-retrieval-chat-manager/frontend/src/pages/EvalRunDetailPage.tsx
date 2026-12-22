@@ -384,6 +384,22 @@ export default function EvalRunDetailPage() {
                   </div>
                   <div style={{ display: "flex", gap: "1rem", alignItems: "baseline", flexWrap: "wrap" }}>
                     <RowDiagnosis item={item} />
+                    {item.benchmark_scope && (
+                      <span
+                        className="status-badge"
+                        style={{
+                          background: "rgba(99,102,241,0.14)",
+                          color: "#a5b4fc",
+                          fontSize: "0.68rem",
+                        }}
+                      >
+                        {item.benchmark_scope === "core"
+                          ? "Core profile"
+                          : item.benchmark_scope === "strategy"
+                            ? "Strategy profile"
+                            : item.benchmark_scope}
+                      </span>
+                    )}
                     {item.category && (
                       <span style={{ fontSize: "0.7rem", color: "#64748b" }}>type: {item.category}</span>
                     )}

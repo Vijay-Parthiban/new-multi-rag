@@ -16,6 +16,9 @@ import {
   KnowledgeProduct,
   SYNTHETIC_EVOLUTIONS,
   SYNTHETIC_RAG_SAFE_EVOLUTIONS,
+  DatasetProfileType,
+  PipelineRecord,
+  StrategyPreset,
   SyntheticDatasetKind,
   SyntheticKindConfig,
   SyntheticProfile,
@@ -31,10 +34,13 @@ import {
   deleteSyntheticDataset,
   deleteSyntheticProfile,
   deleteSyntheticVersion,
+  RAG_STRATEGY_LABELS,
   getLiteLLMModels,
+  getSyntheticStrategyPresets,
   getSyntheticProfile,
   getSyntheticVersion,
   listKnowledgeProducts,
+  listPipelines,
   listSyntheticProfiles,
   listSyntheticVersionItems,
   regenerateSyntheticDataset,
@@ -74,7 +80,7 @@ interface KindDraft {
   participantRoles: string;
 }
 
-function newDraft(): KindDraft {
+function newDraft(preset?: StrategyPreset | null): KindDraft {
   return {
     rows: "7",
     turns: "2",
@@ -83,20 +89,25 @@ function newDraft(): KindDraft {
     filtrationEnabled: true,
     threshold: "0.5",
     retries: "3",
-    evolutions: [...SYNTHETIC_RAG_SAFE_EVOLUTIONS],
-    numEvolutions: "1",
-    task: "",
-    scenario: "",
-    inputFormat: "",
-    expectedOutputFormat: "",
-    scenarioContext: "",
-    conversationalTask: "",
-    participantRoles: "",
+    evolutions: preset?.evolutions?.length
+      ? [...preset.evolutions]
+      : [...SYNTHETIC_RAG_SAFE_EVOLUTIONS],
+    numEvolutions: String(preset?.num_evolutions ?? 1),
+    task: preset?.styling?.task ?? "",
+    scenario: preset?.styling?.scenario ?? "",
+    inputFormat: preset?.styling?.input_format ?? "",
+    expectedOutputFormat: preset?.styling?.expected_output_format ?? "",
+    scenarioContext: preset?.conversational_styling?.scenario_context ?? "",
+    conversationalTask: preset?.conversational_styling?.conversational_task ?? "",
+    participantRoles: preset?.conversational_styling?.participant_roles ?? "",
   };
 }
 
-function draftFromConfig(config?: Partial<SyntheticKindConfig> | null): KindDraft {
-  const base = newDraft();
+function draftFromConfig(
+  config?: Partial<SyntheticKindConfig> | null,
+  preset?: StrategyPreset | null,
+): KindDraft {
+  const base = newDraft(preset);
   if (!config) return base;
   return {
     ...base,
@@ -109,13 +120,15 @@ function draftFromConfig(config?: Partial<SyntheticKindConfig> | null): KindDraf
     retries: String(config.filtration?.max_retries ?? base.retries),
     evolutions: config.evolutions ?? base.evolutions,
     numEvolutions: String(config.num_evolutions ?? base.numEvolutions),
-    task: config.styling?.task ?? "",
-    scenario: config.styling?.scenario ?? "",
-    inputFormat: config.styling?.input_format ?? "",
-    expectedOutputFormat: config.styling?.expected_output_format ?? "",
-    scenarioContext: config.conversational_styling?.scenario_context ?? "",
-    conversationalTask: config.conversational_styling?.conversational_task ?? "",
-    participantRoles: config.conversational_styling?.participant_roles ?? "",
+    task: config.styling?.task ?? base.task,
+    scenario: config.styling?.scenario ?? base.scenario,
+    inputFormat: config.styling?.input_format ?? base.inputFormat,
+    expectedOutputFormat: config.styling?.expected_output_format ?? base.expectedOutputFormat,
+    scenarioContext: config.conversational_styling?.scenario_context ?? base.scenarioContext,
+    conversationalTask:
+      config.conversational_styling?.conversational_task ?? base.conversationalTask,
+    participantRoles:
+      config.conversational_styling?.participant_roles ?? base.participantRoles,
   };
 }
 
@@ -390,6 +403,8 @@ function KindConfigFields({
 export default function SyntheticDatasetPage() {
   const [profiles, setProfiles] = useState<SyntheticProfile[]>([]);
   const [products, setProducts] = useState<KnowledgeProduct[]>([]);
+  const [pipelines, setPipelines] = useState<PipelineRecord[]>([]);
+  const [presets, setPresets] = useState<Record<string, StrategyPreset>>({});
   // The Knowledge Product the page is looking at. Its synthetic profiles are the only ones
   // shown, and a new profile belongs to it.
   const [productId, setProductId] = useState("");
@@ -399,9 +414,11 @@ export default function SyntheticDatasetPage() {
   const [profileId, setProfileId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SyntheticProfileDetail | null>(null);
 
-  const [profileFormOpen, setProfileFormOpen] = useState(false);
-  const [newName, setNewName] = useState("");
-  const [newDescription, setNewDescription] = useState("");
+   const [profileFormOpen, setProfileFormOpen] = useState(false);
+   const [newName, setNewName] = useState("");
+   const [newDescription, setNewDescription] = useState("");
+   const [newProfileType, setNewProfileType] = useState<DatasetProfileType>("core");
+   const [newPipelineSlug, setNewPipelineSlug] = useState("");
 
   const [creatorOpen, setCreatorOpen] = useState(false);
   const [creator, setCreator] = useState({
@@ -440,6 +457,43 @@ export default function SyntheticDatasetPage() {
     () => profiles.filter((item) => item.knowledge_product_id === productId),
     [profiles, productId],
   );
+  const coreProfile = useMemo(
+    () => profilesForProduct.find((item) => (item.profile_type ?? "core") === "core"),
+    [profilesForProduct],
+  );
+  const productPipelines = useMemo(
+    () =>
+      pipelines.filter(
+        (pipeline) =>
+          Boolean(pipeline.slug) &&
+          (pipeline.knowledge_product?.id ?? pipeline.knowledge_product_id) === productId,
+      ),
+    [pipelines, productId],
+  );
+
+  const pipelineStrategy = (item: SyntheticProfile | null): string => {
+    if (!item) return "";
+    if (item.pipeline_strategy) return item.pipeline_strategy;
+    return pipelines.find((pipeline) => pipeline.slug === item.pipeline_slug)?.rag_strategy ?? "";
+  };
+
+  const presetForProfile = (item: SyntheticProfile | null): StrategyPreset | null => {
+    if (!item || (item.profile_type ?? "core") === "core") return presets.core ?? null;
+    const strategy = pipelineStrategy(item);
+    return presets[strategy] ?? presets.general ?? presets.core ?? null;
+  };
+
+  const strategyTitle = (strategy: string): string =>
+    RAG_STRATEGY_LABELS[strategy]?.label ?? strategy.replace(/_/g, " ");
+
+  const freshCreator = (preset?: StrategyPreset | null) => ({
+    versionNo: "",
+    description: "",
+    model: chatModels[0]?.id ?? "",
+    type: "single" as "single" | "multi" | "both",
+    single: newDraft(preset),
+    multi: newDraft(preset),
+  });
 
   const nextVersionNo = useMemo(() => {
     const versions = detail?.versions ?? [];
@@ -466,15 +520,22 @@ export default function SyntheticDatasetPage() {
     let alive = true;
     (async () => {
       try {
-        const [nextProfiles, nextProducts, models] = await Promise.all([
-          listSyntheticProfiles(),
-          listKnowledgeProducts().catch(() => [] as KnowledgeProduct[]),
-          getLiteLLMModels("chat").catch(() => [] as { id: string; label: string }[]),
-        ]);
+        const [nextProfiles, nextProducts, models, nextPipelines, nextPresets] =
+          await Promise.all([
+            listSyntheticProfiles(),
+            listKnowledgeProducts().catch(() => [] as KnowledgeProduct[]),
+            getLiteLLMModels("chat").catch(() => [] as { id: string; label: string }[]),
+            listPipelines().catch(() => [] as PipelineRecord[]),
+            getSyntheticStrategyPresets().catch(() => [] as StrategyPreset[]),
+          ]);
         if (!alive) return;
         setProfiles(nextProfiles);
         setProducts(nextProducts);
         setChatModels(models);
+        setPipelines(nextPipelines);
+        setPresets(
+          Object.fromEntries(nextPresets.map((preset) => [preset.strategy, preset])),
+        );
         // Land on the product that already holds presets, else on the first product.
         setProductId(
           (prev) =>
@@ -554,8 +615,8 @@ export default function SyntheticDatasetPage() {
     };
   }, [versionId, rowsKind, page, version]);
 
-  const selectProfile = (id: string) => {
-    const target = profiles.find((item) => item.id === id);
+  const selectProfile = (id: string, targetProfile?: SyntheticProfile) => {
+    const target = targetProfile ?? profiles.find((item) => item.id === id) ?? null;
     if (target) setProductId(target.knowledge_product_id);
     setProfileId(id);
     setVersion(null);
@@ -563,9 +624,10 @@ export default function SyntheticDatasetPage() {
     setRowsKind(null);
     setEditor(null);
     setError(null);
+    setCreator(freshCreator(presetForProfile(target)));
     // A profile with no version opens straight into the creator: that is the only thing
     // left to do there, and it saves a click on every new profile.
-    setCreatorOpen((profiles.find((item) => item.id === id)?.version_count ?? 0) === 0);
+    setCreatorOpen((target?.version_count ?? 0) === 0);
   };
 
   const backToProfiles = () => {
@@ -579,6 +641,15 @@ export default function SyntheticDatasetPage() {
 
   const onCreateProfile = async (event: FormEvent) => {
     event.preventDefault();
+    if (!productId) {
+      setError("Pick a Knowledge Product first.");
+      return;
+    }
+    const profileType: DatasetProfileType = coreProfile ? "strategy" : newProfileType;
+    if (profileType === "strategy" && !newPipelineSlug) {
+      setError("Choose an existing pipeline for this strategy-specific profile.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -586,12 +657,15 @@ export default function SyntheticDatasetPage() {
         name: newName.trim(),
         description: optional(newDescription),
         knowledge_product_id: productId,
+        profile_type: profileType,
+        pipeline_slug: profileType === "strategy" ? newPipelineSlug : null,
       });
       setNewName("");
       setNewDescription("");
+      setNewPipelineSlug("");
       setProfileFormOpen(false);
       await loadProfiles();
-      selectProfile(created.id);
+      selectProfile(created.id, created);
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : String(exc));
     } finally {
@@ -600,14 +674,7 @@ export default function SyntheticDatasetPage() {
   };
 
   const openCreator = () => {
-    setCreator({
-      versionNo: "",
-      description: "",
-      model: chatModels[0]?.id ?? "",
-      type: "single",
-      single: newDraft(),
-      multi: newDraft(),
-    });
+    setCreator(freshCreator(presetForProfile(profile)));
     setCreatorOpen(true);
   };
 
@@ -719,7 +786,7 @@ export default function SyntheticDatasetPage() {
     const config = version?.config?.[kind === "single_turn" ? "single" : "multi"] as
       | Partial<SyntheticKindConfig>
       | undefined;
-    setEditorDraft(draftFromConfig(config));
+    setEditorDraft(draftFromConfig(config, presetForProfile(profile)));
     setEditor({ kind, mode });
     setError(null);
   };
@@ -1029,7 +1096,15 @@ export default function SyntheticDatasetPage() {
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={() => setProfileFormOpen((prev) => !prev)}
+                onClick={() => {
+                  setProfileFormOpen((prev) => {
+                    if (!prev) {
+                      setNewProfileType(coreProfile ? "strategy" : "core");
+                      setNewPipelineSlug("");
+                    }
+                    return !prev;
+                  });
+                }}
               >
                 <IconPlus size={14} />
                 New profile
@@ -1039,6 +1114,71 @@ export default function SyntheticDatasetPage() {
 
           {profileFormOpen && (
             <form className="panel sd-form sd-form--wide" onSubmit={onCreateProfile}>
+              <fieldset className="sd-fieldset">
+                <legend>Profile type</legend>
+                <div className="sd-radios">
+                  <label htmlFor="sd-new-profile-core">
+                    <input
+                      id="sd-new-profile-core"
+                      type="radio"
+                      name="sd-new-profile-type"
+                      checked={newProfileType === "core"}
+                      disabled={Boolean(coreProfile)}
+                      onChange={() => setNewProfileType("core")}
+                    />
+                    Core profile
+                  </label>
+                  <label htmlFor="sd-new-profile-strategy">
+                    <input
+                      id="sd-new-profile-strategy"
+                      type="radio"
+                      name="sd-new-profile-type"
+                      checked={newProfileType === "strategy"}
+                      onChange={() => setNewProfileType("strategy")}
+                    />
+                    Strategy-specific profile
+                  </label>
+                </div>
+                {coreProfile ? (
+                  <p className="fabric-meta">
+                    This Knowledge Product already has a Core synthetic profile:{" "}
+                    {coreProfile.name}
+                  </p>
+                ) : (
+                  <p className="fabric-meta">
+                    A Core profile is the one shared benchmark for every pipeline on this
+                    Knowledge Product.
+                  </p>
+                )}
+                {newProfileType === "strategy" && (
+                  <div className="sd-field">
+                    <label htmlFor="sd-new-profile-pipeline">Existing pipeline</label>
+                    <select
+                      className="input"
+                      id="sd-new-profile-pipeline"
+                      value={newPipelineSlug}
+                      onChange={(e) => setNewPipelineSlug(e.target.value)}
+                      required
+                    >
+                      <option value="">Pick a pipeline</option>
+                      {productPipelines.map((pipeline) => (
+                        <option key={pipeline.id} value={pipeline.slug ?? ""}>
+                          {pipeline.name} · {strategyTitle(pipeline.rag_strategy)}
+                        </option>
+                      ))}
+                    </select>
+                    {productPipelines.length === 0 && (
+                      <p className="fabric-meta">
+                        No pipeline with a slug is connected to this Knowledge Product yet.
+                      </p>
+                    )}
+                    <p className="fabric-meta">
+                      Synthetic generation will be tailored to this pipeline&apos;s RAG
+                      strategy.
+                    </p>
+                  </div>
+                )}
+              </fieldset>
               <div className="sd-grid">
                 <div className="sd-field">
                   <label htmlFor="sd-new-name">Name</label>
@@ -1087,7 +1227,11 @@ export default function SyntheticDatasetPage() {
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={() => setProfileFormOpen(true)}
+                onClick={() => {
+                  setNewProfileType(coreProfile ? "strategy" : "core");
+                  setNewPipelineSlug("");
+                  setProfileFormOpen(true);
+                }}
               >
                 <IconPlus size={14} />
                 New profile
@@ -1098,6 +1242,15 @@ export default function SyntheticDatasetPage() {
               {profilesForProduct.map((item) => (
                 <div key={item.id} className="sd-card">
                   <span className="sd-card-name">{item.name}</span>
+                  <span className="sd-card-kp">
+                    {(item.profile_type ?? "core") === "core"
+                      ? "Core profile · shared benchmark"
+                      : `Strategy profile · ${item.pipeline_name ?? item.pipeline_slug ?? "pipeline"}${
+                          pipelineStrategy(item)
+                            ? ` · ${strategyTitle(pipelineStrategy(item))}`
+                            : ""
+                        }`}
+                  </span>
                   <span className="sd-card-kp">{item.description ?? "No description"}</span>
                   <span className="sd-card-kp">
                     Fabric profile · {item.fabric_profile_name ?? "none"}
@@ -1140,6 +1293,15 @@ export default function SyntheticDatasetPage() {
                 {profile?.knowledge_product_name ?? profile?.knowledge_product_id} ·{" "}
                 <span className="mono">{profile?.qdrant_collection}</span>
               </p>
+              <p className="fabric-meta">
+                {(profile?.profile_type ?? "core") === "core"
+                  ? "Core profile · shared benchmark across pipelines"
+                  : `Strategy profile · ${profile?.pipeline_name ?? profile?.pipeline_slug ?? "pipeline"}${
+                      pipelineStrategy(profile)
+                        ? ` · ${strategyTitle(pipelineStrategy(profile))}`
+                        : ""
+                    }`}
+              </p>
             </div>
             <div className="sd-header-actions">
               <button
@@ -1172,6 +1334,19 @@ export default function SyntheticDatasetPage() {
               </div>
 
               <div className="sd-creator-body">
+                {presetForProfile(profile) && (
+                  <p className="fabric-meta" style={{ marginTop: 0 }}>
+                    {(profile?.profile_type ?? "core") === "core"
+                      ? "Generation preset · "
+                      : `Strategy preset (${presetForProfile(profile)?.label}) · `}
+                    {presetForProfile(profile)?.description}
+                    {(presetForProfile(profile)?.refusal_ratio ?? 0) > 0
+                      ? ` Includes about ${Math.round(
+                          (presetForProfile(profile)?.refusal_ratio ?? 0) * 100,
+                        )}% unanswerable refusal rows.`
+                      : ""}
+                  </p>
+                )}
                 <div className="sd-grid">
                   <div className="sd-field">
                     <label htmlFor="sd-version-no">Version no</label>

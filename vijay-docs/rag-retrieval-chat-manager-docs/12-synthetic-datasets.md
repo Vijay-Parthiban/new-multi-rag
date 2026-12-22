@@ -11,6 +11,11 @@ The page authors datasets from a Knowledge Product's own text chunks with the De
 each version carries two independent configurations, one for the single-turn dataset and one for the
 multi-turn dataset, and generates each as a separate `golden_datasets` row.
 
+Each Knowledge Product has at most one **Core profile** per dataset author, which is the shared
+benchmark used for cross-strategy comparisons. A Knowledge Product may also have **Strategy-specific
+profiles**, each linked to an existing pipeline belonging to that Knowledge Product; generation
+prefills and applies a preset derived from that pipeline's RAG strategy.
+
 The page is a generation surface, not an upload surface. Uploaded files belong to the Uploaded
 Datasets page; approved trace rows belong to the Dataset Validator.
 
@@ -30,8 +35,9 @@ ingestion API on `8007`.
 | Knowledge Product [select]                                                          |
 +-------------------------------------------------------------------------------------+
 | Synthetic profiles                                       [New profile]               |
-|  card: name, description, Fabric profile, version count, Open                        |
-|  new-profile form: Name, Description, Create                                         |
+|  card: name, profile type/pipeline, description, Fabric profile, version count, Open |
+|  new-profile form: Profile type (Core / Strategy-specific), existing pipeline       |
+|                    (for strategy), Name, Description, Create                         |
 +-------------------------------------------------------------------------------------+
 | Workspace: profile name        [New version]                                         |
 |  version rail: v<n>, description, status, per-kind phase/rows, Activate, Delete      |
@@ -63,8 +69,15 @@ Each dataset kind carries one `KindConfig`:
 | `filtration.enabled` | true | bool | Enable the Synthesizer's quality filtration |
 | `filtration.threshold` | 0.5 | 0–1 | Synthetic-input quality threshold |
 | `filtration.max_retries` | 3 | >= 1 | Quality retries |
-| `styling` | empty | `task`, `scenario`, `input_format`, `expected_output_format` | Single-turn style |
-| `conversational_styling` | empty | `scenario_context`, `conversational_task`, `participant_roles` | Multi-turn style |
+| `styling` | empty (or strategy preset) | `task`, `scenario`, `input_format`, `expected_output_format` | Single-turn style |
+| `conversational_styling` | empty (or strategy preset) | `scenario_context`, `conversational_task`, `participant_roles` | Multi-turn style |
+
+**Strategy presets.** `GET /api/synthetic-datasets/strategy-presets` returns the `core`, `vector`,
+`lexical`, `hybrid`, `self_rag`, `corrective`, `image_vision` and `general` presets. A strategy
+profile prefills evolutions, styling and conversational styling from its pipeline's strategy. The
+API and worker merge the preset into any blank saved fields; explicit user settings win. The
+`self_rag` preset adds about 15% unanswerable rows and the `corrective` preset about 30%, keeping at
+least one answerable row.
 
 Evolution names: `reasoning`, `multicontext`, `concretizing`, `constrained`, `comparative`,
 `hypothetical`, `in_breadth`. The default set is the four that leave a question answerable from the
@@ -80,8 +93,9 @@ LiteLLM proxy.
 
 | Method | Path | Purpose |
 |---|---|---|
+| `GET` | `/api/synthetic-datasets/strategy-presets` | Strategy generation presets |
 | `GET` | `/api/synthetic-datasets/profiles` | Profiles |
-| `POST` | `/api/synthetic-datasets/profiles` | Create (`name`, `description`, `knowledge_product_id`) |
+| `POST` | `/api/synthetic-datasets/profiles` | Create (`name`, `description`, `knowledge_product_id`, `profile_type`, `pipeline_slug` for strategy) |
 | `PATCH` | `/api/synthetic-datasets/profiles/{id}` | Rename or re-describe |
 | `GET` | `/api/synthetic-datasets/profiles/{id}` | Profile with versions and datasets |
 | `DELETE` | `/api/synthetic-datasets/profiles/{id}` | Delete profile, versions, datasets and objects |
@@ -108,6 +122,13 @@ Client functions in `api.ts`: `listSyntheticProfiles`, `createSyntheticProfile`,
 name, `num_evolutions` 1–3, `chunks_per_context` 1–10, `max_goldens_per_context` 1–5. A version must
 name at least one kind and supply that kind's config; the chat model is required.
 
+**Core and strategy profiles.** A second Core profile for the same Knowledge Product and author is
+refused with `409 CORE_PROFILE_EXISTS`, backed by the partial unique index
+`uq_synthetic_profile_core`. A Core profile cannot carry a pipeline link (`CORE_PROFILE_HAS_PIPELINE`).
+A strategy profile requires a pipeline slug (`PIPELINE_REQUIRED`); the ingestion service is queried
+by slug, the pipeline must belong to the selected Knowledge Product
+(`PIPELINE_KNOWLEDGE_PRODUCT_MISMATCH`), and its name and RAG strategy are snapshotted on the profile.
+
 **Queue.** `_enqueue` pushes one `eval_worker.tasks.run_synthesis` job **per kind** with a 7200 s
 timeout, so a slow multi-turn run cannot hold the single-turn one and two workers can run them side
 by side.
@@ -121,10 +142,13 @@ by side.
    run, and groups them into contexts of `chunks_per_context`.
 3. Builds a `Synthesizer` with the selected evolutions (equal shares), `num_evolutions`, filtration
    and styling, using a LiteLLM adapter and `async_mode=True`.
-4. Single-turn: `synthesize_single`; multi-turn: `synthesize_multi`, which also returns the number
-   of conversations skipped for a malformed turn payload.
+4. Resolves the profile type and pipeline strategy, selects the matching preset, and merges blank
+   config fields. Single-turn: `synthesize_single`; multi-turn: `synthesize_multi`, which also
+   returns the number of conversations skipped for a malformed turn payload. For a strategy profile
+   whose preset has a `refusal_ratio`, `synthesize_refusal_rows` adds unanswerable rows with
+   `expected_behavior = refuse_or_abstain`, no expected sources, and no gold answer.
 5. Writes rows through `add_dataset_item` as they arrive, updates `row_count` and progress, and sets
-   a `contexts exhausted` warning when fewer rows were produced than requested.
+   a warning when fewer rows were produced than requested.
 6. Saves the rows to the `dataset-fabric` bucket under
    `datasets/<kp>/<profile>/v<version>/<kind>/<file>` and marks the version `completed` or `failed`
    per kind.
@@ -138,7 +162,10 @@ was generated from, which is what the non-LLM context metrics score against. A m
 user turns only, with the question and ground truth taken from the last user turn, plus
 `metadata.expected_turns`, `scenario` and `expected_outcome`. Both carry `metadata.source =
 "synthetic"`, `model`, `evolutions`, `context_quality`, `synthetic_input_quality`, `source_contexts`,
-`synthetic_profile_id` and `synthetic_version_id`.
+`synthetic_profile_id` and `synthetic_version_id`, plus `expected_behavior = answer_from_corpus`,
+`profile_type`, `rag_strategy` / `target_strategy` and `capability` when a strategy profile supplied
+them. Refusal rows carry `expected_behavior = refuse_or_abstain`, `question_type = unanswerable`,
+empty `expected_sources` and `reference_contexts`, and no ground-truth answer.
 
 **Regeneration is copy-on-write.** A `Regenerate` click creates a new dataset named
 `<profile> v<version> · <kind> · regen <UTC stamp>`, moves the version's link to it, and releases the
@@ -161,6 +188,11 @@ marks only that kind failed; the other keeps its rows.
 ## 7. Limits and notes
 
 - Generation time is dominated by the model and by the number of contexts; the job cap is two hours.
+- Existing profiles created before migration 019 were migrated to strategy profiles when they had a
+  pipeline link. Their `pipeline_strategy` may be empty; the page falls back to the live pipeline
+  list and the worker resolves and stores the strategy from the ingestion service when needed.
+- A Core profile has no pipeline link. Strategy profiles can share a pipeline; only the Core profile
+  has a per-Knowledge-Product uniqueness constraint.
 - The Synthesizer reads chunks, not documents, so a Knowledge Product with no ingested text chunks
   fails with `No text chunks in this Knowledge Product's Qdrant collection.`
 - The four RAG-safe evolutions are the default because the other three produce rows with no source

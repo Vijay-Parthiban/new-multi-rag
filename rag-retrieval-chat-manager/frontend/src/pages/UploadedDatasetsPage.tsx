@@ -21,10 +21,14 @@ import {
   deleteVersionDataset,
   getUploadedProfile,
   listKnowledgeProducts,
+  listPipelines,
   listUploadedProfiles,
   listUploadedVersionItems,
+  RAG_STRATEGY_LABELS,
   uploadVersionDataset,
+  type DatasetProfileType,
   type KnowledgeProduct,
+  type PipelineRecord,
   type SyntheticDatasetKind,
   type SyntheticProfileDetail,
   type SyntheticVersion,
@@ -56,6 +60,7 @@ type Picks = Partial<Record<SyntheticDatasetKind, File>>;
 export default function UploadedDatasetsPage() {
   const [profiles, setProfiles] = useState<UploadedProfile[]>([]);
   const [products, setProducts] = useState<KnowledgeProduct[]>([]);
+  const [pipelines, setPipelines] = useState<PipelineRecord[]>([]);
   const [productId, setProductId] = useState("");
   const [profileId, setProfileId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SyntheticProfileDetail | null>(null);
@@ -65,9 +70,11 @@ export default function UploadedDatasetsPage() {
   const [busyKind, setBusyKind] = useState<SyntheticDatasetKind | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const [profileFormOpen, setProfileFormOpen] = useState(false);
-  const [newName, setNewName] = useState("");
-  const [newDescription, setNewDescription] = useState("");
+   const [profileFormOpen, setProfileFormOpen] = useState(false);
+   const [newName, setNewName] = useState("");
+   const [newDescription, setNewDescription] = useState("");
+   const [newProfileType, setNewProfileType] = useState<DatasetProfileType>("core");
+   const [newPipelineSlug, setNewPipelineSlug] = useState("");
 
   const [creatorOpen, setCreatorOpen] = useState(false);
   const [newVersionNo, setNewVersionNo] = useState("");
@@ -89,6 +96,26 @@ export default function UploadedDatasetsPage() {
     () => profiles.filter((item) => item.knowledge_product_id === productId),
     [profiles, productId],
   );
+  const coreProfile = useMemo(
+    () => profilesForProduct.find((item) => (item.profile_type ?? "core") === "core"),
+    [profilesForProduct],
+  );
+  const productPipelines = useMemo(
+    () =>
+      pipelines.filter(
+        (pipeline) =>
+          Boolean(pipeline.slug) &&
+          (pipeline.knowledge_product?.id ?? pipeline.knowledge_product_id) === productId,
+      ),
+    [pipelines, productId],
+  );
+  const strategyTitle = (strategy: string): string =>
+    RAG_STRATEGY_LABELS[strategy]?.label ?? strategy.replace(/_/g, " ");
+  const pipelineStrategy = (item: UploadedProfile | null): string => {
+    if (!item) return "";
+    if (item.pipeline_strategy) return item.pipeline_strategy;
+    return pipelines.find((pipeline) => pipeline.slug === item.pipeline_slug)?.rag_strategy ?? "";
+  };
   const profile =
     detail?.profile ?? profiles.find((item) => item.id === profileId) ?? null;
   const version = detail?.versions.find((item) => item.id === versionId) ?? null;
@@ -109,12 +136,14 @@ export default function UploadedDatasetsPage() {
   useEffect(() => {
     void (async () => {
       try {
-        const [nextProfiles, nextProducts] = await Promise.all([
+        const [nextProfiles, nextProducts, nextPipelines] = await Promise.all([
           listUploadedProfiles(),
           listKnowledgeProducts(),
+          listPipelines().catch(() => [] as PipelineRecord[]),
         ]);
         setProfiles(nextProfiles);
         setProducts(nextProducts);
+        setPipelines(nextPipelines);
         setProductId((prev) => prev || nextProfiles[0]?.knowledge_product_id || nextProducts[0]?.id || "");
       } catch (exc) {
         setError(exc instanceof Error ? exc.message : String(exc));
@@ -204,6 +233,11 @@ export default function UploadedDatasetsPage() {
       setError("Pick a Knowledge Product first.");
       return;
     }
+    const profileType: DatasetProfileType = coreProfile ? "strategy" : newProfileType;
+    if (profileType === "strategy" && !newPipelineSlug) {
+      setError("Choose an existing pipeline for this strategy-specific profile.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -211,9 +245,12 @@ export default function UploadedDatasetsPage() {
         name: newName.trim(),
         description: newDescription.trim() || null,
         knowledge_product_id: productId,
+        profile_type: profileType,
+        pipeline_slug: profileType === "strategy" ? newPipelineSlug : null,
       });
       setNewName("");
       setNewDescription("");
+      setNewPipelineSlug("");
       setProfileFormOpen(false);
       await loadProfiles();
       await openProfile(created.id);
@@ -515,7 +552,15 @@ export default function UploadedDatasetsPage() {
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={() => setProfileFormOpen((prev) => !prev)}
+                onClick={() => {
+                  setProfileFormOpen((prev) => {
+                    if (!prev) {
+                      setNewProfileType(coreProfile ? "strategy" : "core");
+                      setNewPipelineSlug("");
+                    }
+                    return !prev;
+                  });
+                }}
               >
                 <IconPlus size={14} />
                 New profile
@@ -525,6 +570,67 @@ export default function UploadedDatasetsPage() {
 
           {profileFormOpen && (
             <form className="panel sd-form sd-form--wide" onSubmit={onCreateProfile}>
+              <fieldset className="sd-fieldset">
+                <legend>Profile type</legend>
+                <div className="sd-radios">
+                  <label htmlFor="ud-new-profile-core">
+                    <input
+                      id="ud-new-profile-core"
+                      type="radio"
+                      name="ud-new-profile-type"
+                      checked={newProfileType === "core"}
+                      disabled={Boolean(coreProfile)}
+                      onChange={() => setNewProfileType("core")}
+                    />
+                    Core profile
+                  </label>
+                  <label htmlFor="ud-new-profile-strategy">
+                    <input
+                      id="ud-new-profile-strategy"
+                      type="radio"
+                      name="ud-new-profile-type"
+                      checked={newProfileType === "strategy"}
+                      onChange={() => setNewProfileType("strategy")}
+                    />
+                    Strategy-specific profile
+                  </label>
+                </div>
+                {coreProfile ? (
+                  <p className="fabric-meta">
+                    This Knowledge Product already has a Core uploaded profile:{" "}
+                    {coreProfile.name}
+                  </p>
+                ) : (
+                  <p className="fabric-meta">
+                    A Core profile is the one shared benchmark for every pipeline on this
+                    Knowledge Product.
+                  </p>
+                )}
+                {newProfileType === "strategy" && (
+                  <div className="sd-field">
+                    <label htmlFor="ud-new-profile-pipeline">Existing pipeline</label>
+                    <select
+                      className="input"
+                      id="ud-new-profile-pipeline"
+                      value={newPipelineSlug}
+                      onChange={(event) => setNewPipelineSlug(event.target.value)}
+                      required
+                    >
+                      <option value="">Pick a pipeline</option>
+                      {productPipelines.map((pipeline) => (
+                        <option key={pipeline.id} value={pipeline.slug ?? ""}>
+                          {pipeline.name} · {strategyTitle(pipeline.rag_strategy)}
+                        </option>
+                      ))}
+                    </select>
+                    {productPipelines.length === 0 && (
+                      <p className="fabric-meta">
+                        No pipeline with a slug is connected to this Knowledge Product yet.
+                      </p>
+                    )}
+                  </div>
+                )}
+              </fieldset>
               <div className="sd-grid">
                 <div className="sd-field">
                   <label htmlFor="ud-new-name">Name</label>
@@ -575,7 +681,11 @@ export default function UploadedDatasetsPage() {
               <button
                 type="button"
                 className="btn btn-primary btn-sm"
-                onClick={() => setProfileFormOpen(true)}
+                onClick={() => {
+                  setNewProfileType(coreProfile ? "strategy" : "core");
+                  setNewPipelineSlug("");
+                  setProfileFormOpen(true);
+                }}
               >
                 <IconPlus size={14} />
                 New profile
@@ -586,6 +696,15 @@ export default function UploadedDatasetsPage() {
               {profilesForProduct.map((item) => (
                 <div key={item.id} className="sd-card">
                   <span className="sd-card-name">{item.name}</span>
+                  <span className="sd-card-kp">
+                    {(item.profile_type ?? "core") === "core"
+                      ? "Core profile · shared benchmark"
+                      : `Strategy profile · ${item.pipeline_name ?? item.pipeline_slug ?? "pipeline"}${
+                          pipelineStrategy(item)
+                            ? ` · ${strategyTitle(pipelineStrategy(item))}`
+                            : ""
+                        }`}
+                  </span>
                   <span className="sd-card-kp">{item.description ?? "No description"}</span>
                   <span className="sd-card-kp">
                     Fabric profile · {item.fabric_profile_name ?? "none"}
@@ -628,6 +747,15 @@ export default function UploadedDatasetsPage() {
               <p className="fabric-meta">
                 {profile?.knowledge_product_name ?? profile?.knowledge_product_id} ·{" "}
                 {profile?.description ?? "No description"}
+              </p>
+              <p className="fabric-meta">
+                {(profile?.profile_type ?? "core") === "core"
+                  ? "Core profile · shared benchmark across pipelines"
+                  : `Strategy profile · ${profile?.pipeline_name ?? profile?.pipeline_slug ?? "pipeline"}${
+                      pipelineStrategy(profile)
+                        ? ` · ${strategyTitle(pipelineStrategy(profile))}`
+                        : ""
+                    }`}
               </p>
             </div>
             <div className="sd-header-actions">

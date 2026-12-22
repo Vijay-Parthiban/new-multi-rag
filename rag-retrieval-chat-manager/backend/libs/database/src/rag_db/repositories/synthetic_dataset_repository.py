@@ -52,6 +52,20 @@ class SyntheticDatasetRepository:
             .one_or_none()
         )
 
+    def get_core_profile(
+        self, knowledge_product_id: str, source: str = "synthetic"
+    ) -> SyntheticDatasetProfile | None:
+        """The one Core profile of a Knowledge Product for one dataset author."""
+        return (
+            self._session.query(SyntheticDatasetProfile)
+            .filter(
+                SyntheticDatasetProfile.knowledge_product_id == knowledge_product_id,
+                SyntheticDatasetProfile.source == source,
+                SyntheticDatasetProfile.profile_type == "core",
+            )
+            .first()
+        )
+
     def create_profile(self, **fields: Any) -> SyntheticDatasetProfile:
         profile = SyntheticDatasetProfile(**fields)
         self._session.add(profile)

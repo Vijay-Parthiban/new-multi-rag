@@ -5,13 +5,16 @@
 
 ## 1. Purpose and route
 
-The page validates the **active version** of a dataset profile against the conversations its linked
-pipeline actually collected, and writes approved rows into that version's dataset.
+The page opens a dataset profile's **active version** to inspect/edit its single-turn and multi-turn
+datasets. For a strategy profile linked to a pipeline, it also validates that profile against the
+pipeline's collected conversations and can turn a trace into a dataset row with an edited ground
+truth.
 
-A profile is either **synthetic** (authored on the Synthetic Datasets page) or **manual** (authored on
-the Uploaded Datasets page). The page reads both lists, filters by Knowledge Product, and opens one
-profile. Inside a profile it shows the pipeline's collected Q/A turns on the left and the dataset
-rows on the right, and a trace can be turned into a dataset row with an edited ground truth.
+The page reads the synthetic and manual profile lists. Selecting a Knowledge Product always shows
+its **Core profile(s)** (one per author when present), plus the **strategy profiles** of the selected
+`Synthetic profiles` / `Manual profiles` source filter. A Core profile is shared across all pipelines
+of the Knowledge Product, so it has no RAG pipeline details; a strategy profile shows its linked
+pipeline as read-only fixed text.
 
 `AppLayout.tsx` mounts the page for `path === "/dataset-validator"` (`isDatasetValidator`). The
 legacy `/dataset-feedback` path redirects to `/dataset-validator` in `App.tsx`. All requests go to
@@ -25,14 +28,17 @@ Profile picker:
 |---|---|
 | Page header | `Dataset Validator`, description, `Refresh` |
 | Knowledge Product | Select of every Knowledge Product, defaulting to the first product a profile names |
-| Author toggle | `Synthetic` / `Manual` (`dv-source` segmented group) |
-| Profile cards | Monogram, name, description, pipeline name or `yet to be linked`, version count, `Open` |
+| Core profile section | The Knowledge Product's Core profiles for both authors, with source and version count, `Open` |
+| Author toggle | `Synthetic profiles` / `Manual profiles` (`dv-source` segmented group); filters the strategy profiles below |
+| Strategy profile cards | Name, description, read-only pipeline name/strategy, version count, `Open` |
 
 Profile drawer: versions count, Fabric profile name, the active version and its dataset row counts
-per kind, a `RAG pipeline` select (`Yet to be linked` or a pipeline with a slug), `Save link`,
-`Edit dataset` (disabled until an active version holds a dataset), `Cancel`.
+per kind. A strategy profile also shows its linked pipeline as read-only text; a Core profile has no
+RAG pipeline section at all. All profile types use the same `Edit dataset` button (disabled until an
+active version holds a dataset) and `Cancel`.
 
-Editor (after `Edit dataset`):
+Editor (after `Edit dataset`; a Core profile omits the `Pipeline traces` column and uses the full
+width for the dataset):
 
 ```
 +-------------------------------------------------------------------------------------+
@@ -76,7 +82,7 @@ preview/update API and refreshes the table in place.
 | `GET` | `/api/dataset-validator/profiles/{id}/conversations?kind=&mode=&q=&limit=&offset=` | Collected conversations |
 | `GET` | `/api/dataset-validator/profiles/{id}/conversations/{session_id}` | One transcript with sources |
 | `POST` | `/api/dataset-validator/profiles/{id}/rows` | Append one or more rows to the active version |
-| `PUT` | `/api/dataset-validator/profiles/{id}/pipeline` | Link or unlink the pipeline (`pipeline_slug`, `pipeline_name`) |
+| `PUT` | `/api/dataset-validator/profiles/{id}/pipeline` | Legacy backend link route; the page now shows the profile's link read-only |
 | `GET` | `/api/synthetic-datasets/profiles`, `/api/synthetic-datasets/profiles/{id}` | Synthetic profile list and detail |
 | `GET` | `/api/uploaded-datasets/profiles`, `/api/uploaded-datasets/profiles/{id}` | Manual profile list and detail |
 | `GET` | `/api/knowledge-products` | Product select (ingestion, `8007`) |
@@ -84,15 +90,18 @@ preview/update API and refreshes the table in place.
 | `GET` | `/api/dataset-profiles/{fabric_id}/datasets/{dataset_id}` | Preview the stored rows |
 | `PATCH` | `/api/dataset-profiles/{fabric_id}/datasets/{dataset_id}/items/{item_id}` | Row editor save |
 
-Client functions: `linkValidatorPipeline`, `listValidatorConversations`, `getValidatorConversation`,
-`appendValidatorRows`, `previewProfileDataset`, `updateProfileDatasetItem`, plus the synthetic,
-uploaded, product and pipeline list helpers in `api.ts`.
+Client functions: `listValidatorConversations`, `getValidatorConversation`, `appendValidatorRows`,
+`previewProfileDataset`, `updateProfileDatasetItem`, plus the synthetic, uploaded, product and
+pipeline list helpers in `api.ts`. `linkValidatorPipeline` remains available in the client for
+compatibility but the page no longer renders a pipeline selector.
 
 ## 4. Backend behaviour
 
-**Link.** `PUT /profiles/{id}/pipeline` trims the slug; an empty slug unlinks and clears
-`pipeline_name`. The profile row belongs to the synthetic/uploaded profile table, and the link is
-one column pair, so both authors share it.
+**Profile types and link.** Core profiles have no pipeline; strategy profiles carry a
+`pipeline_slug`, `pipeline_name` and `pipeline_strategy` snapshot. The page treats the link as
+read-only. `PUT /profiles/{id}/pipeline` still exists for compatibility and validates that a Core
+profile cannot link a pipeline and a strategy profile stays linked to a same-Knowledge-Product
+pipeline.
 
 **Where the turns come from.** `conversation_turns` is a real table, not a view. The OpenTelemetry
 collector's `traces/feedback` pipeline posts every chat-turn span to `POST /otlp/v1/traces` as
@@ -156,8 +165,11 @@ the items, stores a dataset snapshot in MinIO and updates the version's row coun
 
 ## 6. Limits and notes
 
-- A profile with no linked pipeline shows `No pipeline is linked to this profile, so there are no
-  conversations to add.` and the link button.
+- A Core profile has no pipeline traces column; `Edit dataset` opens its active version's datasets
+  directly. A strategy profile with no linked pipeline also hides the traces column.
+- The source toggle filters strategy profiles; Core profiles stay visible across both source filters.
+- The page no longer edits profile pipeline links; create or change them on Synthetic Datasets or
+  Uploaded Datasets.
 - A version with no dataset cannot be edited; `Edit dataset` is disabled with a tooltip.
 - The page reads conversations from stored traces, not from a live call: a turn that was never
   persisted cannot be validated.

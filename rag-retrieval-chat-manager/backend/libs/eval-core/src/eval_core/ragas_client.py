@@ -221,7 +221,7 @@ def build_ragas_embeddings(settings: "Settings"):
 
     return embedding_factory(
         "openai",
-        model=settings.embedding_model,
+        model=settings.ragas_embedding_model,
         client=build_ragas_openai_client(settings),
         interface="modern",
     )

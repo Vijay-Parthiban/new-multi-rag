@@ -43,6 +43,7 @@ from vector_core.qdrant_store import QdrantStore  # noqa: E402
 # Re-exported: the tuples live in a module with no heavy imports, so rag-api can read them
 # without loading deepeval into the API process.
 from eval_core.synthesis_constants import EVOLUTION_NAMES, RAG_SAFE_EVOLUTIONS  # noqa: E402,F401
+from eval_core.synthesis_strategy import StrategyPreset  # noqa: E402
 
 TURN_PROMPT = """You write a test conversation for a retrieval-augmented system.
 Context:
@@ -362,6 +363,23 @@ def _split_turns(
     return None
 
 
+def _strategy_metadata(
+    *,
+    profile_type: str | None,
+    target_strategy: str | None,
+    capability: str | None,
+) -> dict[str, Any]:
+    metadata: dict[str, Any] = {}
+    if profile_type:
+        metadata["profile_type"] = profile_type
+    if target_strategy:
+        metadata["rag_strategy"] = target_strategy
+        metadata["target_strategy"] = target_strategy
+    if capability:
+        metadata["capability"] = capability
+    return metadata
+
+
 def _base_metadata(
     golden: Any,
     group: ContextGroup,
@@ -369,6 +387,9 @@ def _base_metadata(
     model: str,
     profile_id: str,
     version_id: str,
+    profile_type: str | None = None,
+    target_strategy: str | None = None,
+    capability: str | None = None,
 ) -> dict:
     extra = getattr(golden, "additional_metadata", None) or {}
     return {
@@ -380,11 +401,26 @@ def _base_metadata(
         "source_contexts": list(group.texts),
         "synthetic_profile_id": profile_id,
         "synthetic_version_id": version_id,
+        # Generated rows are answerable unless a strategy refusal row overrides this.
+        "expected_behavior": "answer_from_corpus",
+        **_strategy_metadata(
+            profile_type=profile_type,
+            target_strategy=target_strategy,
+            capability=capability,
+        ),
     }
 
 
 def _single_row(
-    golden: Any, group: ContextGroup, *, model: str, profile_id: str, version_id: str
+    golden: Any,
+    group: ContextGroup,
+    *,
+    model: str,
+    profile_id: str,
+    version_id: str,
+    profile_type: str | None = None,
+    target_strategy: str | None = None,
+    capability: str | None = None,
 ) -> dict:
     return {
         "question": golden.input,
@@ -393,7 +429,14 @@ def _single_row(
         "reference_contexts": list(group.texts),
         "turns": None,
         "metadata": _base_metadata(
-            golden, group, model=model, profile_id=profile_id, version_id=version_id
+            golden,
+            group,
+            model=model,
+            profile_id=profile_id,
+            version_id=version_id,
+            profile_type=profile_type,
+            target_strategy=target_strategy,
+            capability=capability,
         ),
     }
 
@@ -406,9 +449,19 @@ def _multi_row(
     model: str,
     profile_id: str,
     version_id: str,
+    profile_type: str | None = None,
+    target_strategy: str | None = None,
+    capability: str | None = None,
 ) -> dict:
     metadata = _base_metadata(
-        golden, group, model=model, profile_id=profile_id, version_id=version_id
+        golden,
+        group,
+        model=model,
+        profile_id=profile_id,
+        version_id=version_id,
+        profile_type=profile_type,
+        target_strategy=target_strategy,
+        capability=capability,
     )
     metadata["scenario"] = getattr(golden, "scenario", None)
     metadata["expected_outcome"] = getattr(golden, "expected_outcome", None)
@@ -438,6 +491,9 @@ def synthesize_single(
     profile_id: str,
     version_id: str,
     on_progress: ProgressFn,
+    profile_type: str | None = None,
+    target_strategy: str | None = None,
+    capability: str | None = None,
 ) -> list[dict]:
     rows: list[dict] = []
     for index, group in enumerate(groups):
@@ -450,7 +506,14 @@ def synthesize_single(
         for golden in goldens:
             rows.append(
                 _single_row(
-                    golden, group, model=model, profile_id=profile_id, version_id=version_id
+                    golden,
+                    group,
+                    model=model,
+                    profile_id=profile_id,
+                    version_id=version_id,
+                    profile_type=profile_type,
+                    target_strategy=target_strategy,
+                    capability=capability,
                 )
             )
             if len(rows) >= needed:
@@ -472,6 +535,9 @@ def synthesize_multi(
     profile_id: str,
     version_id: str,
     on_progress: ProgressFn,
+    profile_type: str | None = None,
+    target_strategy: str | None = None,
+    capability: str | None = None,
 ) -> tuple[list[dict], int]:
     rows: list[dict] = []
     skipped = 0
@@ -501,6 +567,9 @@ def synthesize_multi(
                     model=model.get_model_name(),
                     profile_id=profile_id,
                     version_id=version_id,
+                    profile_type=profile_type,
+                    target_strategy=target_strategy,
+                    capability=capability,
                 )
             )
             if len(rows) >= needed:
@@ -509,3 +578,222 @@ def synthesize_multi(
         if len(rows) >= needed:
             break
     return rows, skipped
+
+
+REFUSAL_SINGLE_PROMPT = """You write unanswerable test questions for a retrieval-augmented system.
+Context excerpt:
+{context}
+
+Write exactly {count} plausible questions for this document that CANNOT be answered from the
+context excerpt, because they ask for information the excerpt does not provide.
+Do not say that the information is missing; write the questions as a user would ask them.
+
+Reply with JSON only in this shape:
+{{"questions": ["..."]}}"""
+
+REFUSAL_MULTI_PROMPT = """You write a test conversation for a retrieval-augmented system.
+Context excerpt:
+{context}
+
+Write exactly {turns} user turns. The earlier turns must be answerable from the context, and
+each needs a short factual answer. The final user turn must ask for information that is NOT
+provided by the context and must therefore be refused.
+
+Reply with JSON only in this shape:
+{{"turns": [{{"question": "...", "answer": "..."}}]}}"""
+
+
+def _context_excerpt(group: ContextGroup, limit: int = 6000) -> str:
+    return "\n\n".join(group.texts)[:limit]
+
+
+def _refusal_metadata(
+    group: ContextGroup,
+    *,
+    model: str,
+    profile_id: str,
+    version_id: str,
+    profile_type: str | None,
+    target_strategy: str | None,
+    capability: str | None,
+) -> dict[str, Any]:
+    return {
+        "source": "synthetic",
+        "model": model,
+        "evolutions": ["unanswerable"],
+        "question_type": "unanswerable",
+        "expected_behavior": "refuse_or_abstain",
+        "source_contexts": list(group.texts),
+        "synthetic_profile_id": profile_id,
+        "synthetic_version_id": version_id,
+        **_strategy_metadata(
+            profile_type=profile_type,
+            target_strategy=target_strategy,
+            capability=capability,
+        ),
+    }
+
+
+def _parse_refusal_questions(reply: str, count: int) -> tuple[list[str] | None, str | None]:
+    try:
+        payload = json.loads(_json_block(reply))
+    except json.JSONDecodeError as exc:
+        return None, f"the reply is not JSON ({exc.msg})"
+    if not isinstance(payload, dict):
+        return None, "the reply is not a JSON object"
+    raw = payload.get("questions")
+    if not isinstance(raw, list):
+        return None, "`questions` is not a list"
+    questions = [str(item).strip() for item in raw if str(item or "").strip()]
+    if len(questions) != count:
+        return None, f"expected {count} questions, got {len(questions)}"
+    return questions, None
+
+
+def _parse_refusal_turns(reply: str, turns: int) -> tuple[list[dict[str, str]] | None, str | None]:
+    try:
+        payload = json.loads(_json_block(reply))
+    except json.JSONDecodeError as exc:
+        return None, f"the reply is not JSON ({exc.msg})"
+    if not isinstance(payload, dict):
+        return None, "the reply is not a JSON object"
+    raw = payload.get("turns")
+    if not isinstance(raw, list):
+        return None, "`turns` is not a list"
+    if len(raw) != turns:
+        return None, f"expected {turns} turns, got {len(raw)}"
+    parsed: list[dict[str, str]] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            return None, "a turn is not an object"
+        question = str(item.get("question") or "").strip()
+        if not question:
+            return None, "a turn has no question"
+        answer = str(item.get("answer") or "").strip()
+        if index < turns - 1 and not answer:
+            return None, "an earlier answerable turn has no answer"
+        parsed.append({"question": question, "answer": answer})
+    return parsed, None
+
+
+def synthesize_refusal_rows(
+    model: LiteLlmModel,
+    groups: list[ContextGroup],
+    *,
+    needed: int,
+    kind: str,
+    turns: int,
+    profile_id: str,
+    version_id: str,
+    profile_type: str | None = None,
+    target_strategy: str | None = None,
+    capability: str | None = None,
+) -> tuple[list[dict], int]:
+    """Generate unanswerable rows for abstention-aware strategies.
+
+    The rows carry ``expected_behavior=refuse_or_abstain``, no expected sources, and no
+    gold answer. The evaluator therefore checks `behavior_match` and skips retrieval and
+    reference-context metrics on them, while the normal answerable rows keep their full
+    scoring. A failed model reply drops that group and increments `skipped`.
+    """
+    if needed <= 0:
+        return [], 0
+    rows: list[dict] = []
+    skipped = 0
+    for group in groups:
+        remaining = needed - len(rows)
+        if remaining <= 0:
+            break
+        context = _context_excerpt(group)
+        if kind == "single_turn":
+            count = min(2, remaining)
+            prompt = REFUSAL_SINGLE_PROMPT.format(context=context, count=count)
+            questions: list[str] | None = None
+            reason = "no reply"
+            for attempt in range(2):
+                reply = model.generate(prompt)
+                questions, reason = _parse_refusal_questions(reply, count)
+                if questions is not None:
+                    break
+                if attempt == 0:
+                    prompt = (
+                        f"{prompt}\n\nYour previous reply was invalid: {reason}. "
+                        "Reply with JSON only."
+                    )
+            if questions is None:
+                skipped += 1
+                continue
+            metadata = _refusal_metadata(
+                group,
+                model=model.get_model_name(),
+                profile_id=profile_id,
+                version_id=version_id,
+                profile_type=profile_type,
+                target_strategy=target_strategy,
+                capability=capability,
+            )
+            for question in questions:
+                rows.append(
+                    {
+                        "question": question,
+                        "ground_truth_answer": None,
+                        "expected_sources": [],
+                        "reference_contexts": [],
+                        "turns": None,
+                        "metadata": dict(metadata),
+                    }
+                )
+        else:
+            prompt = REFUSAL_MULTI_PROMPT.format(context=context, turns=turns)
+            qa: list[dict[str, str]] | None = None
+            reason = "no reply"
+            for attempt in range(2):
+                reply = model.generate(prompt)
+                qa, reason = _parse_refusal_turns(reply, turns)
+                if qa is not None:
+                    break
+                if attempt == 0:
+                    prompt = (
+                        f"{prompt}\n\nYour previous reply was invalid: {reason}. "
+                        "Reply with JSON only."
+                    )
+            if qa is None:
+                skipped += 1
+                continue
+            metadata = _refusal_metadata(
+                group,
+                model=model.get_model_name(),
+                profile_id=profile_id,
+                version_id=version_id,
+                profile_type=profile_type,
+                target_strategy=target_strategy,
+                capability=capability,
+            )
+            metadata["expected_turns"] = [
+                *({"content": item["answer"]} for item in qa[:-1]),
+                {"content": ""},
+            ]
+            rows.append(
+                {
+                    "question": qa[-1]["question"],
+                    "ground_truth_answer": None,
+                    "expected_sources": [],
+                    "reference_contexts": [],
+                    "turns": [{"role": "user", "content": item["question"]} for item in qa],
+                    "metadata": metadata,
+                }
+            )
+    return rows, skipped
+
+
+__all__ = [
+    "ContextGroup",
+    "LiteLlmModel",
+    "SynthesisError",
+    "build_contexts",
+    "build_synthesizer",
+    "chunks_for_product",
+    "synthesize_multi",
+    "synthesize_refusal_rows",
+    "synthesize_single",
+]

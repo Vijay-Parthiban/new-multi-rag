@@ -274,19 +274,51 @@ def _target(repo, version, kind: str):
 
 
 @router.put("/profiles/{profile_id}/pipeline", response_model=ProfileRead)
-def link_pipeline(
+async def link_pipeline(
     request: Request, profile_id: uuid.UUID, body: PipelineLink
 ) -> ProfileRead:
     """Link or unlink the pipeline whose conversations this profile validates."""
+    from rag_api.routes.synthetic_datasets import _resolve_profile_pipeline
     from rag_db.repositories.synthetic_dataset_repository import SyntheticDatasetRepository
 
     settings = _settings(request)
     with _session_factory(settings)() as db:
         repo = SyntheticDatasetRepository(db)
         profile = _profile(db, repo, profile_id)
+        profile_type = getattr(profile, "profile_type", None) or "core"
         slug = (body.pipeline_slug or "").strip() or None
-        profile.pipeline_slug = slug
-        profile.pipeline_name = ((body.pipeline_name or "").strip() or None) if slug else None
+        if profile_type == "core" and slug:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "CORE_PROFILE_CANNOT_LINK",
+                    "message": (
+                        "A Core profile is shared across pipelines and cannot be linked to one."
+                    ),
+                },
+            )
+        if profile_type == "strategy" and not slug:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "PIPELINE_REQUIRED",
+                    "message": "A strategy-specific profile must stay linked to a pipeline.",
+                },
+            )
+        if slug:
+            resolved_slug, pipeline_name, pipeline_strategy = await _resolve_profile_pipeline(
+                settings,
+                profile_type="strategy",
+                pipeline_slug=slug,
+                knowledge_product_id=profile.knowledge_product_id,
+            )
+            profile.pipeline_slug = resolved_slug
+            profile.pipeline_name = pipeline_name or (body.pipeline_name or "").strip() or None
+            profile.pipeline_strategy = pipeline_strategy
+        else:
+            profile.pipeline_slug = None
+            profile.pipeline_name = None
+            profile.pipeline_strategy = None
         db.commit()
         return _profile_to_read(repo, profile)
 

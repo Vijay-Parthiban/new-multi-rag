@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from typing import Literal
 
 from eval_core.dataset_schema import (
     UPLOAD_FORMATS,
@@ -40,6 +41,7 @@ from rag_api.routes.synthetic_datasets import (
     _error,
     _knowledge_product,
     _profile_to_read,
+    _resolve_profile_pipeline,
     _session_factory,
     _settings,
     _vector_collection,
@@ -62,6 +64,8 @@ class ProfileCreate(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     description: str | None = None
     knowledge_product_id: str = Field(min_length=1)
+    profile_type: Literal["core", "strategy"] = "core"
+    pipeline_slug: str | None = None
 
 
 class VersionCreate(BaseModel):
@@ -123,7 +127,21 @@ async def create_profile(request: Request, body: ProfileCreate) -> ProfileRead:
                 "PROFILE_NAME_TAKEN",
                 f"An uploaded dataset profile named '{name}' already exists.",
             )
+        if body.profile_type == "core" and repo.get_core_profile(
+            body.knowledge_product_id, SOURCE
+        ):
+            raise _error(
+                409,
+                "CORE_PROFILE_EXISTS",
+                "This Knowledge Product already has a Core uploaded profile.",
+            )
 
+    slug, pipeline_name, pipeline_strategy = await _resolve_profile_pipeline(
+        settings,
+        profile_type=body.profile_type,
+        pipeline_slug=body.pipeline_slug,
+        knowledge_product_id=body.knowledge_product_id,
+    )
     product = await _knowledge_product(settings, body.knowledge_product_id)
     collection, product_name = _vector_collection(product)
 
@@ -135,6 +153,14 @@ async def create_profile(request: Request, body: ProfileCreate) -> ProfileRead:
                 "PROFILE_NAME_TAKEN",
                 f"An uploaded dataset profile named '{name}' already exists.",
             )
+        if body.profile_type == "core" and repo.get_core_profile(
+            body.knowledge_product_id, SOURCE
+        ):
+            raise _error(
+                409,
+                "CORE_PROFILE_EXISTS",
+                "This Knowledge Product already has a Core uploaded profile.",
+            )
         fabric = repo.first_fabric_profile(body.knowledge_product_id)
         profile = repo.create_profile(
             name=name,
@@ -143,6 +169,10 @@ async def create_profile(request: Request, body: ProfileCreate) -> ProfileRead:
             knowledge_product_name=product_name or None,
             qdrant_collection=collection,
             source=SOURCE,
+            profile_type=body.profile_type,
+            pipeline_slug=slug,
+            pipeline_name=pipeline_name,
+            pipeline_strategy=pipeline_strategy,
             fabric_profile_id=fabric.id if fabric else None,
         )
         db.commit()

@@ -5,14 +5,23 @@
 
 ## 1. Purpose and route
 
-The page benchmarks **one pipeline configuration** against a golden dataset stored in Postgres. The
-operator picks a pipeline, picks a dataset profile and kind, sets how many rows to sample, starts a
-run, and reads aggregate and per-question scores split into **retrieval**, **reranking** and
-**generation**, with a RAG-triad stage diagnosis.
+The page benchmarks **one pipeline configuration** against both the Knowledge Product's **Core**
+profile and the **strategy** profile linked to that pipeline. The operator picks a pipeline, a
+dataset kind, and how many rows to sample, then starts one paired run. Each run scores the same
+sampled count from each profile, records aggregate and per-question scores split into
+**retrieval**, **reranking** and **generation**, and reports the same metrics grouped under
+`core` and `strategy` scopes with a RAG-triad stage diagnosis.
 
 Datasets are authored elsewhere: the Synthetic and Uploaded Datasets pages own profiles and
-versions. This page lists only the profiles whose `pipeline_slug` matches the selected pipeline, and
-uses the newest dataset of the chosen kind in the active version.
+versions. After selecting a pipeline configuration, the page shows the related Knowledge Product's
+**Core profile(s)** with their active version and dataset summary. The **Profiles linked to
+<pipeline>** section has a `Synthetic profiles` / `Manual profiles` source filter and lists only
+strategy profiles with that source whose `pipeline_slug` matches the selected pipeline. The
+operator selects one Core profile and one linked strategy profile; both must have the chosen
+dataset kind. A single **Run evaluation** click creates one run configured with
+`paired_dataset_id` (the Core dataset) on the strategy dataset. **Rows to test** applies to each
+profile, so a 7-row setting evaluates 7 Core rows plus 7 strategy rows in one run (14 items total).
+The page uses the newest dataset of the chosen kind in the active version for both profiles.
 
 `AppLayout.tsx` mounts `GoldenEvaluationsPage` for `path === "/golden-evaluations"` and
 `EvalRunDetailPage` for `/golden-evaluations/runs/<id>`; the detail match is tested before the exact
@@ -25,23 +34,24 @@ match so both do not switch on. Requests go to `RAG_API_URL` (port `8001`).
 | Offline Evaluation                                                                             |
 | "Pick a pipeline configuration, run a random sample of the evaluation set, read the scores"     |
 +-----------------------------------------------------+------------------------------------------+
-| Dataset profile  ( filtered to the pipeline )       | Run                                       |
-|  Purpose line                                       | Pipeline configuration                    |
-|  (*) Only Single turn   n rows · <filename>         |  name · strategy · product                 |
-|  ( ) Only Multi-Turn    not uploaded (frozen)       |  strategy, chat model, sampling            |
-|  "Not uploaded for this profile" on a missing kind  |  prompt template, guardrails              |
-|  Coverage · x/n sources · x/n reference contexts    |  product, modality                         |
-|    x/n answers · warnings in alert boxes            |  Memory: enabled · 86400 s TTL             |
+| Dataset profiles (filtered to the pipeline)         | Run                                       |
+|  Core profile cards (one selected)                  | Pipeline configuration                    |
+|  Strategy profile cards (source filter + pipeline)  |  name · strategy · product                 |
+|  Paired run summary (Core + Strategy)               |  strategy, chat model, sampling            |
+|  (*) Only Single turn  n Core + n strategy rows     |  prompt template, guardrails              |
+|  ( ) Only Multi-Turn   not uploaded for both        |  product, modality                         |
+|  Coverage for Core and Strategy profiles            |  Memory: enabled · 86400 s TTL             |
 |                                                     |  chunking, retrieval, the three stores     |
-|                                                     |  Rows to test [ 3 ]                        |
+|                                                     |  Rows to test [ 3 ] (each profile)         |
 |                                                     |  LLM-as-a-judge [ Service default ]        |
 |                                                     |  [gate banner when one applies]            |
-|                                                     |  [Run evaluation on N rows]                |
+|                                                     |  [Run evaluation on N Core + N strategy]  |
 +-----------------------------------------------------+------------------------------------------+
-| Runs (10 per page, server-side skip/limit)                                                     |
-| Run | Status | Progress | Created | Config                                                    |
+| Runs — all runs for the selected pipeline (10 per page, server-side skip/limit)               |
+| Run | Status | Progress | Dataset | Created | Config                                           |
 +------------------------------------------------------------------------------------------------+
 | Overall KPIs: stage tabs Retrieval / Reranker / Generation, list or bar toggle                   |
+| Metrics by benchmark profile: Core and Strategy stage blocks                                    |
 | RAG TRIAD: context relevance, groundedness, answer relevance + reading sentence + stage chips    |
 | Metrics by Category: one row per question_type                                                  |
 | Evaluation Rubric: Excellent >= 85%, Good 65-84%, Poor < 65%                                     |
@@ -50,10 +60,15 @@ match so both do not switch on. Requests go to `RAG_API_URL` (port `8001`).
 ```
 
 The run detail page carries the run configuration and timing, the same triad panel, and one
-expandable row per question: its three scores, its stage badge with the reason, the generated answer
-beside the expected answer, and both chunk lists (retrieved and reranked). A checkbox filters to the
-rows with a problem. The detail page polls every 5 s while the run is live; the list page polls every
-2.5 s. Both stop on `completed` or `failed`.
+expandable row per question: its Core/Strategy scope badge, its three scores, its stage badge with the
+reason, the generated answer beside the expected answer, and both chunk lists (retrieved and
+reranked). A checkbox filters to the rows with a problem. The detail page polls every 5 s while the
+run is live; the list page polls every 2.5 s. Both stop on `completed` or `failed`. The Runs panel
+is scoped to the selected pipeline configuration, not to the selected dataset: it lists every run
+created with that `pipeline_slug` across its single-turn, multi-turn, Core and strategy datasets,
+with a Dataset column showing the primary and paired names. Changing dataset/profile/kind does not
+change the run list; changing pipeline does. Run rows carry `benchmark_scope: "core"` or
+`"strategy"`.
 
 Two gates freeze the run button, each with an `alert alert-warn` that states the reason:
 
@@ -65,6 +80,12 @@ Two gates freeze the run button, each with an `alert alert-warn` that states the
 The run panel's **Retrieval** line reads the selected pipeline's chunk count, rerank switch,
 reranker model and top count; when reranking is off it reads "rerank off, all of them reach the
 prompt". The **Memory** row reads `enabled · <n> s TTL` or `none · <reason>`.
+
+The Run panel also offers optional run-level overrides for retrieval count, rerank top K, rerank
+on/off and prompt template. Leaving them blank uses the selected pipeline. Using identical
+overrides across pipelines is the supported way to compare strategies without editing every
+pipeline record. A pipeline with a guardrails config shows a notice that Offline Evaluation does
+not apply guardrails; guardrail behavior lives in Guard Evaluation.
 
 ## 3. API endpoints used
 
@@ -81,26 +102,29 @@ prompt". The **Memory** row reads `enabled · <n> s TTL` or `none · <reason>`.
 | `POST` | `/evaluate/runs` | Create a run |
 | `GET` | `/evaluate/runs/{run_id}` | Run status, progress, aggregate metrics, diagnosis |
 | `GET` | `/evaluate/runs/{run_id}/items` | Per-item scores and chunks |
-| `GET` | `/evaluate/datasets/{dataset_id}/runs` | Runs of the chosen dataset |
+| `GET` | `/evaluate/pipelines/{pipeline_slug}/runs` | All runs made on one pipeline across its datasets |
+| `GET` | `/evaluate/datasets/{dataset_id}/runs` | Runs of one dataset (including paired Core datasets; API callers) |
 | `GET` | `/evaluate/datasets/{dataset_id}/coverage` | What the dataset's rows can score, before a run |
 | `GET` | `/evaluate/runs/{run_id}/compare?against={baseline_id}` | Paired per-metric comparison with the baseline run on the same dataset |
 
-`POST /evaluate/runs` body: `{dataset_id, config}`. The page fills `config` with `rag_strategy`,
-`retrieve_limit`, `rerank_enabled`, `rerank_model`, `top_k`, `generation_model`, `pipeline_slug`,
-the resolved store names (`collection`, `embedding_model`, `sparse_embedding_model`,
-`opensearch_index`, `pg_schema`, `pg_table`), `sample_size`, optional `seed`,
-`deep_judge_metrics` and `judge_model`. It sends **no** `retrieval_mode`; the deployment mode
-applies. A blank seed draws a fresh random sample; a fixed seed reproduces the same rows
-for baseline comparisons.
+`POST /evaluate/runs` body: `{dataset_id, config}`. The page sends `pipeline_slug`, `sample_size`,
+optional `seed`, `deep_judge_metrics`, `judge_model`, and only the optional explicit overrides the
+operator chose (`retrieve_limit`, `top_k`, `rerank_enabled`, `prompt_template_id`). The route
+resolves strategy, stores, retrieval settings, models, session memory and active prompt from the
+pipeline slug server-side. A blank seed draws a fresh random sample; a fixed seed reproduces the
+same rows for baseline comparisons.
 
 ## 4. Backend behaviour
 
 **Run creation.** The route is `async def` and does five things before it enqueues:
 
-1. Refuses `image_vision` with `422 STRATEGY_NOT_EVALUABLE`.
-2. Resolves `retrieval_mode` (`dense`), `retrieve_limit` (20), `rerank_enabled` (true),
-   `rerank_model` and `top_k` (5) from the request, then the pipeline, then the deployment defaults.
-   `rerank_model` is the pipeline's pinned model or the deployment's.
+1. Resolves the selected pipeline through `pipeline_slug` and uses its `rag_strategy`, store names,
+   `retrieve_limit`, `rerank_enabled`, `rerank_model`, `top_k`, Knowledge Product embedding model,
+   session memory and active prompt template as the run defaults. Explicit request fields are
+   run-level overrides. `retrieval_mode` is derived from the strategy and stores (`lexical` →
+   `sparse`, both stores for hybrid/patterns → `hybrid`, etc.).
+2. Refuses `image_vision` with `422 STRATEGY_NOT_EVALUABLE`, whether named in the request or found
+   on the resolved pipeline.
 3. Resolves the session-memory handle from `pipeline_slug`: `_resolve_assistant` returns
    `pipeline["_session_memory"]`, and the `(prefix, ttl)` tuple is written into the stored config.
    The Redis namespace never reaches the browser.
@@ -108,8 +132,10 @@ for baseline comparisons.
    proxy does not serve for that role is replaced by the live fallback, and the replaced name is
    stored on the run (`judge_model_replaced`, `rerank_model_replaced`). The judge, `ragas_enabled`
    and reranker that actually ran are pinned into the stored config, so a run can be read after the
-   deployment changes. Defaults: judge/chat `cc-deepseek-v4-flash`, reranker
-   `nvidia-nemotron-3.5-rerank-8b`, embeddings `nvidia-embed-nemo3.5-1B-multimodal`.
+   deployment changes. Defaults: judge/chat `og-hy4-flash`, reranker
+   `nvidia-nemotron-3.5-rerank-8b`, retrieval embeddings `nvidia-embed-nemo3.5-1B-multimodal`.
+   RAGAS judge embeddings (`answer_relevancy`, `semantic_similarity`, `answer_correctness`) use
+   `RAGAS_EMBEDDING_MODEL`, default `collab-embeddinggemma-2`.
 5. Stores the run `queued` and enqueues `eval_worker.tasks.run_evaluation` on the RQ `eval` queue
    (default timeout 3600 s).
 
@@ -120,14 +146,18 @@ pins the resolved `generation_model`, the `deep_judge_metrics` switch and
 equals the pipeline's chat model.
 
 **Worker.** `run_evaluation(run_id)` marks the run `running`, rebuilds a `PipelineConfig` from the
-stored config including `strategy`, `stores` and `system_prompt`, reads the dataset items including `turns`, builds
-one `SessionMemory` for the run when a prefix is present, and calls
+stored config including `strategy`, `stores` and `system_prompt`, reads the items of the primary
+strategy dataset and, when `config.paired_dataset_id` is set, the items of the paired Core dataset
+as well. Each sampled row carries its source dataset id and `benchmark_scope` (`strategy` or
+`core`); both datasets use the same `sample_size` and seed rule. The worker builds one
+`SessionMemory` for the run when a prefix is present and calls
 `evaluate_item(..., session_memory=...)` per row. Each row gets its own `PipelineConfig` copy with
 empty history, so multi-turn replay cannot leak a previous row's conversation into another row,
 and the run's pinned `ragas_enabled` and `deep_judge_metrics` values apply even if the worker's
-deployment setting changed.
-It aggregates and marks the run `completed`. A per-item exception is stored on that item as
-`failed` and the loop continues; an unhandled error marks the run `failed`.
+deployment setting changed. `items_total` is the sum of both profiles' sampled rows.
+It aggregates each row into the overall metrics and into `aggregate_metrics.scopes[core|strategy]`,
+then marks the run `completed`. A per-item exception is stored on that item as `failed` and the
+loop continues; an unhandled error marks the run `failed`.
 
 **A row runs the real pipeline.** `evaluate_item` calls **`RAGPipeline.chat`**, the path a live turn
 takes. That is what makes `self_rag` and `corrective` measurable: their grading and revision live in
@@ -140,12 +170,14 @@ the pipeline. A multi-turn row replays its user turns through the pipeline's own
 | `corrective` | Drops the same; with nothing left it answers `NO_RELEVANT_PASSAGES_ANSWER` and returns no chunks |
 | any mode | Rerank cuts to `effective_top_k()`: `top_k` when reranking is on, `retrieve_limit` when off |
 
-A corrective abstention stores only the two custom metrics, because the Ragas metrics need contexts.
-That is a correct reading of a refusal, not a failed row.
+A corrective abstention stores the strategy metrics (`abstention_rate`, grader keep/reject), its
+`route`, and any custom metrics the row carries; Ragas context metrics are skipped because there
+are no contexts. That is a correct reading of a refusal, not a failed row.
 
 **Run statuses** are `queued`, `running`, `completed`, `failed`; **item statuses** are `pending`,
-`completed`, `failed`. `items_total` is the dataset size, `items_completed` / `items_failed` count
-run items, and a failed item never increments `items_completed`. A failed run stores
+`completed`, `failed`. For a paired run `items_total` is the strategy dataset size plus the Core
+dataset size; for a single-dataset run it is the dataset size. `items_completed` / `items_failed`
+count run items, and a failed item never increments `items_completed`. A failed run stores
 `aggregate_metrics = {"error": ...}` and exposes it as `error_message` only when `status == "failed"`.
 
 ## 5. Metrics, coverage and skip rules
@@ -185,6 +217,9 @@ returned no passages.
 `compute_rerank_metrics(before, after, expected_sources, k_values)` returns `kendall_tau`,
 `mrr_before`, `mrr_after`, `mrr`, `mrr_delta`, `mrr_before_at_k` (the retriever's MRR cut to the
 reranker's depth, the only same-depth pair), `ndcg` (k = 5) and `ndcg_at_k` for each other k.
+For `self_rag` and `corrective`, `after` is the chunk list **before** the relevance grader drops
+passages, so rerank metrics measure the reranker rather than conflating it with reasoning-pattern
+grading.
 
 `kendall_tau` measures reordering only (1.0 unchanged, -1.0 reversed). With no expected sources only
 `kendall_tau` is produced; the source-based readings are undefined. That is why a run whose dataset
@@ -223,11 +258,20 @@ Custom metrics, computed in-process with no judge and no `ragas_enabled`:
 
 | Key | Definition |
 |---|---|
-| `behavior_match` | 1.0 when the answer matches `metadata.expected_behavior` (`refuse_or_abstain` wants an abstention; every other value wants a real answer) |
-| `keypoint_coverage` | fraction of `metadata.keypoints_covered` values present in the answer; absent, not zero, when the row's keypoints are bare tags |
+ | `behavior_match` | 1.0 when the answer matches `metadata.expected_behavior` (`refuse_or_abstain` wants an abstention; every other value wants a real answer) |
+ | `keypoint_coverage` | fraction of `metadata.keypoints_covered` values present in the answer; absent, not zero, when the row's keypoints are bare tags |
+ | `abstention_rate` | 1.0 when the row took the reasoning pattern's `abstained` route, otherwise 0.0 |
+ | `grader_keep_rate` | share of pre-grade passages kept by the relevance grader (`self_rag` / `corrective` only) |
+ | `grader_reject_rate` | share of pre-grade passages rejected by the relevance grader |
+ | `grounding_rate` | 1.0 when the self-reflective grounding verdict is GROUNDED, 0.0 when UNGROUNDED |
+ | `revision_rate` | 1.0 when the self-reflective answer was revised once, otherwise 0.0 |
+
+The per-row `route` string (`normal` / `abstained`) is stored beside these metrics and feeds the
+OTel trace; the aggregate keeps the numeric `abstention_rate`.
 
 Stage timings are copied from the pipeline: `retrieve_ms` in retrieval, `rerank_ms` in reranking,
-`generate_ms` and `total_ms` in generation. Provider usage is copied too when reported:
+`generate_ms`, `grade_ms`, `grounding_ms`, `revise_ms` and `total_ms` in generation. `total_ms`
+includes all reasoning-pattern stages. Provider usage is copied too when reported:
 `prompt_tokens`, `completion_tokens` and `total_tokens` land in the generation block and feed the
 run aggregate and trace metadata. The deep diagnostics (`ContextUtilization`, `NoiseSensitivity`)
 are off unless `deep_judge_metrics` is checked or pinned on the run config; they are claim-heavy
@@ -245,8 +289,12 @@ absent from the means instead of averaging in as a zero:
 | `no_reference_contexts` | `nonllm_context_recall`, `nonllm_context_precision` | the row carries no gold passages |
 | `no_contexts` | every passage-reading metric: LLM/non-LLM context precision/recall, `faithfulness`, `context_relevance`, `response_groundedness` | the run produced no reranked passages |
 | `refusal_row` | those same passage-reading metrics | `metadata.expected_behavior` is `refuse_or_abstain`, so the row aims at no passage |
-| `judge_timeout` | the metric whose judge call timed out | the proxy or upstream did not answer before the client gave up |
-| `judge_error` | the metric whose judge call raised | an invalid or failed judge response (schema, transport, parse) |
+ | `judge_timeout` | the metric whose judge call timed out | the proxy or upstream did not answer before the client gave up |
+ | `judge_error` | the metric whose judge call raised | an invalid or failed judge response (schema, transport, parse) |
+ | `not_reasoning_strategy` | grader/grounding/revision strategy metrics | a plain retrieval strategy does not grade passages |
+ | `not_self_reflective` | grounding/revision metrics | a corrective strategy does not check or revise grounding |
+ | `grader_fail_open` | grader keep/reject metrics | the relevance grader failed open and kept every passage |
+ | `grounding_unavailable` | grounding/revision metrics | the self-reflective check did not produce a verdict |
 
 A judge failure is recorded, not hidden: the metric is absent from the mean **and** its name
 carries `judge_timeout`/`judge_error`, so the run shows the measurement gap. The aggregate adds
@@ -337,8 +385,9 @@ is chosen, and the optional sample seed makes the sampled row set reproducible f
 
 Run config defaults: `k_values` `[1, 3, 5, 10]`, `sample_size` null (1–500), `seed` null,
 `deep_judge_metrics` false, `rag_mode` `normal`, `self_corrective_max_loops` 3,
-`router_enabled` false. The route pins the selected pipeline's prompt template id, name, version,
-commit and rendered `system_prompt` into the stored config.
+`router_enabled` false. A paired run also stores `paired_dataset_id` (the Core dataset); both
+datasets are listed by `GET /evaluate/datasets/{id}/runs`. The route pins the selected pipeline's
+prompt template id, name, version, commit and rendered `system_prompt` into the stored config.
 
 ## 7. Limits and notes
 
@@ -346,9 +395,9 @@ commit and rendered `system_prompt` into the stored config.
   text passages.
 - A multi-turn dataset needs an enabled Redis destination on the pipeline's Knowledge Product. A slug
   that resolves to a product without one runs stateless, whatever the dataset kind.
-- Judge output budget is 16384 tokens (`JUDGE_MAX_TOKENS`). At 8192 an 11-sentence answer
-  truncated and the key silently disappeared; a failed judge call is now recorded as
-  `judge_timeout`/`judge_error` instead of disappearing without a reason.
+- Judge output budget is 35000 tokens (`JUDGE_MAX_TOKENS`). A failed judge call is recorded as
+  `judge_timeout`/`judge_error` instead of disappearing without a reason; very long strategy
+  answers can still exhaust a reasoning judge's output budget, so read `skipped` on those rows.
 - `rag_mode`, `self_corrective_max_loops` and `router_enabled` remain in the run config but are not
   `PipelineConfig` fields, so they have no effect.
 - Offline runs share the `eval` queue with per-message chat metrics on one worker; a backlog of
@@ -368,7 +417,9 @@ commit and rendered `system_prompt` into the stored config.
 - Offline runs use the pipeline's retrieval strategy, stores, models, session memory and active
   prompt template. They still **do not apply the pipeline's guardrails config**: guardrail
   behaviour is measured live or by Guard Evaluation; create a dataset case and run Guard
-  Evaluation for safety.
+  Evaluation for safety. When comparing strategies, use the Optional fair-comparison overrides
+  (retrieval count, rerank top K/on-off, prompt template) and a judge model different from the
+  pipeline's generator where possible.
 - `deep_judge_metrics` is off by default; context utilization and noise sensitivity add several
   judge calls per row and are meant for targeted audits. When the effective judge model equals
   the pipeline's chat model, the page warns about self-preference bias; prefer a separate judge for
@@ -376,6 +427,10 @@ commit and rendered `system_prompt` into the stored config.
 - A blank **Sample seed** draws a new random row sample on every run; setting the same seed
   reproduces the sample for paired baseline comparisons.
 - The page's **Rows to test** starts at **3** for every profile (the value is not stored on the
-  dataset); a dataset smaller than the requested count is scored whole.
+  dataset); a dataset smaller than the requested count is scored whole. For paired runs the value
+  applies once to the strategy profile and once to the Core profile.
+- Both a Core profile and a pipeline-linked strategy profile with an active dataset of the chosen
+  kind are required to start a paired run; the page disables the button and names the missing side
+  otherwise.
 - Synthetic rows do not emit `question_type` or `category` metadata, so the per-category aggregate
   is empty unless `additional_metadata` supplies one.

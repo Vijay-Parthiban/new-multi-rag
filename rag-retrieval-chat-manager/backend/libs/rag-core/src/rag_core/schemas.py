@@ -164,3 +164,19 @@ class ChatResult(BaseModel):
     # The standalone question a session turn was rewritten into, or None when the
     # turn had no history and the question was searched as written.
     effective_query: str | None = None
+    # The strategy that produced this turn, when the caller supplied one. Evaluation
+    # uses it to add grader/grounding metrics without depending on the HTTP route.
+    strategy: str | None = None
+    # Chunks after retrieval/rerank (and any retrieval guardrail) but before an
+    # agentic relevance grader drops passages. Plain retrieval strategies leave this
+    # equal to reranked_chunks.
+    pre_grade_chunks: list[RerankedChunk] = Field(default_factory=list)
+    # "normal" or "abstained" for the reasoning-pattern branch.
+    route: str = "normal"
+    # None when the strategy did not grade; True when the grader scored; False when
+    # the grader failed open and kept every passage.
+    grader_scored: bool | None = None
+    # Self-reflective grounding verdict: True grounded, False ungrounded, None when
+    # the check did not run or could not produce a verdict.
+    grounding_verdict: bool | None = None
+    revised: bool = False

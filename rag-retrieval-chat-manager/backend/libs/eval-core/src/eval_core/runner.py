@@ -33,6 +33,70 @@ CONTEXT_GENERATION_METRICS = (
     "context_relevance",
     "response_groundedness",
 )
+REASONING_STRATEGIES = frozenset({"self_rag", "corrective"})
+STRATEGY_METRIC_NAMES = (
+    "abstention_rate",
+    "grader_keep_rate",
+    "grader_reject_rate",
+    "grounding_rate",
+    "revision_rate",
+)
+
+
+def _strategy_metrics(
+    *,
+    strategy: str | None,
+    route: str,
+    pre_grade_count: int,
+    final_count: int,
+    grader_scored: bool | None,
+    grounding_verdict: bool | None,
+    revised: bool,
+) -> tuple[dict[str, float], dict[str, str]]:
+    """Metrics that describe a reasoning pattern rather than plain retrieval.
+
+    ``pre_grade_count`` comes from the chunks after rerank and before grading;
+    ``final_count`` is the number of chunks that reached the generator. For
+    self_rag/corrective the difference is what the relevance grader rejected.
+    """
+    scores: dict[str, float] = {
+        "abstention_rate": 1.0 if route == "abstained" else 0.0,
+    }
+    skipped: dict[str, str] = {}
+    if strategy not in REASONING_STRATEGIES:
+        for name in (
+            "grader_keep_rate",
+            "grader_reject_rate",
+            "grounding_rate",
+            "revision_rate",
+        ):
+            skipped[name] = "not_reasoning_strategy"
+        return scores, skipped
+
+    if pre_grade_count <= 0:
+        skipped["grader_keep_rate"] = "no_contexts"
+        skipped["grader_reject_rate"] = "no_contexts"
+    elif grader_scored is False:
+        skipped["grader_keep_rate"] = "grader_fail_open"
+        skipped["grader_reject_rate"] = "grader_fail_open"
+    elif grader_scored is None:
+        skipped["grader_keep_rate"] = "grader_unavailable"
+        skipped["grader_reject_rate"] = "grader_unavailable"
+    else:
+        keep = final_count / pre_grade_count
+        scores["grader_keep_rate"] = keep
+        scores["grader_reject_rate"] = 1.0 - keep
+
+    if strategy != "self_rag":
+        skipped["grounding_rate"] = "not_self_reflective"
+        skipped["revision_rate"] = "not_self_reflective"
+    elif grounding_verdict is None:
+        skipped["grounding_rate"] = "grounding_unavailable"
+        skipped["revision_rate"] = "grounding_unavailable"
+    else:
+        scores["grounding_rate"] = 1.0 if grounding_verdict else 0.0
+        scores["revision_rate"] = 1.0 if revised else 0.0
+    return scores, skipped
 
 
 def _skip_reasons(
@@ -241,8 +305,12 @@ class GoldenItemEvaluator:
         # aggregate means skip it because it is a string.
         if getattr(result, "effective_query", None):
             retrieval_metrics["effective_query"] = result.effective_query
+        # Rerank metrics compare the retriever's order with the order after reranking,
+        # before a reasoning pattern's grader drops passages. Older result objects have
+        # no pre_grade_chunks, so plain reranked_chunks remains the fallback.
+        pre_grade_chunks = getattr(result, "pre_grade_chunks", None) or result.reranked_chunks
         rerank_metrics = compute_rerank_metrics(
-            result.retrieved_chunks, result.reranked_chunks, expected, k_values
+            result.retrieved_chunks, pre_grade_chunks, expected, k_values
         )
 
         contexts = [
@@ -297,6 +365,20 @@ class GoldenItemEvaluator:
         # was never attempted.
         if judge_failures:
             skipped = {**judge_failures, **skipped}
+        strategy = getattr(result, "strategy", None)
+        if hasattr(strategy, "value"):
+            strategy = strategy.value
+        route = getattr(result, "route", "normal") or "normal"
+        strategy_scores, strategy_skips = _strategy_metrics(
+            strategy=strategy,
+            route=route,
+            pre_grade_count=len(pre_grade_chunks),
+            final_count=len(result.reranked_chunks),
+            grader_scored=getattr(result, "grader_scored", None),
+            grounding_verdict=getattr(result, "grounding_verdict", None),
+            revised=bool(getattr(result, "revised", False)),
+        )
+        skipped = {**skipped, **strategy_skips}
         retrieval_metrics.update(retrieval_scores)
         generation_metrics = {**generation_metrics, **triad}
         # `accuracy` was the old alias for answer_correctness. Keep the canonical key in new
@@ -310,13 +392,19 @@ class GoldenItemEvaluator:
         generation_metrics = {
             **generation_metrics,
             **compute_custom_metrics(item.metadata, result.answer),
+            **strategy_scores,
+            "route": route,
         }
+        # The per-row diagnosis and trace read route as a string; the aggregate
+        # ignores non-numeric entries, so only abstention_rate feeds a mean.
+        # Keep the raw route on the item for OTel and the run detail.
 
         generation_metric_names = [
             *context_generation_names,
             *reference_generation_names,
             *TRIAD_METRICS,
             *conversation_metric_names,
+            *STRATEGY_METRIC_NAMES,
         ]
         for block, names in (
             (retrieval_metrics, retrieval_names + context_metric_names),
@@ -343,9 +431,16 @@ class GoldenItemEvaluator:
             value = int(latency.get(source, 0) or 0)
             if value > 0:
                 block[key] = value
-        total_ms = sum(
-            int(latency.get(name, 0) or 0) for name in ("retrieve", "rerank", "generate")
-        )
+        for stage_key in ("grade", "grounding", "revise"):
+            value = int(latency.get(stage_key, 0) or 0)
+            if value > 0:
+                generation_metrics[f"{stage_key}_ms"] = value
+        total_ms = int(latency.get("total", 0) or 0)
+        if total_ms <= 0:
+            total_ms = sum(
+                int(latency.get(name, 0) or 0)
+                for name in ("retrieve", "rerank", "generate", "grade", "grounding", "revise")
+            )
         if total_ms > 0:
             generation_metrics["total_ms"] = total_ms
         # Generation usage is copied from the pipeline's latency map so a run can report

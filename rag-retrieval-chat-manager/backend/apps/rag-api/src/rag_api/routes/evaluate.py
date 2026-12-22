@@ -33,7 +33,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Res
 from pydantic import BaseModel, Field, ValidationError
 
 from rag_shared.config import Settings, get_settings
-from rag_shared.types import KpStrategy
+from rag_shared.types import KpStrategy, SearchMode
 
 router = APIRouter(prefix="/evaluate", tags=["evaluate"])
 
@@ -44,13 +44,29 @@ router = APIRouter(prefix="/evaluate", tags=["evaluate"])
 DEFAULT_RETRIEVAL_MODE = "dense"
 
 
+def _retrieval_mode_for_pipeline(strategy: str, stores: Any) -> str:
+    """The trace/config mode label that matches a knowledge-product strategy."""
+    if strategy == KpStrategy.LEXICAL:
+        return SearchMode.SPARSE.value
+    if strategy in (KpStrategy.HYBRID, KpStrategy.SELF_RAG, KpStrategy.CORRECTIVE):
+        if getattr(stores, "qdrant_collection", None) and getattr(
+            stores, "opensearch_index", None
+        ):
+            return SearchMode.HYBRID.value
+        if getattr(stores, "opensearch_index", None):
+            return SearchMode.SPARSE.value
+        return SearchMode.DENSE.value
+    return SearchMode.DENSE.value
+
+
 class EvalRunConfig(BaseModel):
     """What a run measures, and the stores it reads.
 
-    The retrieval settings are not run options. The Offline Evaluation page sends
-    none of them, and ``create_eval_run`` resolves each from the deployment, the
-    same way a live assistant turn does. They stay in the model so an existing
-    caller can still name one.
+    When ``pipeline_slug`` is present, ``create_eval_run`` resolves the pipeline's
+    strategy, stores, retrieval settings, models, session memory and prompt
+    server-side, matching a live assistant turn. Explicit fields stay available as
+    run-level overrides (for fair cross-strategy comparisons) and as deployment
+    fallbacks for callers without a pipeline slug.
     """
 
     retrieval_mode: str | None = None
@@ -111,6 +127,12 @@ class EvalRunConfig(BaseModel):
     pipeline_slug: str | None = None
     session_memory_prefix: str | None = None
     session_memory_ttl_s: int | None = None
+    # Optional second dataset scored in the same run (Core + strategy profile pair).
+    paired_dataset_id: uuid.UUID | None = None
+    paired_dataset_name: str | None = None
+    primary_dataset_name: str | None = None
+    # Dataset id -> core/strategy label, filled by the server for display and aggregation.
+    dataset_scopes: dict[str, str] | None = None
 
 
 class CreateEvalRunRequest(BaseModel):
@@ -555,6 +577,8 @@ class DatasetRunsResponse(BaseModel):
 class EvalRunItemResponse(BaseModel):
     item_id: uuid.UUID
     dataset_item_id: uuid.UUID
+    dataset_id: uuid.UUID | None = None
+    benchmark_scope: str | None = None
     status: str
     question: str | None = None
     expected_sources: list = Field(default_factory=list)
@@ -610,6 +634,28 @@ def list_dataset_runs(
     return DatasetRunsResponse(items=items, count=count)
 
 
+@router.get("/pipelines/{pipeline_slug}/runs", response_model=DatasetRunsResponse)
+def list_pipeline_runs(
+    pipeline_slug: str,
+    limit: int = Query(20, ge=1, le=100),
+    skip: int = Query(0, ge=0),
+    settings: Settings = Depends(get_settings),
+) -> DatasetRunsResponse:
+    from rag_db.repositories.evaluation_repository import EvaluationRepository
+    from rag_db.services.database import get_session_factory
+
+    session_factory = get_session_factory(settings)
+    with session_factory() as db:
+        repo = EvaluationRepository(db)
+        count = repo.count_runs_for_pipeline(pipeline_slug)
+        runs = repo.list_runs_for_pipeline(pipeline_slug, skip=skip, limit=limit)
+        items = [
+            _build_run_stat_item(run, repo.get_run_progress(run.id))
+            for run in runs
+        ]
+    return DatasetRunsResponse(items=items, count=count)
+
+
 @router.get("/runs/{run_id}/items", response_model=EvalRunItemsResponse)
 def list_eval_run_items(
     run_id: uuid.UUID,
@@ -627,14 +673,18 @@ def list_eval_run_items(
         run_items = repo.list_run_items(run_id)
         # The reranker can only be blamed when the run had it on.
         run_rerank_enabled = (run.config or {}).get("rerank_enabled")
+        run_scopes = (run.config or {}).get("dataset_scopes") or {}
         items: list[EvalRunItemResponse] = []
         for ri in run_items:
             di = ri.dataset_item
             meta = (di.metadata_ or {}) if di else {}
+            dataset_id = di.dataset_id if di else None
             items.append(
                 EvalRunItemResponse(
                     item_id=ri.id,
                     dataset_item_id=ri.dataset_item_id,
+                    dataset_id=dataset_id,
+                    benchmark_scope=run_scopes.get(str(dataset_id)) if dataset_id else None,
                     status=ri.status,
                     question=di.question if di else None,
                     expected_sources=list(di.expected_sources or []) if di else [],
@@ -707,28 +757,35 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
     # The page-image strategy answers from page images. Retrieval-to-generation scoring reads
     # text passages, so it has nothing to measure for that strategy. The page freezes its run
     # button for the same reason; this is the authority.
-    if body.config.rag_strategy == KpStrategy.IMAGE_VISION:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "code": "STRATEGY_NOT_EVALUABLE",
-                "message": "Image Vision RAG is not supported by offline evaluation.",
-            },
-        )
+    def reject_image_vision(strategy: str | None) -> None:
+        if strategy == KpStrategy.IMAGE_VISION:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "STRATEGY_NOT_EVALUABLE",
+                    "message": "Image Vision RAG is not supported by offline evaluation.",
+                },
+            )
+
+    reject_image_vision(body.config.rag_strategy)
 
     # The pipeline's own retrieval settings, resolved once here. Resolving before the
     # store means the saved config names the numbers that actually ran, which is what
     # the run detail, the stage attribution and the rerank verdict all read.
     updates: dict[str, Any] = {
         "retrieval_mode": body.config.retrieval_mode or DEFAULT_RETRIEVAL_MODE,
-        "retrieve_limit": body.config.retrieve_limit or settings.retrieve_limit,
+        "retrieve_limit": (
+            body.config.retrieve_limit
+            if body.config.retrieve_limit is not None
+            else settings.retrieve_limit
+        ),
         "rerank_enabled": (
             body.config.rerank_enabled
             if body.config.rerank_enabled is not None
             else settings.reranker_enabled
         ),
         "rerank_model": body.config.rerank_model or settings.reranker_model,
-        "top_k": body.config.top_k or settings.rerank_top_k,
+        "top_k": body.config.top_k if body.config.top_k is not None else settings.rerank_top_k,
     }
 
     pipeline: dict[str, Any] | None = None
@@ -739,18 +796,60 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
         from rag_api.routes.assistants import _resolve_assistant, _resolved_prompt_for
 
         pipeline = await _resolve_assistant(request, body.config.pipeline_slug)
+        stores = pipeline["_stores"]
+        product = pipeline.get("knowledge_product") or {}
+        strategy = str(pipeline["rag_strategy"])
+        reject_image_vision(strategy)
+
+        # Pipeline values are the defaults. Explicitly supplied request fields stay as
+        # run-level overrides, which lets a caller normalise retrieval depth or the
+        # reranker across strategies without editing every pipeline record.
+        updates["rag_strategy"] = strategy
+        updates["collection"] = stores.qdrant_collection
+        updates["opensearch_index"] = stores.opensearch_index
+        updates["pg_schema"] = stores.pg_schema
+        updates["pg_table"] = stores.pg_table
+        if body.config.retrieval_mode is None:
+            updates["retrieval_mode"] = _retrieval_mode_for_pipeline(strategy, stores)
+        if body.config.retrieve_limit is None:
+            updates["retrieve_limit"] = (
+                pipeline.get("retrieve_limit")
+                if pipeline.get("retrieve_limit") is not None
+                else settings.retrieve_limit
+            )
+        if body.config.rerank_enabled is None:
+            updates["rerank_enabled"] = (
+                pipeline.get("rerank_enabled")
+                if pipeline.get("rerank_enabled") is not None
+                else settings.reranker_enabled
+            )
+        if body.config.rerank_model is None:
+            updates["rerank_model"] = pipeline.get("rerank_model") or settings.reranker_model
+        if body.config.top_k is None:
+            updates["top_k"] = (
+                pipeline.get("rerank_top_k")
+                if pipeline.get("rerank_top_k") is not None
+                else settings.rerank_top_k
+            )
+        # The embedding model belongs to the Knowledge Product's indexed vectors, not
+        # to the pipeline's display copy; use what a live assistant turn uses.
+        updates["embedding_model"] = (
+            product.get("text_embedding_model")
+            or pipeline.get("embedding_model")
+            or settings.embedding_model
+        )
+        updates["sparse_embedding_model"] = (
+            pipeline.get("sparse_embedding_model")
+            or body.config.sparse_embedding_model
+        )
         memory = pipeline.get("_session_memory")
         if memory:
             updates["session_memory_prefix"], updates["session_memory_ttl_s"] = memory
-        # A pipeline that pins its encoder must be measured with it: the Knowledge
-        # Product's vectors were written by that model, not by the deployment default.
-        if pipeline.get("embedding_model"):
-            updates["embedding_model"] = pipeline["embedding_model"]
-        if pipeline.get("sparse_embedding_model"):
-            updates["sparse_embedding_model"] = pipeline["sparse_embedding_model"]
         # The active prompt version is part of the pipeline a live turn uses, so an
         # evaluation run applies the same system prompt rather than the built-in fallback.
-        prompt = _resolved_prompt_for(settings, pipeline)
+        # A request-level prompt_template_id is an explicit override (for example, using
+        # one template for every strategy in a comparison).
+        prompt = _resolved_prompt_for(settings, pipeline, body.config.prompt_template_id)
         if prompt:
             updates["prompt_template_id"] = str(prompt.template_id)
             updates["prompt_template_name"] = prompt.name
@@ -790,13 +889,41 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
     )
     updates["judge_same_as_generator"] = judge_model == updates["generation_model"]
 
-    config = body.config.model_copy(update=updates)
-
     with session_factory() as db:
         repo = EvaluationRepository(db)
         dataset = repo.get_dataset(body.dataset_id)
         if not dataset:
             raise HTTPException(status_code=404, detail="Dataset not found")
+        updates["primary_dataset_name"] = dataset.name
+        dataset_scopes = {
+            str(dataset.id): repo.dataset_profile_type(dataset.id) or "primary"
+        }
+        paired_id = body.config.paired_dataset_id
+        if paired_id:
+            if paired_id == dataset.id:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "code": "PAIRED_DATASET_SAME",
+                        "message": "The paired dataset must be different from the primary dataset.",
+                    },
+                )
+            paired = repo.get_dataset(paired_id)
+            if not paired:
+                raise HTTPException(status_code=404, detail="Paired dataset not found")
+            if paired.kind != dataset.kind:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "code": "DATASET_KIND_MISMATCH",
+                        "message": "A paired run needs two datasets of the same kind.",
+                    },
+                )
+            updates["paired_dataset_id"] = str(paired.id)
+            updates["paired_dataset_name"] = paired.name
+            dataset_scopes[str(paired.id)] = repo.dataset_profile_type(paired.id) or "companion"
+        updates["dataset_scopes"] = dataset_scopes
+        config = body.config.model_copy(update=updates)
         run = repo.create_run(body.dataset_id, config.model_dump())
         db.commit()
         run_id = run.id

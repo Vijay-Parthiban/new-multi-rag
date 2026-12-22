@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from statistics import mean, stdev
 from types import SimpleNamespace
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from rag_db.models.evaluation import (
@@ -161,10 +162,17 @@ class EvaluationRepository:
             self._session.delete(dataset)
             self._session.flush()
 
+    def _run_matches_dataset(self, dataset_id: uuid.UUID):
+        """Primary dataset match, or a paired run that also scored this dataset."""
+        return or_(
+            EvaluationRun.dataset_id == dataset_id,
+            EvaluationRun.config["paired_dataset_id"].as_string() == str(dataset_id),
+        )
+
     def count_runs_for_dataset(self, dataset_id: uuid.UUID) -> int:
         return (
             self._session.query(EvaluationRun)
-            .filter(EvaluationRun.dataset_id == dataset_id)
+            .filter(self._run_matches_dataset(dataset_id))
             .count()
         )
 
@@ -177,12 +185,71 @@ class EvaluationRepository:
     ) -> list[EvaluationRun]:
         return (
             self._session.query(EvaluationRun)
-            .filter(EvaluationRun.dataset_id == dataset_id)
+            .filter(self._run_matches_dataset(dataset_id))
             .order_by(EvaluationRun.created_at.desc())
             .offset(max(0, skip))
             .limit(limit)
             .all()
         )
+
+    def _run_matches_pipeline(self, pipeline_slug: str):
+        """Runs created for one pipeline configuration, across all datasets."""
+        return EvaluationRun.config["pipeline_slug"].as_string() == pipeline_slug
+
+    def count_runs_for_pipeline(self, pipeline_slug: str) -> int:
+        return (
+            self._session.query(EvaluationRun)
+            .filter(self._run_matches_pipeline(pipeline_slug))
+            .count()
+        )
+
+    def list_runs_for_pipeline(
+        self,
+        pipeline_slug: str,
+        *,
+        skip: int = 0,
+        limit: int = 20,
+    ) -> list[EvaluationRun]:
+        return (
+            self._session.query(EvaluationRun)
+            .filter(self._run_matches_pipeline(pipeline_slug))
+            .order_by(EvaluationRun.created_at.desc())
+            .offset(max(0, skip))
+            .limit(limit)
+            .all()
+        )
+
+    def run_dataset_ids(self, run: EvaluationRun) -> list[uuid.UUID]:
+        """The primary dataset plus an optional paired dataset in the same run."""
+        ids = [run.dataset_id]
+        paired = (run.config or {}).get("paired_dataset_id")
+        if paired:
+            try:
+                paired_id = uuid.UUID(str(paired))
+            except (TypeError, ValueError):
+                paired_id = None
+            if paired_id and paired_id not in ids:
+                ids.append(paired_id)
+        return ids
+
+    def dataset_profile_type(self, dataset_id: uuid.UUID) -> str | None:
+        """`core` or `strategy` when the dataset belongs to a versioned profile."""
+        from rag_db.models.synthetic_dataset import (
+            SyntheticDatasetProfile,
+            SyntheticDatasetVersion,
+        )
+
+        row = (
+            self._session.query(SyntheticDatasetProfile.profile_type)
+            .join(
+                SyntheticDatasetVersion,
+                SyntheticDatasetVersion.profile_id == SyntheticDatasetProfile.id,
+            )
+            .join(GoldenDataset, GoldenDataset.version_id == SyntheticDatasetVersion.id)
+            .filter(GoldenDataset.id == dataset_id)
+            .first()
+        )
+        return str(row[0]) if row and row[0] else None
 
     def list_run_items(self, run_id: uuid.UUID) -> list[EvaluationRunItem]:
         return (
@@ -328,12 +395,15 @@ class EvaluationRepository:
         if not run:
             return {"items_total": 0, "items_completed": 0, "items_failed": 0}
 
-        items_total = self.count_dataset_items(run.dataset_id)
-        # A sampled run scores fewer rows than the set holds. The set's size is not the
-        # denominator: the page would read 3/7 on a run of three rows.
         sample = (run.config or {}).get("sample_size")
-        if sample:
-            items_total = min(items_total, int(sample))
+        items_total = 0
+        for dataset_id in self.run_dataset_ids(run):
+            count = self.count_dataset_items(dataset_id)
+            # A sampled run scores fewer rows than the set holds. In a paired run the
+            # sample applies to each profile, so each dataset contributes its own total.
+            if sample:
+                count = min(count, int(sample))
+            items_total += count
         rows = (
             self._session.query(EvaluationRunItem.status)
             .filter(EvaluationRunItem.run_id == run_id)
@@ -403,6 +473,7 @@ class EvaluationRepository:
                 "reranker": {},
                 "generation": {},
                 "categories": {},
+                "scopes": {},
                 "item_count": 0,
                 "judge_failures": 0,
                 "judge_error_rate": None,
@@ -486,10 +557,67 @@ class EvaluationRepository:
             block["item_count"] = len(subset)
             categories[category] = block
 
+        # A paired run scores the Core profile and a strategy profile together. Keep the
+        # two cohorts separately readable instead of blending them into one mean.
+        scopes: dict[str, dict] = {}
+        if (run.config or {}).get("paired_dataset_id"):
+            item_ids = [i.dataset_item_id for i in items]
+            dataset_of = dict(
+                self._session.query(GoldenDatasetItem.id, GoldenDatasetItem.dataset_id)
+                .filter(GoldenDatasetItem.id.in_(item_ids))
+                .all()
+            )
+            config_scopes = (run.config or {}).get("dataset_scopes") or {}
+            primary_dataset = str((run.config or {}).get("dataset_id") or run.dataset_id)
+
+            def scope_of(item: EvaluationRunItem) -> str:
+                dataset_id = dataset_of.get(item.dataset_item_id)
+                explicit = config_scopes.get(str(dataset_id)) if dataset_id else None
+                if explicit:
+                    return str(explicit)
+                if dataset_id and str(dataset_id) == primary_dataset:
+                    return "strategy"
+                return "core"
+
+            for scope in sorted({scope_of(item) for item in items}):
+                subset = [item for item in items if scope_of(item) == scope]
+                block: dict[str, dict] = {"retrieval": {}, "reranker": {}, "generation": {}}
+                block_coverage: dict[str, dict[str, int]] = {
+                    "retrieval": {},
+                    "reranker": {},
+                    "generation": {},
+                }
+                for stage, attr in stage_blocks.items():
+                    keys: set[str] = set()
+                    for item in subset:
+                        keys.update(
+                            k for k, v in (getattr(item, attr) or {}).items()
+                            if isinstance(v, (int, float))
+                        )
+                    for key in keys:
+                        values = [
+                            float((getattr(item, attr) or {}).get(key))
+                            for item in subset
+                            if isinstance((getattr(item, attr) or {}).get(key), (int, float))
+                        ]
+                        if values:
+                            block[stage].update(_mean_coverage_percentiles(values, key))
+                            block_coverage[stage][key] = len(values)
+                    skipped_union: dict[str, str] = {}
+                    for item in subset:
+                        for key, reason in ((getattr(item, attr) or {}).get("skipped") or {}).items():
+                            skipped_union.setdefault(key, reason)
+                    if skipped_union:
+                        block[stage]["skipped"] = skipped_union
+                block["coverage"] = block_coverage
+                block["item_count"] = len(subset)
+                scopes[scope] = block
+
         return {
             **grouped,
             "coverage": coverage,
             "categories": categories,
+            "scopes": scopes,
             "item_count": len(items),
             **judge_health(items, coverage),
             "config": (run.config if run else {}) or {},

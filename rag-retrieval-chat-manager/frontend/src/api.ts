@@ -1226,6 +1226,8 @@ export interface SyntheticKindConfig {
   };
 }
 
+export type DatasetProfileType = "core" | "strategy";
+
 export interface SyntheticProfile {
   id: string;
   name: string;
@@ -1236,12 +1238,36 @@ export interface SyntheticProfile {
   /** Resolved from the Knowledge Product when the profile is created. */
   fabric_profile_id: string | null;
   fabric_profile_name: string | null;
+  /** Core is the shared benchmark; strategy is linked to one pipeline of this product. */
+  profile_type?: DatasetProfileType;
   /** The pipeline the Dataset Validator reads conversations from. NULL means unlinked. */
   pipeline_slug?: string | null;
   pipeline_name?: string | null;
+  pipeline_strategy?: string | null;
   version_count: number;
   created_at: string | null;
   updated_at: string | null;
+}
+
+export interface StrategyPreset {
+  strategy: string;
+  label: string;
+  description: string;
+  capability: string;
+  evolutions: string[];
+  num_evolutions: number;
+  styling: {
+    task?: string;
+    scenario?: string;
+    input_format?: string;
+    expected_output_format?: string;
+  };
+  conversational_styling: {
+    scenario_context?: string;
+    conversational_task?: string;
+    participant_roles?: string;
+  };
+  refusal_ratio: number;
 }
 
 export interface SyntheticVersionDataset {
@@ -1326,12 +1352,18 @@ export async function createSyntheticProfile(body: {
   name: string;
   description?: string | null;
   knowledge_product_id: string;
+  profile_type?: DatasetProfileType;
+  pipeline_slug?: string | null;
 }): Promise<SyntheticProfile> {
   return ragFetch<SyntheticProfile>("/api/synthetic-datasets/profiles", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+}
+
+export async function getSyntheticStrategyPresets(): Promise<StrategyPreset[]> {
+  return ragFetch<StrategyPreset[]>("/api/synthetic-datasets/strategy-presets");
 }
 
 export async function updateSyntheticProfile(
@@ -1462,6 +1494,8 @@ export async function createUploadedProfile(body: {
   name: string;
   description?: string | null;
   knowledge_product_id: string;
+  profile_type?: DatasetProfileType;
+  pipeline_slug?: string | null;
 }): Promise<UploadedProfile> {
   return ragFetch<UploadedProfile>("/api/uploaded-datasets/profiles", {
     method: "POST",
@@ -1712,9 +1746,23 @@ export async function listDatasetRuns(
   );
 }
 
+/** Every evaluation run made on one pipeline configuration, across its datasets. */
+export async function listPipelineRuns(
+  pipelineSlug: string,
+  opts: { skip?: number; limit?: number } = {},
+): Promise<DatasetRunsResponse> {
+  const skip = opts.skip ?? 0;
+  const limit = opts.limit ?? 10;
+  return ragFetch<DatasetRunsResponse>(
+    `/evaluate/pipelines/${encodeURIComponent(pipelineSlug)}/runs?skip=${skip}&limit=${limit}`,
+  );
+}
+
 export interface EvalRunItemRow {
   item_id: string;
   dataset_item_id: string;
+  dataset_id?: string | null;
+  benchmark_scope?: string | null;
   status: string;
   question: string | null;
   expected_sources: Array<string | { name: string; page?: number }>;
@@ -1740,10 +1788,10 @@ export async function listEvaluationRunItems(runId: string): Promise<EvalRunItem
 }
 
 /**
- * The retrieval settings an evaluation run uses.
+ * Deployment fallback retrieval settings shown beside a selected pipeline.
  *
- * Deployment values, not run options: a run measures the selected pipeline, so the
- * page shows these and offers no control over them.
+ * A run resolves the selected pipeline's own settings server-side; the page can
+ * send explicit fair-comparison overrides for retrieval depth, reranker and prompt.
  */
 export interface EvalPipelineDefaults {
   retrieval_mode: string;
@@ -1793,6 +1841,10 @@ export async function createEvaluationRun(
      * namespace from it, so a multi-turn run uses the same memory a live turn would.
      */
     pipeline_slug?: string | null;
+    /** Optional run-level prompt override; omit to use the pipeline's active template. */
+    prompt_template_id?: string | null;
+    /** Optional second dataset scored in the same run (Core + strategy profile pair). */
+    paired_dataset_id?: string | null;
   }
 ): Promise<{ run_id: string; status: string }> {
   return ragFetch<{ run_id: string; status: string }>("/evaluate/runs", {

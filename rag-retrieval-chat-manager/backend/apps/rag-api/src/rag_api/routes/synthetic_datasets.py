@@ -25,6 +25,7 @@ from eval_core.synthesis_constants import (
     KIND_WORD,
     RAG_SAFE_EVOLUTIONS,
 )
+from eval_core.synthesis_strategy import list_presets
 from fastapi import APIRouter, Body, HTTPException, Request
 from pydantic import BaseModel, Field
 
@@ -51,9 +52,13 @@ class ProfileRead(BaseModel):
     qdrant_collection: str
     fabric_profile_id: uuid.UUID | None = None
     fabric_profile_name: str | None = None
+    # "core" is the one shared benchmark for the Knowledge Product; "strategy" is linked
+    # to one pipeline and generated for that pipeline's RAG strategy.
+    profile_type: str = "core"
     # The pipeline the Dataset Validator reads conversations from. NULL means unlinked.
     pipeline_slug: str | None = None
     pipeline_name: str | None = None
+    pipeline_strategy: str | None = None
     version_count: int = 0
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -118,11 +123,28 @@ class ProfileCreate(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     description: str | None = None
     knowledge_product_id: str = Field(min_length=1)
+    profile_type: Literal["core", "strategy"] = "core"
+    # Required for a strategy profile; rejected for a Core profile.
+    pipeline_slug: str | None = None
 
 
 class ProfileUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     description: str | None = None
+    profile_type: Literal["core", "strategy"] | None = None
+    pipeline_slug: str | None = None
+
+
+class StrategyPresetRead(BaseModel):
+    strategy: str
+    label: str
+    description: str
+    capability: str
+    evolutions: list[str]
+    num_evolutions: int
+    styling: dict[str, str]
+    conversational_styling: dict[str, str]
+    refusal_ratio: float
 
 
 class FiltrationConfigBody(BaseModel):
@@ -227,6 +249,71 @@ async def _knowledge_product(settings: Settings, product_id: str) -> dict:
     return response.json()
 
 
+async def _pipeline_snapshot(
+    settings: Settings, slug: str
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """`(pipeline_name, knowledge_product_id, knowledge_product_name, rag_strategy)`."""
+    base = settings.ingestion_service_url.rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=_INGESTION_TIMEOUT_S) as client:
+            response = await client.get(
+                f"{base}/api/pipelines/by-slug/{slug}", headers=_headers(settings)
+            )
+    except httpx.RequestError as exc:
+        raise _error(
+            503,
+            "INGESTION_SERVICE_UNAVAILABLE",
+            f"Cannot reach the ingestion service: {exc}",
+        ) from exc
+
+    if response.status_code == 404:
+        raise _error(422, "PIPELINE_NOT_FOUND", f"No pipeline has the slug '{slug}'.")
+    if response.status_code != 200:
+        raise _error(422, "INGESTION_SERVICE_ERROR", response.text[:500])
+
+    pipeline = response.json()
+    product = pipeline.get("knowledge_product") or {}
+    return (
+        pipeline.get("name"),
+        product.get("id") or pipeline.get("knowledge_product_id"),
+        product.get("name"),
+        pipeline.get("rag_strategy"),
+    )
+
+
+async def _resolve_profile_pipeline(
+    settings: Settings,
+    *,
+    profile_type: str,
+    pipeline_slug: str | None,
+    knowledge_product_id: str,
+) -> tuple[str | None, str | None, str | None]:
+    """Validate the Core/Strategy link and return `(slug, name, strategy)`."""
+    slug = (pipeline_slug or "").strip() or None
+    if profile_type == "core":
+        if slug:
+            raise _error(
+                422,
+                "CORE_PROFILE_HAS_PIPELINE",
+                "A Core profile is shared across pipelines and cannot be linked to one.",
+            )
+        return None, None, None
+    if not slug:
+        raise _error(
+            422,
+            "PIPELINE_REQUIRED",
+            "Choose an existing pipeline for a strategy-specific profile.",
+        )
+    pipeline_name, product_id, _product_name, strategy = await _pipeline_snapshot(settings, slug)
+    if product_id != knowledge_product_id:
+        raise _error(
+            422,
+            "PIPELINE_KNOWLEDGE_PRODUCT_MISMATCH",
+            "That pipeline belongs to a different Knowledge Product.",
+        )
+    return slug, pipeline_name, strategy
+
+
 def _vector_collection(product: dict) -> tuple[str, str]:
     """`(collection_name, product_name)` from the product's enabled Qdrant destination."""
     for destination in product.get("destinations") or []:
@@ -298,8 +385,10 @@ def _profile_to_read(repo, profile) -> ProfileRead:
         qdrant_collection=profile.qdrant_collection,
         fabric_profile_id=profile.fabric_profile_id,
         fabric_profile_name=fabric.name if fabric else None,
+        profile_type=getattr(profile, "profile_type", None) or "core",
         pipeline_slug=profile.pipeline_slug,
         pipeline_name=profile.pipeline_name,
+        pipeline_strategy=getattr(profile, "pipeline_strategy", None),
         version_count=repo.count_versions(profile.id),
         created_at=profile.created_at,
         updated_at=profile.updated_at,
@@ -345,6 +434,16 @@ def _version_to_read(repo, version) -> VersionRead:
             for dataset in datasets
         ],
     )
+
+
+def _with_profile_preset(profile, kind: str, config: dict[str, Any]) -> dict[str, Any]:
+    """Fill strategy-profile generation defaults at the API boundary too."""
+    if (getattr(profile, "profile_type", None) or "core") != "strategy":
+        return config
+    from eval_core.synthesis_strategy import merge_preset_into_config, preset_for_profile
+
+    preset = preset_for_profile("strategy", getattr(profile, "pipeline_strategy", None))
+    return merge_preset_into_config(config, preset)
 
 
 def _validate_kind_config(kind: str, config: KindConfig) -> None:
@@ -451,6 +550,12 @@ def _dataset_of(repo, version_id: uuid.UUID, kind: str):
 # ── Profiles ───────────────────────────────────────────────────────────────
 
 
+@router.get("/strategy-presets", response_model=list[StrategyPresetRead])
+def list_strategy_presets() -> list[StrategyPresetRead]:
+    """Generation presets the Synthetic Datasets page prefills for each profile type."""
+    return [StrategyPresetRead(**preset) for preset in list_presets()]
+
+
 @router.get("/profiles", response_model=list[ProfileRead])
 async def list_profiles(request: Request) -> list[ProfileRead]:
     from rag_db.repositories.synthetic_dataset_repository import SyntheticDatasetRepository
@@ -476,7 +581,21 @@ async def create_profile(request: Request, body: ProfileCreate) -> ProfileRead:
             raise _error(
                 409, "PROFILE_NAME_TAKEN", f"A synthetic profile named '{name}' already exists."
             )
+        if body.profile_type == "core" and repo.get_core_profile(
+            body.knowledge_product_id, "synthetic"
+        ):
+            raise _error(
+                409,
+                "CORE_PROFILE_EXISTS",
+                "This Knowledge Product already has a Core synthetic profile.",
+            )
 
+    slug, pipeline_name, pipeline_strategy = await _resolve_profile_pipeline(
+        settings,
+        profile_type=body.profile_type,
+        pipeline_slug=body.pipeline_slug,
+        knowledge_product_id=body.knowledge_product_id,
+    )
     product = await _knowledge_product(settings, body.knowledge_product_id)
     collection, product_name = _vector_collection(product)
 
@@ -485,6 +604,14 @@ async def create_profile(request: Request, body: ProfileCreate) -> ProfileRead:
         if repo.get_profile_by_name(name, "synthetic"):
             raise _error(
                 409, "PROFILE_NAME_TAKEN", f"A synthetic profile named '{name}' already exists."
+            )
+        if body.profile_type == "core" and repo.get_core_profile(
+            body.knowledge_product_id, "synthetic"
+        ):
+            raise _error(
+                409,
+                "CORE_PROFILE_EXISTS",
+                "This Knowledge Product already has a Core synthetic profile.",
             )
         # The profile is created with a name and a description only, so the Dataset Fabric
         # profile of the product is resolved here, once, instead of on every version.
@@ -496,6 +623,10 @@ async def create_profile(request: Request, body: ProfileCreate) -> ProfileRead:
             knowledge_product_name=product_name or None,
             qdrant_collection=collection,
             source="synthetic",
+            profile_type=body.profile_type,
+            pipeline_slug=slug,
+            pipeline_name=pipeline_name,
+            pipeline_strategy=pipeline_strategy,
             fabric_profile_id=fabric.id if fabric else None,
         )
         db.commit()
@@ -532,7 +663,7 @@ async def update_profile(
             raise HTTPException(status_code=404, detail="Synthetic profile not found.")
         if body.name is not None:
             name = body.name.strip()
-            other = repo.get_profile_by_name(name) if name else None
+            other = repo.get_profile_by_name(name, "synthetic") if name else None
             if not name or (other and other.id != profile.id):
                 raise _error(
                     409, "PROFILE_NAME_TAKEN", f"A synthetic profile named '{name}' already exists."
@@ -540,6 +671,33 @@ async def update_profile(
             profile.name = name
         if body.description is not None:
             profile.description = body.description.strip() or None
+        if body.profile_type is not None or body.pipeline_slug is not None:
+            target_type = body.profile_type or getattr(profile, "profile_type", None) or "core"
+            target_slug = (
+                body.pipeline_slug
+                if body.pipeline_slug is not None
+                else (profile.pipeline_slug if target_type == "strategy" else None)
+            )
+            slug, pipeline_name, pipeline_strategy = await _resolve_profile_pipeline(
+                settings,
+                profile_type=target_type,
+                pipeline_slug=target_slug,
+                knowledge_product_id=profile.knowledge_product_id,
+            )
+            if target_type == "core":
+                existing_core = repo.get_core_profile(
+                    profile.knowledge_product_id, "synthetic"
+                )
+                if existing_core and existing_core.id != profile.id:
+                    raise _error(
+                        409,
+                        "CORE_PROFILE_EXISTS",
+                        "This Knowledge Product already has a Core synthetic profile.",
+                    )
+            profile.profile_type = target_type
+            profile.pipeline_slug = slug
+            profile.pipeline_name = pipeline_name
+            profile.pipeline_strategy = pipeline_strategy
         db.commit()
         return _profile_to_read(repo, profile)
 
@@ -590,6 +748,12 @@ async def create_version(
         ):
             raise _error(409, "VERSION_NO_TAKEN", f"Version {body.version_no} already exists.")
 
+        config = {
+            KIND_CONFIG_KEY[kind]: _with_profile_preset(
+                profile, kind, dict(config.get(KIND_CONFIG_KEY[kind]) or {})
+            )
+            for kind in kinds
+        } | {key: value for key, value in config.items() if key == "model"}
         version_no = body.version_no or repo.next_version_no(profile_id)
         version = repo.create_version(
             profile_id=profile_id,
@@ -675,7 +839,9 @@ async def add_version_dataset(
             raise HTTPException(status_code=404, detail="Synthetic profile not found.")
 
         config = dict(version.config or {})
-        config[KIND_CONFIG_KEY[body.kind]] = body.config.model_dump(mode="json")
+        config[KIND_CONFIG_KEY[body.kind]] = _with_profile_preset(
+            profile, body.kind, body.config.model_dump(mode="json")
+        )
         _create_dataset_row(
             eval_repo, settings, profile, version, body.kind, config[KIND_CONFIG_KEY[body.kind]]
         )
@@ -708,8 +874,11 @@ async def update_version_dataset(
         if not _dataset_of(repo, version_id, kind):
             raise _error(404, "DATASET_NOT_FOUND", "This version has no such dataset.")
 
+        profile = repo.get_profile(version.profile_id)
         config = dict(version.config or {})
-        config[KIND_CONFIG_KEY[kind]] = body.config.model_dump(mode="json")
+        config[KIND_CONFIG_KEY[kind]] = _with_profile_preset(
+            profile, kind, body.config.model_dump(mode="json")
+        )
         repo.update_version(version_id, config=config)
         db.commit()
         return _version_to_read(repo, repo.get_version(version_id))

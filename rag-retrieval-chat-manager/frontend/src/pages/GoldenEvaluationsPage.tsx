@@ -23,7 +23,7 @@ import {
   getSyntheticProfile,
   getUploadedProfile,
   getLiteLLMModels,
-  listDatasetRuns,
+  listPipelineRuns,
   listUploadedProfiles,
   listSyntheticProfiles,
   listEvaluationRunItems,
@@ -55,8 +55,9 @@ const KIND_LABEL: Record<DatasetKind, string> = {
   multi_turn: "Multi-turn evaluation",
 };
 
-/** A rank correlation or a timing is not a quality score, so it stays out of the mean. */
-const NON_QUALITY = /(_ms$|kendall_tau|mrr_delta|mrr_before)/;
+/** A rank correlation, timing, or strategy-rate diagnostic is not a quality score. */
+const NON_QUALITY =
+  /(_ms$|kendall_tau|mrr_delta|mrr_before|abstention_rate|grader_keep_rate|grader_reject_rate|grounding_rate|revision_rate)/;
 const isQualityKey = (key: string) => !NON_QUALITY.test(key.replace(/^mean_/, ""));
 
 /** The shape of a run's stored aggregate. */
@@ -76,6 +77,15 @@ type Agg = {
       item_count?: number;
     }
   >;
+  scopes?: Record<
+    string,
+    {
+      retrieval?: Record<string, number>;
+      reranker?: Record<string, number>;
+      generation?: Record<string, number>;
+      item_count?: number;
+    }
+  >;
 };
 
 /** A profile the Dataset Validator linked to a pipeline, with its active version's files. */
@@ -84,8 +94,15 @@ type OfflineProfile = {
   name: string;
   description: string | null;
   source: "synthetic" | "manual";
+  profileType: "core" | "strategy";
+  pipelineSlug: string | null;
+  pipelineName: string | null;
+  pipelineStrategy: string | null;
+  versionNo: number | null;
   datasets: DatasetProfileFile[];
 };
+
+type ProfileSource = "synthetic" | "manual";
 
 const MEMORY_BLOCK_MESSAGE =
   "This dataset holds multi-turn conversations, and the selected pipeline has no session memory. Enable a Redis destination on its Knowledge Product, or pick a single-turn dataset.";
@@ -570,6 +587,17 @@ function pipelineStores(pipeline: PipelineRecord | null): PipelineStores {
   };
 }
 
+/** The retrieval label that matches a knowledge-product strategy. */
+function retrievalModeForPipeline(pipeline: PipelineRecord, stores: PipelineStores): string {
+  if (pipeline.rag_strategy === "lexical") return "sparse";
+  if (["hybrid", "self_rag", "corrective"].includes(pipeline.rag_strategy)) {
+    if (stores.collection && stores.opensearch) return "hybrid";
+    if (stores.opensearch) return "sparse";
+    return "dense";
+  }
+  return "dense";
+}
+
 /**
  * The pipeline under test, stated rather than offered.
  *
@@ -638,7 +666,7 @@ function PipelineSummary({
       // a gap only where the record has none to give, which is what a pipeline written
       // before those columns existed looks like.
       "Retrieval",
-      `${defaults?.retrieval_mode ?? "dense"} · ${
+      `${retrievalModeForPipeline(pipeline, stores)} · ${
         pipeline.retrieve_limit ?? defaults?.retrieve_limit ?? "—"
       } chunks read · ${
         pipeline.rerank_enabled ?? defaults?.rerank_enabled ?? true
@@ -694,6 +722,8 @@ export default function GoldenEvaluationsPage() {
   // They come from both authors: a synthetic profile and a manual profile.
   const [profiles, setProfiles] = useState<OfflineProfile[]>([]);
   const [profileId, setProfileId] = useState<string | null>(null);
+  const [coreProfileId, setCoreProfileId] = useState<string | null>(null);
+  const [profileSource, setProfileSource] = useState<ProfileSource>("synthetic");
   const [kind, setKind] = useState<DatasetKind>("single_turn");
   const [pipelines, setPipelines] = useState<PipelineRecord[]>([]);
   const [pipelineId, setPipelineId] = useState("");
@@ -710,6 +740,10 @@ export default function GoldenEvaluationsPage() {
   const [baselineId, setBaselineId] = useState("");
   const [baselineAgg, setBaselineAgg] = useState<Agg | null>(null);
   const [sampleSeed, setSampleSeed] = useState("");
+  const [retrieveLimitOverride, setRetrieveLimitOverride] = useState("");
+  const [rerankOverride, setRerankOverride] = useState("");
+  const [topKOverride, setTopKOverride] = useState("");
+  const [promptTemplateOverride, setPromptTemplateOverride] = useState("");
   const [deepJudge, setDeepJudge] = useState(false);
   const [comparison, setComparison] = useState<RunComparisonResponse | null>(null);
 
@@ -739,11 +773,28 @@ export default function GoldenEvaluationsPage() {
   // What the chosen dataset can score. Fetched when the dataset changes, so a row that
   // cannot score a stage is visible before the run spends minutes on it.
   const [coverage, setCoverage] = useState<DatasetCoveragePreview | null>(null);
+  const [coreCoverage, setCoreCoverage] = useState<DatasetCoveragePreview | null>(null);
 
   const selectedPipeline = useMemo(
     () => pipelines.find((p) => p.id === pipelineId) || null,
     [pipelines, pipelineId],
   );
+  const activePipelineSlug = selectedPipeline?.slug ?? null;
+  const selectedProductId =
+    selectedPipeline?.knowledge_product?.id ?? selectedPipeline?.knowledge_product_id ?? null;
+  const productTemplates = useMemo(
+    () =>
+      templates.filter(
+        (template) =>
+          !selectedProductId || template.knowledge_product_id === selectedProductId,
+      ),
+    [templates, selectedProductId],
+  );
+
+  useEffect(() => {
+    setPromptTemplateOverride("");
+  }, [selectedProductId]);
+
   const effectiveJudgeModel =
     judgeModel || pipelineDefaults?.judge_model || selectedPipeline?.chat_model || "";
   const judgeSameAsGenerator = Boolean(
@@ -758,6 +809,34 @@ export default function GoldenEvaluationsPage() {
     () => profiles.find((p) => p.id === profileId) ?? null,
     [profiles, profileId],
   );
+  const selectedCoreProfile = useMemo(
+    () => profiles.find((p) => p.id === coreProfileId) ?? null,
+    [profiles, coreProfileId],
+  );
+  const coreProfiles = useMemo(
+    () => profiles.filter((profile) => profile.profileType === "core"),
+    [profiles],
+  );
+  const strategyProfilesForSource = useMemo(
+    () =>
+      profiles.filter(
+        (profile) =>
+          profile.profileType === "strategy" &&
+          profile.source === profileSource &&
+          Boolean(selectedPipeline?.slug) &&
+          profile.pipelineSlug === selectedPipeline?.slug,
+      ),
+    [profiles, profileSource, selectedPipeline?.slug],
+  );
+  const datasetSummary = (profile: OfflineProfile): string => {
+    const single = profile.datasets.find((dataset) => dataset.kind === "single_turn");
+    const multi = profile.datasets.find((dataset) => dataset.kind === "multi_turn");
+    const parts = [
+      single ? `${single.row_count ?? 0} single` : null,
+      multi ? `${multi.row_count ?? 0} multi` : null,
+    ].filter(Boolean);
+    return parts.length > 0 ? parts.join(" · ") : "No active datasets";
+  };
 
   // The newest upload of each kind. The API returns them newest first, so the first match
   // is the dataset a run uses.
@@ -768,33 +847,52 @@ export default function GoldenEvaluationsPage() {
     }
     return map;
   }, [selectedProfile]);
+  const coreDatasetsByKind = useMemo(() => {
+    const map: Record<DatasetKind, DatasetProfileFile[]> = { single_turn: [], multi_turn: [] };
+    for (const file of selectedCoreProfile?.datasets ?? []) {
+      (map[file.kind] ?? map.single_turn).push(file);
+    }
+    return map;
+  }, [selectedCoreProfile]);
 
   const chosenDataset = datasetsByKind[kind][0] ?? null;
   const selectedDatasetId = chosenDataset?.dataset_id ?? null;
   const selectedDatasetCount = chosenDataset?.row_count ?? 0;
+  const chosenCoreDataset = coreDatasetsByKind[kind][0] ?? null;
+  const selectedCoreDatasetId = chosenCoreDataset?.dataset_id ?? null;
+  const selectedCoreDatasetCount = chosenCoreDataset?.row_count ?? 0;
 
   useEffect(() => {
-    if (!selectedDatasetId) {
-      setCoverage(null);
-      return;
-    }
     let cancelled = false;
-    void getDatasetCoverage(selectedDatasetId)
-      .then((next) => {
-        if (!cancelled) setCoverage(next);
-      })
-      .catch(() => {
-        if (!cancelled) setCoverage(null);
-      });
+    const load = async (
+      id: string | null,
+      setter: (next: DatasetCoveragePreview | null) => void,
+    ) => {
+      if (!id) {
+        setter(null);
+        return;
+      }
+      try {
+        const next = await getDatasetCoverage(id);
+        if (!cancelled) setter(next);
+      } catch {
+        if (!cancelled) setter(null);
+      }
+    };
+    void load(selectedDatasetId, setCoverage);
+    void load(selectedCoreDatasetId, setCoreCoverage);
     return () => {
       cancelled = true;
     };
-  }, [selectedDatasetId]);
+  }, [selectedDatasetId, selectedCoreDatasetId]);
 
-  // The field starts at 3 for every profile and keeps whatever the user types. A set
-  // smaller than the request is scored whole; the copy and the button say how many rows the
-  // run will actually score.
-  const effectiveRows = Math.min(rowsToTest, selectedDatasetCount || rowsToTest);
+  // The field starts at 3 for every profile and keeps whatever the user types. The same
+  // count is sampled from Core and from the strategy profile in one paired run.
+  const effectiveRows = Math.min(
+    rowsToTest,
+    selectedDatasetCount || rowsToTest,
+    selectedCoreDatasetCount || rowsToTest,
+  );
 
   // A multi-turn run drives the pipeline's session memory, so the page has to know whether
   // the selected pipeline has one. Only an assistant pipeline can: the memory lives on its
@@ -827,41 +925,76 @@ export default function GoldenEvaluationsPage() {
     };
   }, [selectedPipeline]);
 
-  // The two reasons a run is refused, each computed before the button is pressed.
+  // The reasons a run is refused, each computed before the button is pressed.
   const strategy = selectedPipeline?.rag_strategy ?? "";
   const strategyBlocked = Boolean(selectedPipeline) && !EVALUABLE_STRATEGIES.includes(strategy);
   const datasetBlocked = kind === "multi_turn" && memoryEnabled === false;
+  const pairBlocked =
+    Boolean(selectedPipeline) &&
+    (!selectedCoreProfile ||
+      !selectedDatasetId ||
+      !selectedCoreDatasetId ||
+      selectedDatasetCount === 0 ||
+      selectedCoreDatasetCount === 0);
   const blockMessage = strategyBlocked
     ? strategy === VISION_STRATEGY
       ? VISION_BLOCK_MESSAGE
       : `This page cannot evaluate the '${strategy}' strategy. Pick a vector, keyword, hybrid, self-reflective or corrective pipeline.`
     : datasetBlocked
       ? MEMORY_BLOCK_MESSAGE
-      : null;
+      : selectedPipeline && !selectedCoreProfile
+        ? "No Core profile exists for this Knowledge Product. Create one on Synthetic Datasets or Uploaded Datasets first."
+        : selectedPipeline && !selectedProfile
+          ? "Select a strategy profile linked to this pipeline; every run evaluates Core and strategy profiles together."
+          : pairBlocked
+            ? "Both the Core profile and the strategy profile need an active dataset of the chosen kind."
+            : null;
 
-  const loadProfiles = useCallback(async (slug: string | null) => {
-    if (!slug) {
+  const loadProfiles = useCallback(async (pipeline: PipelineRecord | null, source: ProfileSource) => {
+    const slug = pipeline?.slug ?? null;
+    // Evaluation datasets belong to the Knowledge Product, not to one strategy
+    // pipeline. Every strategy over the same product can score the same rows.
+    const productId = pipeline?.is_assistant
+      ? pipeline?.knowledge_product?.id ?? pipeline?.knowledge_product_id ?? null
+      : null;
+    if (!slug && !productId) {
       setProfiles([]);
       setProfileId(null);
+      setCoreProfileId(null);
       return;
     }
     const [synthetic, manual] = await Promise.all([listSyntheticProfiles(), listUploadedProfiles()]);
+    const matches = (profile: {
+      knowledge_product_id?: string | null;
+      pipeline_slug?: string | null;
+    }) =>
+      productId
+        ? profile.knowledge_product_id === productId
+        : profile.pipeline_slug === slug;
     const linked = [
       ...synthetic
-        .filter((profile) => profile.pipeline_slug === slug)
+        .filter(matches)
         .map((profile) => ({
           id: profile.id,
           name: profile.name,
           description: profile.description,
           source: "synthetic" as const,
+          profileType: profile.profile_type ?? ("core" as const),
+          pipelineSlug: profile.pipeline_slug ?? null,
+          pipelineName: profile.pipeline_name ?? null,
+          pipelineStrategy: profile.pipeline_strategy ?? null,
         })),
       ...manual
-        .filter((profile) => profile.pipeline_slug === slug)
+        .filter(matches)
         .map((profile) => ({
           id: profile.id,
           name: profile.name,
           description: profile.description,
           source: "manual" as const,
+          profileType: profile.profile_type ?? ("core" as const),
+          pipelineSlug: profile.pipeline_slug ?? null,
+          pipelineName: profile.pipeline_name ?? null,
+          pipelineStrategy: profile.pipeline_strategy ?? null,
         })),
     ].sort((a, b) => a.name.localeCompare(b.name));
     const items = await Promise.all(
@@ -873,6 +1006,7 @@ export default function GoldenEvaluationsPage() {
         const active = detail.versions.find((version) => version.is_active) ?? detail.versions[0];
         return {
           ...profile,
+          versionNo: active?.version_no ?? null,
           datasets: (active?.datasets ?? []).map((dataset) => ({
             dataset_id: dataset.id,
             kind: dataset.kind,
@@ -887,15 +1021,50 @@ export default function GoldenEvaluationsPage() {
       }),
     );
     setProfiles(items);
+    const withRows = items.filter((profile) => profile.datasets.length > 0);
+    setCoreProfileId((prev) => {
+      const previous = prev ? items.find((profile) => profile.id === prev) : null;
+      if (previous && previous.profileType === "core") return previous.id;
+      const preferredCore =
+        withRows.find(
+          (profile) => profile.profileType === "core" && profile.source === source,
+        ) ??
+        withRows.find((profile) => profile.profileType === "core") ??
+        items.find((profile) => profile.profileType === "core" && profile.source === source) ??
+        items.find((profile) => profile.profileType === "core");
+      return preferredCore?.id ?? null;
+    });
     setProfileId((prev) => {
-      if (prev && items.some((p) => p.id === prev)) return prev;
-      // A profile with no dataset cannot start a run, so one that holds rows is the default.
-      return (items.find((profile) => profile.datasets.length > 0) ?? items[0])?.id ?? null;
+      const previous = prev ? items.find((profile) => profile.id === prev) : null;
+      const compatible =
+        previous &&
+        previous.profileType === "strategy" &&
+        previous.source === source &&
+        Boolean(slug) &&
+        previous.pipelineSlug === slug;
+      if (compatible && previous) return previous.id;
+      // A paired run needs a strategy profile linked to this pipeline and the chosen source.
+      const preferredStrategy =
+        withRows.find(
+          (profile) =>
+            profile.profileType === "strategy" &&
+            profile.source === source &&
+            Boolean(slug) &&
+            profile.pipelineSlug === slug,
+        ) ??
+        items.find(
+          (profile) =>
+            profile.profileType === "strategy" &&
+            profile.source === source &&
+            Boolean(slug) &&
+            profile.pipelineSlug === slug,
+        );
+      return preferredStrategy?.id ?? null;
     });
   }, []);
 
-  const loadRuns = useCallback(async (datasetId: string, pageIndex: number) => {
-    const res = await listDatasetRuns(datasetId, {
+  const loadRuns = useCallback(async (pipelineSlug: string, pageIndex: number) => {
+    const res = await listPipelineRuns(pipelineSlug, {
       skip: pageIndex * PAGE_SIZE,
       limit: PAGE_SIZE,
     });
@@ -915,13 +1084,13 @@ export default function GoldenEvaluationsPage() {
     }
   }, []);
 
-  // A run reads a profile, and a profile is linked to one pipeline. So the list follows the
-  // selected pipeline, and a profile with no pipeline never appears.
+  // Core profiles are shared by the Knowledge Product; strategy profiles are narrowed
+  // to the selected pipeline and the chosen synthetic/manual source.
   useEffect(() => {
-    void loadProfiles(selectedPipeline?.slug ?? null).catch((err) =>
+    void loadProfiles(selectedPipeline ?? null, profileSource).catch((err) =>
       setError(err instanceof Error ? err.message : "Failed to load dataset profiles"),
     );
-  }, [selectedPipeline?.slug, loadProfiles]);
+  }, [selectedPipeline, profileSource, loadProfiles]);
 
   useEffect(() => {
     void refresh();
@@ -974,28 +1143,42 @@ export default function GoldenEvaluationsPage() {
     };
   }, []);
 
+  // The Runs panel is pipeline-scoped: every run made on the selected pipeline,
+  // regardless of which dataset/profile/kind the run used.
   useEffect(() => {
-    if (!selectedDatasetId) {
-      setRuns([]);
-      setRunsCount(0);
-      setSelectedRun(null);
-      setRunItems([]);
-      return;
-    }
     setSelectedRun(null);
     setRunItems([]);
+    setBaselineId("");
+    setBaselineAgg(null);
+    setComparison(null);
     setPage(0);
-    void loadRuns(selectedDatasetId, 0).catch((err) =>
-      setError(err instanceof Error ? err.message : "Failed to load runs"),
-    );
-  }, [selectedDatasetId, loadRuns]);
+  }, [activePipelineSlug]);
 
   useEffect(() => {
-    if (!selectedDatasetId) return;
-    void loadRuns(selectedDatasetId, page).catch((err) =>
-      setError(err instanceof Error ? err.message : "Failed to load runs"),
-    );
-  }, [page, selectedDatasetId, loadRuns]);
+    if (!activePipelineSlug) {
+      setRuns([]);
+      setRunsCount(0);
+      return;
+    }
+    let cancelled = false;
+    void listPipelineRuns(activePipelineSlug, {
+      skip: page * PAGE_SIZE,
+      limit: PAGE_SIZE,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        setRuns(res.items || []);
+        setRunsCount(res.count || 0);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : "Failed to load runs");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activePipelineSlug, page]);
 
   // The id, not the run object. The tick is what replaces the object, so depending on the
   // object would tear the interval down and rebuild it on every tick, and a slow reply could
@@ -1014,7 +1197,7 @@ export default function GoldenEvaluationsPage() {
       try {
         const updated = await getEvaluationRun(activeRunId);
         setSelectedRun(updated);
-        if (selectedDatasetId) await loadRuns(selectedDatasetId, page);
+        if (activePipelineSlug) await loadRuns(activePipelineSlug, page);
         const items = await listEvaluationRunItems(updated.run_id);
         setRunItems(items);
       } catch {
@@ -1022,7 +1205,7 @@ export default function GoldenEvaluationsPage() {
       }
     }, 2500);
     return () => window.clearInterval(id);
-  }, [activeRunId, selectedDatasetId, page, loadRuns]);
+  }, [activeRunId, activePipelineSlug, page, loadRuns]);
 
   const selectedRunId = selectedRun?.run_id ?? null;
   const selectedRunCompleted = selectedRun?.status === "completed";
@@ -1049,45 +1232,37 @@ export default function GoldenEvaluationsPage() {
 
 
   async function onStartRun() {
-    if (!selectedDatasetId || !selectedPipeline) {
-      setError("Select a dataset and pipeline first");
+    if (!selectedDatasetId || !selectedCoreDatasetId || !selectedPipeline?.slug) {
+      setError("Select a pipeline with both a Core profile and a strategy profile dataset");
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      // The run carries the pipeline's own stores and retrieval settings, so the
-      // evaluation measures that pipeline rather than whatever the service defaults to.
-      // The strategy and the store names travel together: the evaluator reads the
-      // knowledge-product stores only when both are present.
-      //
-      // The pipeline's retrieval settings travel the same way — how many chunks the
-      // search returns, whether a reranker reorders them, and how many survive it. The
-      // route keeps its own deployment fallback for a caller that sends none, which is
-      // what a pipeline record written before those columns existed produces.
-      const stores = pipelineStores(selectedPipeline);
+      const parsedRetrieveLimit =
+        retrieveLimitOverride.trim() === ""
+          ? null
+          : Math.trunc(Number(retrieveLimitOverride));
+      const parsedTopK =
+        topKOverride.trim() === "" ? null : Math.trunc(Number(topKOverride));
+      if (
+        (parsedRetrieveLimit !== null &&
+          (!Number.isFinite(parsedRetrieveLimit) ||
+            parsedRetrieveLimit < 1 ||
+            parsedRetrieveLimit > 50)) ||
+        (parsedTopK !== null &&
+          (!Number.isFinite(parsedTopK) || parsedTopK < 1 || parsedTopK > 50))
+      ) {
+        setError("Retrieval overrides must be between 1 and 50.");
+        return;
+      }
+      // The backend resolves the pipeline's strategy, stores, retrieval settings,
+      // models, prompt and session memory from pipeline_slug. Only explicit
+      // overrides travel here, so a pipeline edited elsewhere cannot leave a stale
+      // copy in this request.
       const created = await createEvaluationRun(selectedDatasetId, {
-        rag_strategy: selectedPipeline.rag_strategy,
-        retrieve_limit: selectedPipeline.retrieve_limit,
-        rerank_enabled: selectedPipeline.rerank_enabled,
-        top_k: selectedPipeline.rerank_top_k,
-        // The reranker the pipeline pinned, when it pinned one. Null leaves the
-        // route to resolve the deployment's model.
-        rerank_model: selectedPipeline.rerank_model,
-        // The pipeline's own chat model. Without it the service default applies, and the
-        // service default is a model the proxy does not serve.
-        generation_model: selectedPipeline.chat_model,
-        // The slug, not the store names: the route resolves the pipeline's session memory
-        // from it, so a multi-turn run drives the memory a live turn would drive. The Redis
-        // namespace never leaves the server.
         pipeline_slug: selectedPipeline.slug,
-        collection: stores.collection,
-        embedding_model: stores.embedding,
-        sparse_embedding_model: stores.sparse,
-        opensearch_index: stores.opensearch,
-        pg_schema: stores.pgSchema,
-        pg_table: stores.pgTable,
-        // A random sample, so a run stays cheap. A fixed seed reproduces the same sample.
+        // The row limit is sampled from both the strategy profile and the Core profile.
         sample_size: rowsToTest,
         seed:
           sampleSeed.trim() === "" || !Number.isFinite(Number(sampleSeed))
@@ -1096,11 +1271,18 @@ export default function GoldenEvaluationsPage() {
         deep_judge_metrics: deepJudge,
         // Empty means the service default judge.
         judge_model: judgeModel || null,
+        // One run scores the strategy profile and the Core profile together.
+        paired_dataset_id: selectedCoreDatasetId,
+        ...(parsedRetrieveLimit !== null ? { retrieve_limit: parsedRetrieveLimit } : {}),
+        ...(parsedTopK !== null ? { top_k: parsedTopK } : {}),
+        ...(rerankOverride ? { rerank_enabled: rerankOverride === "on" } : {}),
+        ...(promptTemplateOverride ? { prompt_template_id: promptTemplateOverride } : {}),
       });
       const run = await getEvaluationRun(created.run_id);
       setSelectedRun(run);
       setRunItems([]);
-      await loadRuns(selectedDatasetId, page);
+      setPage(0);
+      await loadRuns(selectedPipeline.slug, 0);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to start run");
     } finally {
@@ -1126,6 +1308,9 @@ export default function GoldenEvaluationsPage() {
   async function onSelectRun(run: EvalRunResponse) {
     setSelectedRun(run);
     setRunItems([]);
+    setBaselineId("");
+    setBaselineAgg(null);
+    setComparison(null);
     if (run.status === "completed") {
       try {
         const items = await listEvaluationRunItems(run.run_id);
@@ -1141,6 +1326,14 @@ export default function GoldenEvaluationsPage() {
   const agg = (selectedRun?.aggregate_metrics || {}) as Agg;
 
   const categoryEntries = Object.entries(agg.categories || {});
+  const scopeEntries = Object.entries(agg.scopes || {});
+  const selectableBaselines = selectedRun
+    ? runs.filter(
+        (run) =>
+          run.run_id !== selectedRun.run_id &&
+          run.dataset_id === selectedRun.dataset_id,
+      )
+    : [];
 
   return (
     <div className="page">
@@ -1159,7 +1352,12 @@ export default function GoldenEvaluationsPage() {
               // The pipeline list and the profiles both change outside this page, so one
               // click has to reload both or a newly linked profile never appears.
               void refresh();
-              void loadProfiles(selectedPipeline?.slug ?? null);
+              void loadProfiles(selectedPipeline ?? null, profileSource);
+              if (selectedPipeline?.slug) {
+                void loadRuns(selectedPipeline.slug, page).catch((err) =>
+                  setError(err instanceof Error ? err.message : "Failed to load runs"),
+                );
+              }
             }}
             disabled={busy}
           >
@@ -1209,52 +1407,173 @@ export default function GoldenEvaluationsPage() {
         </div>
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem", marginBottom: "1rem" }}>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.2fr) minmax(0, 1fr)", gap: "1rem", marginBottom: "1rem" }}>
         <div className="panel">
           <div className="panel-header" style={{ gap: "0.5rem", flexWrap: "wrap" }}>
             <h3 className="panel-title">Dataset profile</h3>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => navigate("/dataset-validator")}
-            >
-              Link profiles in Dataset Validator
-            </button>
           </div>
-          <div style={{ padding: "1rem", display: "grid", gap: "0.75rem" }}>
-            {profiles.length === 0 ? (
+          <div style={{ padding: "1rem", display: "grid", gap: "1rem" }}>
+            {!selectedPipeline ? (
               <p className="muted" style={{ margin: 0, fontSize: "0.85rem", lineHeight: 1.5 }}>
-                {selectedPipeline?.slug
-                  ? "No dataset profile is linked to this pipeline. Link one in the Dataset Validator first."
-                  : "Select a pipeline to see the dataset profiles linked to it."}
+                Select a pipeline configuration to see its Knowledge Product&apos;s Core profile
+                and the strategy profiles linked to that pipeline.
               </p>
             ) : (
-              <label className="muted" style={{ display: "grid", gap: "0.25rem" }}>
-                Dataset profile
-                <select
-                  className="input"
-                  value={profileId ?? ""}
-                  onChange={(e) => setProfileId(e.target.value)}
-                >
-                  {profiles.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} · {p.source === "synthetic" ? "Synthetic" : "Manual"}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <>
+                <div className="dv-contents">
+                  <h4 className="dv-contents-title">
+                    Core profile ·{" "}
+                    {selectedPipeline.knowledge_product?.name ??
+                      selectedPipeline.knowledge_product_id}
+                  </h4>
+                  {coreProfiles.length === 0 ? (
+                    <p className="muted" style={{ margin: 0, fontSize: "0.78rem", lineHeight: 1.5 }}>
+                      No Core profile exists for this Knowledge Product yet. Create one on
+                      Synthetic Datasets or Uploaded Datasets.
+                    </p>
+                  ) : (
+                    <div className="sd-cards" style={{ marginTop: 0 }}>
+                      {coreProfiles.map((profile) => (
+                        <button
+                          key={profile.id}
+                          type="button"
+                          className="sd-card"
+                          onClick={() => setCoreProfileId(profile.id)}
+                          style={{
+                            textAlign: "left",
+                            borderColor:
+                              selectedCoreProfile?.id === profile.id
+                                ? "var(--accent, #6366f1)"
+                                : undefined,
+                          }}
+                        >
+                          <span className="sd-card-name">{profile.name}</span>
+                          <span className="sd-card-kp">
+                            Core profile ·{" "}
+                            {profile.source === "synthetic" ? "Synthetic" : "Manual"}
+                          </span>
+                          <span className="sd-card-kp">
+                            {profile.description ?? "No description"}
+                          </span>
+                          <span className="sd-card-kp">
+                            Active version {profile.versionNo ? `v${profile.versionNo}` : "—"} ·{" "}
+                            {datasetSummary(profile)}
+                          </span>
+                          <span className="sd-card-foot">
+                            <span className="sd-card-count">
+                              {profile.datasets.length > 0
+                                ? `${profile.datasets.length} dataset${
+                                    profile.datasets.length === 1 ? "" : "s"
+                                  }`
+                                : "No datasets"}
+                            </span>
+                            <span className="sd-card-open">
+                              {selectedCoreProfile?.id === profile.id
+                                ? "Selected"
+                                : "Use core profile"}
+                            </span>
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="dv-contents">
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: "0.75rem",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <h4 className="dv-contents-title">
+                      Profiles linked to {selectedPipeline.name}
+                    </h4>
+                    <div className="dv-source" role="group" aria-label="Profile author">
+                      {(["synthetic", "manual"] as ProfileSource[]).map((option) => (
+                        <button
+                          key={option}
+                          type="button"
+                          className={`dv-source-opt${
+                            profileSource === option ? " dv-source-opt--on" : ""
+                          }`}
+                          aria-pressed={profileSource === option}
+                          onClick={() => setProfileSource(option)}
+                        >
+                          {option === "synthetic" ? "Synthetic profiles" : "Manual profiles"}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  {strategyProfilesForSource.length === 0 ? (
+                    <p className="muted" style={{ margin: 0, fontSize: "0.78rem", lineHeight: 1.5 }}>
+                      No {profileSource} strategy profile is linked to this pipeline for this
+                      Knowledge Product yet.
+                    </p>
+                  ) : (
+                    <div className="sd-cards" style={{ marginTop: 0 }}>
+                      {strategyProfilesForSource.map((profile) => (
+                        <button
+                          key={profile.id}
+                          type="button"
+                          className="sd-card"
+                          onClick={() => setProfileId(profile.id)}
+                          style={{
+                            textAlign: "left",
+                            borderColor:
+                              selectedProfile?.id === profile.id
+                                ? "var(--accent, #6366f1)"
+                                : undefined,
+                          }}
+                        >
+                          <span className="sd-card-name">{profile.name}</span>
+                          <span className="sd-card-kp">
+                            Strategy profile · {selectedPipeline.name}
+                          </span>
+                          <span className="sd-card-kp">
+                            {profile.description ?? "No description"}
+                          </span>
+                          <span className="sd-card-kp">
+                            Active version {profile.versionNo ? `v${profile.versionNo}` : "—"} ·{" "}
+                            {datasetSummary(profile)}
+                          </span>
+                          <span className="sd-card-foot">
+                            <span className="sd-card-count">
+                              {profile.datasets.length > 0
+                                ? `${profile.datasets.length} dataset${
+                                    profile.datasets.length === 1 ? "" : "s"
+                                  }`
+                                : "No datasets"}
+                            </span>
+                            <span className="sd-card-open">
+                              {selectedProfile?.id === profile.id ? "Selected" : "Use profile"}
+                            </span>
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </>
             )}
 
-            {selectedProfile?.description && (
+            {selectedCoreProfile && selectedProfile && (
               <p className="muted" style={{ margin: 0, fontSize: "0.78rem", lineHeight: 1.5 }}>
-                {selectedProfile.description}
+                <strong>Paired run:</strong> Core: {selectedCoreProfile.name} (
+                {selectedCoreDatasetCount || "—"} rows) + Strategy: {selectedProfile.name} (
+                {selectedDatasetCount || "—"} rows). One click evaluates both profiles with the
+                same run configuration.
               </p>
             )}
 
             <div style={{ display: "grid", gap: "0.5rem" }}>
               {(Object.keys(KIND_LABEL) as DatasetKind[]).map((option) => {
                 const files = datasetsByKind[option];
-                const available = files.length > 0;
+                const coreFiles = coreDatasetsByKind[option];
+                const available = files.length > 0 && coreFiles.length > 0;
                 const checked = kind === option && available;
                 return (
                   <label
@@ -1275,7 +1594,7 @@ export default function GoldenEvaluationsPage() {
                       name="dataset-kind"
                       value={option}
                       checked={checked}
-                      disabled={!available || !selectedProfile}
+                      disabled={!available || !selectedProfile || !selectedCoreProfile}
                       onChange={() => setKind(option)}
                       style={{ marginTop: 2 }}
                     />
@@ -1283,10 +1602,12 @@ export default function GoldenEvaluationsPage() {
                       <span style={{ fontSize: "0.85rem" }}>{KIND_LABEL[option]}</span>
                       <span className="muted" style={{ fontSize: "0.72rem" }}>
                         {available
-                          ? `${files[0].row_count ?? "?"} ${
-                              files[0].row_count === 1 ? "row" : "rows"
-                            } · ${files[0].filename ?? "dataset"}`
-                          : "Not uploaded for this profile"}
+                          ? `${files[0].row_count ?? "?"} strategy + ${
+                              coreFiles[0].row_count ?? "?"
+                            } core rows · ${files[0].filename ?? "dataset"} + ${
+                              coreFiles[0].filename ?? "dataset"
+                            }`
+                          : "Both profiles need an active dataset of this kind"}
                       </span>
                     </span>
                   </label>
@@ -1294,36 +1615,47 @@ export default function GoldenEvaluationsPage() {
               })}
             </div>
 
-            {coverage && (
-              <div data-testid="dataset-coverage" style={{ display: "grid", gap: "0.4rem" }}>
-                <span className="muted" style={{ fontSize: "0.72rem", lineHeight: 1.5 }}>
-                  Coverage · {coverage.rows_with_expected_sources}/{coverage.items_total}{" "}
-                  sources · {coverage.rows_with_reference_contexts}/{coverage.items_total}{" "}
-                  reference contexts · {coverage.rows_with_ground_truth}/{coverage.items_total}{" "}
-                  answers
-                </span>
-                {coverage.warnings.map((warning) => (
+            {[
+              { label: "Core profile", value: coreCoverage, testId: "dataset-coverage-core" },
+              { label: "Strategy profile", value: coverage, testId: "dataset-coverage" },
+            ].map(
+              ({ label, value, testId }) =>
+                value && (
                   <div
-                    key={warning}
-                    className="alert alert-warn"
-                    style={{ fontSize: "0.75rem", lineHeight: 1.5, margin: 0 }}
+                    key={label}
+                    data-testid={testId}
+                    style={{ display: "grid", gap: "0.4rem" }}
                   >
-                    {warning}
+                    <span className="muted" style={{ fontSize: "0.72rem", lineHeight: 1.5 }}>
+                      {label} coverage · {value.rows_with_expected_sources}/{value.items_total}{" "}
+                      sources · {value.rows_with_reference_contexts}/{value.items_total}{" "}
+                      reference contexts · {value.rows_with_ground_truth}/{value.items_total}{" "}
+                      answers
+                    </span>
+                    {value.warnings.map((warning) => (
+                      <div
+                        key={`${label}-${warning}`}
+                        className="alert alert-warn"
+                        style={{ fontSize: "0.75rem", lineHeight: 1.5, margin: 0 }}
+                      >
+                        {warning}
+                      </div>
+                    ))}
                   </div>
-                ))}
-              </div>
+                ),
             )}
           </div>
         </div>
 
         <div className="panel">
           <div className="panel-header">
-            <h3 className="panel-title">Run</h3>
+            <h3 className="panel-title">Run configuration</h3>
+            <span className="fabric-meta">Applies to Core and strategy profiles</span>
           </div>
           <div style={{ padding: "1rem", display: "grid", gap: "0.75rem" }}>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem", maxWidth: 420 }}>
               <label className="muted" style={{ display: "grid", gap: "0.25rem" }}>
-                Rows to test
+                Rows to test (Core + strategy)
                 <input
                   className="input"
                   type="number"
@@ -1346,6 +1678,76 @@ export default function GoldenEvaluationsPage() {
                 />
               </label>
             </div>
+            <details style={{ fontSize: "0.8rem" }}>
+              <summary className="muted" style={{ cursor: "pointer" }}>
+                Optional fair-comparison overrides
+              </summary>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: "0.75rem",
+                  marginTop: "0.6rem",
+                  maxWidth: 520,
+                }}
+              >
+                <label className="muted" style={{ display: "grid", gap: "0.25rem" }}>
+                  Retrieval count override
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    max={50}
+                    placeholder={String(selectedPipeline?.retrieve_limit ?? "")}
+                    value={retrieveLimitOverride}
+                    onChange={(e) => setRetrieveLimitOverride(e.target.value)}
+                  />
+                </label>
+                <label className="muted" style={{ display: "grid", gap: "0.25rem" }}>
+                  Rerank top K override
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    max={50}
+                    placeholder={String(selectedPipeline?.rerank_top_k ?? "")}
+                    value={topKOverride}
+                    onChange={(e) => setTopKOverride(e.target.value)}
+                  />
+                </label>
+                <label className="muted" style={{ display: "grid", gap: "0.25rem" }}>
+                  Rerank override
+                  <select
+                    className="input"
+                    value={rerankOverride}
+                    onChange={(e) => setRerankOverride(e.target.value)}
+                  >
+                    <option value="">Pipeline setting</option>
+                    <option value="on">On</option>
+                    <option value="off">Off</option>
+                  </select>
+                </label>
+                <label className="muted" style={{ display: "grid", gap: "0.25rem" }}>
+                  Prompt template override
+                  <select
+                    className="input"
+                    value={promptTemplateOverride}
+                    onChange={(e) => setPromptTemplateOverride(e.target.value)}
+                  >
+                    <option value="">Pipeline default</option>
+                    {productTemplates.map((template) => (
+                      <option key={template.id} value={template.id}>
+                        {template.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <p className="muted" style={{ fontSize: "0.72rem", margin: "0.5rem 0 0" }}>
+                Leave blank to use the selected pipeline. Use identical overrides across pipelines
+                to compare RAG strategies fairly.
+              </p>
+            </details>
             <label className="muted" style={{ display: "flex", gap: "0.5rem", alignItems: "center", fontSize: "0.8rem" }}>
               <input
                 type="checkbox"
@@ -1355,22 +1757,22 @@ export default function GoldenEvaluationsPage() {
               Deep judge metrics (context utilization, noise sensitivity)
             </label>
             <p className="muted" style={{ fontSize: "0.75rem", margin: 0 }}>
-              {effectiveRows} of {selectedDatasetCount} rows, chosen at random. A fixed sample seed
-              reproduces the same row set for baseline comparisons. Each row costs one
-              retrieval, one generation and one scoring pass.
+              {effectiveRows} row{effectiveRows === 1 ? "" : "s"} from Core and {effectiveRows}{" "}
+              from the strategy profile ({effectiveRows * 2} total), chosen at random. A fixed
+              sample seed reproduces the same row sets for baseline comparisons. Each row costs
+              one retrieval, one generation and one scoring pass.
               {effectiveRows < rowsToTest
-                ? ` This set holds ${selectedDatasetCount} row${selectedDatasetCount === 1 ? "" : "s"}, so all of them run.`
+                ? " One profile has fewer rows than requested, so both datasets run their available rows up to that limit."
                 : ""}
             </p>
             <p className="muted" style={{ fontSize: "0.75rem", margin: 0 }}>
               Deep judge metrics add context utilization and noise sensitivity to the generation
               scores. Leave them off for routine runs; each row issues several extra judge calls.
             </p>
-            {/* The retrieval settings are not controls. A run measures the pipeline above as it
-                stands, so the route resolves the mode, the chunk limit, the rerank switch and
-                top-k from the deployment, and the summary above states them. The evaluator runs
-                through RAGPipeline.chat, which is the path a live turn takes, so the
-                self-reflective and corrective branches are scored rather than skipped. */}
+            {/* The backend resolves the pipeline's own settings from pipeline_slug. The
+                fair-comparison overrides above are the only retrieval settings this page can
+                send, and the evaluator runs through RAGPipeline.chat so reasoning-pattern
+                branches are scored rather than skipped. */}
             <label className="muted" style={{ display: "grid", gap: "0.25rem", maxWidth: 320 }}>
               LLM-as-a-judge (optional)
               <select
@@ -1394,7 +1796,15 @@ export default function GoldenEvaluationsPage() {
             {judgeSameAsGenerator && (
               <div className="alert alert-warn" style={{ fontSize: "0.75rem", margin: 0 }}>
                 This judge matches the pipeline's chat model. Use a separate judge for release
-                decisions to avoid self-preference bias; change it in the dropdown above.
+                decisions or cross-strategy comparisons to avoid self-preference bias; change
+                it in the dropdown above.
+              </div>
+            )}
+            {selectedPipeline?.guardrails_config_id && (
+              <div className="alert alert-warn" style={{ fontSize: "0.75rem", margin: 0 }}>
+                Offline Evaluation does not apply this pipeline's guardrails config. It measures
+                retrieval, reranking, prompt and generation; use Guard Evaluation for the
+                guardrail path.
               </div>
             )}
             {blockMessage && (
@@ -1405,10 +1815,22 @@ export default function GoldenEvaluationsPage() {
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy || !selectedDatasetId || !pipelineId || strategyBlocked || datasetBlocked}
+              disabled={
+                busy ||
+                !selectedDatasetId ||
+                !selectedCoreDatasetId ||
+                !pipelineId ||
+                strategyBlocked ||
+                datasetBlocked ||
+                pairBlocked
+              }
               onClick={() => void onStartRun()}
             >
-              {busy ? "Running…" : `Run evaluation on ${effectiveRows} row${effectiveRows === 1 ? "" : "s"}`}
+              {busy
+                ? "Running…"
+                : `Run evaluation on ${effectiveRows} Core + ${effectiveRows} strategy row${
+                    effectiveRows === 1 ? "" : "s"
+                  }`}
             </button>
           </div>
         </div>
@@ -1417,11 +1839,16 @@ export default function GoldenEvaluationsPage() {
       <div className="panel" style={{ marginBottom: "1rem" }}>
         <div className="panel-header">
           <h3 className="panel-title">Runs</h3>
+          {selectedPipeline && (
+            <span className="muted" style={{ fontSize: "0.78rem" }}>
+              All runs for {selectedPipeline.name}
+            </span>
+          )}
         </div>
-        {!selectedDatasetId ? (
-          <p className="panel-empty">Select a dataset to see runs.</p>
+        {!selectedPipeline ? (
+          <p className="panel-empty">Select a pipeline to see its evaluation runs.</p>
         ) : runs.length === 0 ? (
-          <p className="panel-empty">No runs for this dataset yet.</p>
+          <p className="panel-empty">No evaluation runs for this pipeline yet.</p>
         ) : (
           <>
             <div className="repo-table-wrap">
@@ -1431,6 +1858,7 @@ export default function GoldenEvaluationsPage() {
                     <th>Run</th>
                     <th>Status</th>
                     <th>Progress</th>
+                    <th>Dataset</th>
                     <th>Created</th>
                     <th>Config</th>
                   </tr>
@@ -1451,6 +1879,12 @@ export default function GoldenEvaluationsPage() {
                       <td className="mono">
                         {run.progress.items_completed}/{run.progress.items_total}
                         {run.progress.items_failed ? ` (${run.progress.items_failed} failed)` : ""}
+                      </td>
+                      <td className="muted" style={{ fontSize: "0.75rem" }}>
+                        {run.config?.primary_dataset_name || `Dataset ${run.dataset_id.slice(0, 8)}…`}
+                        {run.config?.paired_dataset_name && (
+                          <div>Core: {run.config.paired_dataset_name}</div>
+                        )}
                       </td>
                       <td className="muted">
                         {run.created_at ? formatRelativeTime(run.created_at) : "—"}
@@ -1473,6 +1907,7 @@ export default function GoldenEvaluationsPage() {
                                 <> · <span style={{ fontFamily: "monospace" }}>{run.config.generation_model}</span></>
                               )}
                               {" · "}{routeLabel}
+                              {run.config?.paired_dataset_id && <> · paired Core + strategy</>}
                             </>
                           );
                         })()}
@@ -1547,7 +1982,7 @@ export default function GoldenEvaluationsPage() {
           </div>
 
               {/* ── Overall KPIs with stage tabs + chart ────────────────── */}
-              {runs.length > 1 && (
+              {selectableBaselines.length > 0 && (
                 <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: "0.5rem" }}>
                   <label
                     className="muted"
@@ -1560,19 +1995,74 @@ export default function GoldenEvaluationsPage() {
                       onChange={(e) => void onPickBaseline(e.target.value)}
                     >
                       <option value="">No baseline</option>
-                      {runs
-                        .filter((r) => r.run_id !== selectedRun?.run_id)
-                        .map((r) => (
-                          <option key={r.run_id} value={r.run_id}>
-                            Run {r.run_id.slice(0, 8)} · {r.status}
-                          </option>
-                        ))}
+                      {selectableBaselines.map((r) => (
+                        <option key={r.run_id} value={r.run_id}>
+                          Run {r.run_id.slice(0, 8)} · {r.status}
+                        </option>
+                      ))}
                     </select>
                   </label>
                 </div>
               )}
               <OverallKpis agg={agg} baseline={baselineAgg} comparison={comparison} />
 
+              {scopeEntries.length > 0 && (
+                <div className="panel" style={{ marginBottom: "1rem" }}>
+                  <div className="panel-header">
+                    <h3 className="panel-title">Metrics by benchmark profile</h3>
+                    <span className="muted" style={{ fontSize: "0.8rem" }}>
+                      {scopeEntries.length} profiles in this paired run
+                    </span>
+                  </div>
+                  <div style={{ padding: "0.75rem 1rem", display: "grid", gap: "1.25rem" }}>
+                    {scopeEntries.map(([scope, scopeMetrics]) => (
+                      <div key={scope}>
+                        <div
+                          style={{
+                            fontSize: "0.85rem",
+                            fontWeight: 600,
+                            marginBottom: "0.5rem",
+                            display: "flex",
+                            gap: "0.5rem",
+                            alignItems: "center",
+                          }}
+                        >
+                          <span
+                            style={{
+                              background: "var(--surface-2, rgba(255,255,255,0.06))",
+                              border: "1px solid var(--border)",
+                              borderRadius: 4,
+                              padding: "0.1rem 0.5rem",
+                              fontSize: "0.75rem",
+                              fontFamily: "monospace",
+                            }}
+                          >
+                            {scope === "core"
+                              ? "Core profile"
+                              : scope === "strategy"
+                                ? "Strategy profile"
+                                : scope}
+                          </span>
+                          <span className="muted" style={{ fontSize: "0.75rem" }}>
+                            {scopeMetrics.item_count ?? 0} items
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", gap: "1rem", flexWrap: "wrap" }}>
+                          {scopeMetrics.retrieval && Object.keys(scopeMetrics.retrieval).length > 0 && (
+                            <StageKpis title="Retrieval" metrics={scopeMetrics.retrieval} />
+                          )}
+                          {scopeMetrics.reranker && Object.keys(scopeMetrics.reranker).length > 0 && (
+                            <StageKpis title="Reranker" metrics={scopeMetrics.reranker} />
+                          )}
+                          {scopeMetrics.generation && Object.keys(scopeMetrics.generation).length > 0 && (
+                            <StageKpis title="Generation" metrics={scopeMetrics.generation} />
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {/* ── Per-Category KPIs ───────────────────────────────────── */}
               {categoryEntries.length > 0 && (

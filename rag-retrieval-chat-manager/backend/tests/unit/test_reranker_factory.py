@@ -1,5 +1,9 @@
 import pytest
-from reranker_core.litellm_reranker import LiteLLMReranker, build_reranker
+from reranker_core.litellm_reranker import (
+    LiteLLMReranker,
+    build_reranker,
+    supports_upstream_top_n,
+)
 from reranker_core.noop import NoopReranker
 
 
@@ -28,4 +32,6 @@ def test_build_reranker_selects_backend():
         settings, enabled=True, model="collab/Nemotron-3.5-Rerank-1B-BF16"
     )
     assert isinstance(collab, LiteLLMReranker)
-    assert collab._vl is False
+    assert collab._vl is True
+    assert supports_upstream_top_n("collab/Nemotron-3.5-Rerank-1B-BF16") is True
+    assert supports_upstream_top_n("nvidia-nemotron-3.5-rerank-8b") is False

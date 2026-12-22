@@ -17,12 +17,6 @@ DEFAULT_RERANKER_MODEL = "nvidia-rerank"
 
 def is_vl_rerank_model(model_name: str) -> bool:
     lowered = model_name.lower()
-    # The collab reranker is exposed through LiteLLM's hosted_vllm provider,
-    # which accepts string documents and rejects the NIM-style {"text": ...}
-    # document objects. For text chunks the string form carries the full text;
-    # image chunks degrade to their caption on this route.
-    if lowered.startswith("collab/") or "hosted_vllm" in lowered:
-        return False
     return (
         "nvidia-rerank" in lowered
         or "nemotron" in lowered
@@ -31,7 +25,15 @@ def is_vl_rerank_model(model_name: str) -> bool:
 
 
 def supports_upstream_top_n(model_name: str) -> bool:
-    """NVIDIA NIM rerank models score all documents and reject top_n/top_k upstream."""
+    """Whether the proxy's rerank route accepts top_n upstream.
+
+    NVIDIA NIM rerank models score all documents and reject top_n/top_k upstream.
+    The hosted-vLLM collab reranker accepts top_n even though it also accepts
+    multimodal document objects.
+    """
+    lowered = model_name.lower()
+    if lowered.startswith("collab/") or "hosted_vllm" in lowered:
+        return True
     return not is_vl_rerank_model(model_name)
 
 

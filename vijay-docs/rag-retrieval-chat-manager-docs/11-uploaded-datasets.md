@@ -10,6 +10,11 @@ holds numbered **versions**; each version holds at most one single-turn file and
 uploaded by hand. Exactly one version per profile is active, and the Dataset Validator and Offline
 Evaluation both read the active one.
 
+Each Knowledge Product has at most one **Core manual profile**, the shared benchmark across
+pipelines, plus any number of **Strategy-specific manual profiles**. A strategy profile is linked to
+an existing pipeline belonging to the same Knowledge Product; the link and the pipeline's RAG
+strategy are snapshotted on the profile, though uploaded rows are authored by hand.
+
 The page never generates rows: it uploads, parses, stores and previews files. Synthetic authoring is
 the separate Synthetic Datasets page.
 
@@ -26,8 +31,8 @@ Profile list:
 | Page header | `Uploaded Datasets`, description, `Refresh` |
 | Knowledge Product | Select; the profile list is filtered by `knowledge_product_id` |
 | `Manual profiles` | `New profile` action |
-| Profile form | `Name` (required), `Description`, `Create profile`, `Cancel` |
-| Profile cards | Name, description, `Fabric profile · <name>`, version count, `Open` |
+| Profile form | `Profile type` (`Core profile` / `Strategy-specific profile`), `Existing pipeline` for strategy, `Name`, `Description`, `Create profile`, `Cancel` |
+| Profile cards | Name, profile type and linked pipeline/strategy, description, `Fabric profile · <name>`, version count, `Open` |
 
 Profile workspace:
 
@@ -49,7 +54,7 @@ rows with a fixed page size.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/api/uploaded-datasets/profiles` | Manual profiles |
-| `POST` | `/api/uploaded-datasets/profiles` | Create (`name`, `description`, `knowledge_product_id`) |
+| `POST` | `/api/uploaded-datasets/profiles` | Create (`name`, `description`, `knowledge_product_id`, `profile_type`, `pipeline_slug` for strategy) |
 | `GET` | `/api/uploaded-datasets/profiles/{id}` | Profile with versions and datasets |
 | `DELETE` | `/api/uploaded-datasets/profiles/{id}` | Delete profile, versions, datasets and objects |
 | `POST` | `/api/uploaded-datasets/profiles/{id}/versions` | Create version (`version_no` optional, `description`) |
@@ -66,10 +71,15 @@ Client functions in `api.ts`: `listUploadedProfiles`, `createUploadedProfile`, `
 
 ## 4. Backend behaviour
 
-**Profiles.** `POST /profiles` validates the name (1–128) and resolves the Knowledge Product through
-the ingestion service, snapshotting its id and name and creating the matching Fabric profile. A
-duplicate name answers 409. Every route re-checks that the profile is a manual one
-(`_manual_profile`) and that the version belongs to it (`_manual_version`).
+**Profiles.** `POST /profiles` validates the name (1–128), the profile type, and the optional
+pipeline link. A duplicate name answers 409. A second Core manual profile for the same Knowledge
+Product answers `409 CORE_PROFILE_EXISTS`; a Core profile with a pipeline answers
+`422 CORE_PROFILE_HAS_PIPELINE`. A strategy profile requires a pipeline (`PIPELINE_REQUIRED`), the
+pipeline must belong to the same Knowledge Product (`PIPELINE_KNOWLEDGE_PRODUCT_MISMATCH`), and its
+name and RAG strategy are snapshotted. The page resolves the Knowledge Product through the
+ingestion service, snapshots its id and name and creates the matching Fabric profile. Every route
+re-checks that the profile is a manual one (`_manual_profile`) and that the version belongs to it
+(`_manual_version`).
 
 **Versions.** `POST /profiles/{id}/versions` opens an empty version. A supplied `version_no` that
 already exists answers `409 VERSION_NO_TAKEN`; otherwise the next number is taken. The version starts
@@ -128,7 +138,7 @@ columns are updated on upload.
 
 | Level | Cardinality | Rule |
 |---|---|---|
-| Profile | Belongs to one Knowledge Product | Name unique; a duplicate answers 409 |
+| Profile | Belongs to one Knowledge Product | One Core profile per author/KP; strategy profiles require a same-KP pipeline; name unique per author; duplicate name answers 409 |
 | Version | Many per profile | Version number unique per profile; exactly one active |
 | Dataset | At most one per kind per version | A second upload of the same kind replaces the first |
 | Row | Many per dataset | Parsed from the uploaded file; `kind` derived from the rows |
@@ -151,6 +161,10 @@ what the Offline Evaluation page bounds *Rows to test* by.
 | `INVALID_DATASET` | 422 | Parser or schema error |
 | `KIND_MISMATCH` | 422 | The file's rows derive the other kind |
 | `VERSION_NO_TAKEN` | 409 | The requested version number exists |
+| `CORE_PROFILE_EXISTS` | 409 | The Knowledge Product already has a Core manual profile |
+| `CORE_PROFILE_HAS_PIPELINE` | 422 | A Core profile was created with a pipeline link |
+| `PIPELINE_REQUIRED` | 422 | A strategy profile was created without a pipeline |
+| `PIPELINE_KNOWLEDGE_PRODUCT_MISMATCH` | 422 | The linked pipeline belongs to another Knowledge Product |
 | `STORAGE_UNAVAILABLE` | 503 | MinIO refuses the put or delete |
 
 ## 9. Related pages

@@ -21,7 +21,6 @@ import {
   getUploadedProfile,
   getValidatorConversation,
   KnowledgeProduct,
-  linkValidatorPipeline,
   listKnowledgeProducts,
   listPipelines,
   listSyntheticProfiles,
@@ -29,6 +28,7 @@ import {
   listValidatorConversations,
   PipelineRecord,
   previewProfileDataset,
+  RAG_STRATEGY_LABELS,
   SyntheticProfile,
   SyntheticProfileDetail,
   updateProfileDatasetItem,
@@ -483,7 +483,6 @@ export default function DatasetValidatorPage() {
   const [drawer, setDrawer] = useState<ListedProfile | null>(null);
   const [drawerDetail, setDrawerDetail] = useState<SyntheticProfileDetail | null>(null);
   const [drawerBusy, setDrawerBusy] = useState(false);
-  const [linkSlug, setLinkSlug] = useState("");
   const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   // ── Editor ────────────────────────────────────────────────────────────
@@ -519,8 +518,39 @@ export default function DatasetValidatorPage() {
   const [addedIds, setAddedIds] = useState<Set<string>>(new Set());
 
   const pool = source === "synthetic" ? synthetic : manual;
+  const profileStrategy = (profile: SyntheticProfile | null): string => {
+    if (!profile) return "";
+    if (profile.pipeline_strategy) return profile.pipeline_strategy;
+    return pipelines.find((pipeline) => pipeline.slug === profile.pipeline_slug)?.rag_strategy ?? "";
+  };
+  const strategyTitle = (strategy: string): string =>
+    RAG_STRATEGY_LABELS[strategy]?.label ?? strategy.replace(/_/g, " ");
+  const coreProfilesForProduct = useMemo<ListedProfile[]>(
+    () => [
+      ...synthetic
+        .filter(
+          (item) =>
+            item.knowledge_product_id === productId &&
+            (item.profile_type ?? "core") === "core",
+        )
+        .map((profile) => ({ profile, source: "synthetic" as Source })),
+      ...manual
+        .filter(
+          (item) =>
+            item.knowledge_product_id === productId &&
+            (item.profile_type ?? "core") === "core",
+        )
+        .map((profile) => ({ profile, source: "manual" as Source })),
+    ],
+    [synthetic, manual, productId],
+  );
   const profilesForProduct = useMemo(
-    () => pool.filter((item) => item.knowledge_product_id === productId),
+    () =>
+      pool.filter(
+        (item) =>
+          item.knowledge_product_id === productId &&
+          (item.profile_type ?? "core") === "strategy",
+      ),
     [pool, productId],
   );
 
@@ -534,6 +564,7 @@ export default function DatasetValidatorPage() {
   const selectedAdded =
     selectedId !== null &&
     (addedIds.has(selectedId) || items.find((i) => i.session_id === selectedId)?.added === true);
+  const drawerIsCore = (drawer?.profile.profile_type ?? "core") === "core";
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -584,38 +615,8 @@ export default function DatasetValidatorPage() {
           : await getUploadedProfile(profile.id);
       setDrawer({ profile: next.profile, source: from });
       setDrawerDetail(next);
-      setLinkSlug(next.profile.pipeline_slug ?? "");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not open the profile");
-    } finally {
-      setDrawerBusy(false);
-    }
-  }
-
-  async function saveLink() {
-    if (!drawer) return;
-    setDrawerBusy(true);
-    setError(null);
-    try {
-      const picked = pipelines.find((p) => p.slug === linkSlug) ?? null;
-      const updated = await linkValidatorPipeline(drawer.profile.id, {
-        pipeline_slug: picked?.slug ?? null,
-        pipeline_name: picked?.name ?? null,
-      });
-      const patch = (list: SyntheticProfile[]) =>
-        list.map((item) => (item.id === updated.id ? { ...item, ...updated } : item));
-      setSynthetic(patch);
-      setManual(patch);
-      setDrawer((prev) => (prev ? { ...prev, profile: { ...prev.profile, ...updated } } : prev));
-      setNotice({
-        kind: "ok",
-        text: picked ? `Linked to ${picked.name}.` : "The pipeline link is cleared.",
-      });
-    } catch (err) {
-      setNotice({
-        kind: "error",
-        text: err instanceof Error ? err.message : "Could not save the link",
-      });
     } finally {
       setDrawerBusy(false);
     }
@@ -821,6 +822,8 @@ export default function DatasetValidatorPage() {
   if (editing) {
     const profile = editing.profile;
     const active = version;
+    const isCoreProfile = (profile.profile_type ?? "core") === "core";
+    const showTraces = !isCoreProfile && Boolean(pipelineSlug);
     return (
       <div className="page">
         <PageHeader
@@ -857,7 +860,15 @@ export default function DatasetValidatorPage() {
             <h2 className="sd-section-title">{profile.name}</h2>
             <p className="fabric-meta">
               {profile.knowledge_product_name ?? profile.knowledge_product_id} ·{" "}
-              {profile.pipeline_name || profile.pipeline_slug || "Yet to be linked"}
+              {isCoreProfile
+                ? "Core profile · shared benchmark across all pipelines"
+                : `Strategy profile · ${
+                    profile.pipeline_name || profile.pipeline_slug || "No pipeline linked"
+                  }${
+                    profileStrategy(profile)
+                      ? ` · ${strategyTitle(profileStrategy(profile))}`
+                      : ""
+                  }`}
               {active ? ` · v${active.version_no} active` : ""}
             </p>
           </div>
@@ -905,7 +916,11 @@ export default function DatasetValidatorPage() {
               ))}
             </div>
 
-            <div className="dfb-grid">
+            <div
+              className="dfb-grid"
+              style={showTraces ? undefined : { gridTemplateColumns: "1fr" }}
+            >
+              {showTraces && (
               <section className="panel dv-side">
                 <div className="panel-header">
                   <h3 className="panel-title">Pipeline traces</h3>
@@ -1001,6 +1016,7 @@ export default function DatasetValidatorPage() {
                   </>
                 )}
               </section>
+              )}
 
               <section className="panel dv-dataset">
                 <div className="panel-header">
@@ -1302,7 +1318,7 @@ export default function DatasetValidatorPage() {
     <div className="page">
       <PageHeader
         title="Dataset Validator"
-        description="Pick a Knowledge Product, then a synthetic or a manual profile. The profile opens with the pipeline it validates and the version you marked active."
+        description="Pick a Knowledge Product, open its Core profile or a synthetic/manual strategy profile, then use Edit dataset to manage the single-turn and multi-turn datasets of the active version."
         breadcrumbs={[{ label: "Overview", to: "/" }, { label: "Dataset Validator" }]}
         actions={
           <button
@@ -1357,39 +1373,86 @@ export default function DatasetValidatorPage() {
           <p className="muted">Loading the profiles...</p>
         ) : !productId ? (
           <p className="muted">Pick a Knowledge Product to see its profiles.</p>
-        ) : profilesForProduct.length === 0 ? (
-          <div className="panel panel-empty">
-            <p className="muted" style={{ margin: 0 }}>
-              No {SOURCE_LABEL[source].toLowerCase()} for this Knowledge Product yet.
-            </p>
-          </div>
         ) : (
-          <div className="sd-cards">
-            {profilesForProduct.map((profile) => (
-              <button
-                key={profile.id}
-                type="button"
-                className="sd-card"
-                onClick={() => void openDrawer(profile, source)}
-                disabled={drawerBusy}
-              >
-                <span className="sd-card-name">{profile.name}</span>
-                <span className="sd-card-kp">{profile.description ?? "No description"}</span>
-                <span className="sd-card-kp">
-                  {profile.pipeline_name || profile.pipeline_slug ? (
-                    <>Pipeline · {profile.pipeline_name || profile.pipeline_slug}</>
-                  ) : (
-                    <>Pipeline · yet to be linked</>
-                  )}
-                </span>
-                <span className="sd-card-foot">
-                  <span className="sd-card-count">
-                    {profile.version_count} {profile.version_count === 1 ? "version" : "versions"}
-                  </span>
-                  <span className="sd-card-open">Open</span>
-                </span>
-              </button>
-            ))}
+          <div style={{ display: "grid", gap: "1rem" }}>
+            <div>
+              <div className="sd-profiles-head">
+                <h3 className="sd-section-title">Core profile</h3>
+              </div>
+              {coreProfilesForProduct.length === 0 ? (
+                <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
+                  No Core profile for this Knowledge Product yet. Create one on Synthetic Datasets or
+                  Uploaded Datasets.
+                </p>
+              ) : (
+                <div className="sd-cards">
+                  {coreProfilesForProduct.map(({ profile, source: profileSource }) => (
+                    <button
+                      key={profile.id}
+                      type="button"
+                      className="sd-card"
+                      onClick={() => void openDrawer(profile, profileSource)}
+                      disabled={drawerBusy}
+                    >
+                      <span className="sd-card-name">{profile.name}</span>
+                      <span className="sd-card-kp">
+                        Core profile · {profileSource === "synthetic" ? "Synthetic" : "Manual"} ·
+                        shared benchmark
+                      </span>
+                      <span className="sd-card-kp">{profile.description ?? "No description"}</span>
+                      <span className="sd-card-foot">
+                        <span className="sd-card-count">
+                          {profile.version_count}{" "}
+                          {profile.version_count === 1 ? "version" : "versions"}
+                        </span>
+                        <span className="sd-card-open">Open</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div>
+              <div className="sd-profiles-head">
+                <h3 className="sd-section-title">{SOURCE_LABEL[source]}</h3>
+              </div>
+              {profilesForProduct.length === 0 ? (
+                <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
+                  No {SOURCE_LABEL[source].toLowerCase()} strategy profile for this Knowledge
+                  Product yet.
+                </p>
+              ) : (
+                <div className="sd-cards">
+                  {profilesForProduct.map((profile) => (
+                    <button
+                      key={profile.id}
+                      type="button"
+                      className="sd-card"
+                      onClick={() => void openDrawer(profile, source)}
+                      disabled={drawerBusy}
+                    >
+                      <span className="sd-card-name">{profile.name}</span>
+                      <span className="sd-card-kp">
+                        Strategy profile ·{" "}
+                        {profile.pipeline_name || profile.pipeline_slug || "No pipeline linked"}
+                        {profileStrategy(profile)
+                          ? ` · ${strategyTitle(profileStrategy(profile))}`
+                          : ""}
+                      </span>
+                      <span className="sd-card-kp">{profile.description ?? "No description"}</span>
+                      <span className="sd-card-foot">
+                        <span className="sd-card-count">
+                          {profile.version_count}{" "}
+                          {profile.version_count === 1 ? "version" : "versions"}
+                        </span>
+                        <span className="sd-card-open">Open</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         )}
       </section>
@@ -1410,7 +1473,10 @@ export default function DatasetValidatorPage() {
                 </h3>
                 <span className="fabric-meta">
                   {SOURCE_LABEL[drawer.source]} ·{" "}
-                  {drawer.profile.knowledge_product_name ?? drawer.profile.knowledge_product_id}
+                  {drawer.profile.knowledge_product_name ?? drawer.profile.knowledge_product_id} ·{" "}
+                  {drawerIsCore
+                    ? "Core profile · shared across all pipelines"
+                    : "Strategy profile"}
                 </span>
               </div>
               <button
@@ -1465,28 +1531,25 @@ export default function DatasetValidatorPage() {
                 )}
               </div>
 
-              <div className="sd-field">
-                <label htmlFor="dv-pipeline">RAG pipeline</label>
-                <select
-                  className="input"
-                  id="dv-pipeline"
-                  value={linkSlug}
-                  onChange={(event) => setLinkSlug(event.target.value)}
-                >
-                  <option value="">Yet to be linked</option>
-                  {pipelines.map((pipeline) => (
-                    <option key={pipeline.id} value={pipeline.slug ?? ""}>
-                      {pipeline.name}
-                      {pipeline.slug ? ` · ${pipeline.slug}` : ""}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {notice && (
-                <p className={notice.kind === "ok" ? "form-note" : "form-error"}>
-                  {notice.text}
-                </p>
+              {!drawerIsCore && (
+                <div className="sd-field">
+                  <span className="field-label">RAG pipeline</span>
+                  <p style={{ margin: 0, fontSize: "0.85rem" }}>
+                    {drawer.profile.pipeline_name ||
+                      drawer.profile.pipeline_slug ||
+                      "No pipeline linked"}
+                  </p>
+                  {drawer.profile.pipeline_slug && (
+                    <p className="fabric-meta mono" style={{ margin: 0 }}>
+                      {drawer.profile.pipeline_slug}
+                    </p>
+                  )}
+                  {profileStrategy(drawer.profile) && (
+                    <p className="fabric-meta" style={{ margin: 0 }}>
+                      {strategyTitle(profileStrategy(drawer.profile))}
+                    </p>
+                  )}
+                </div>
               )}
             </div>
 
@@ -1494,14 +1557,6 @@ export default function DatasetValidatorPage() {
               <button
                 type="button"
                 className="btn btn-primary"
-                onClick={() => void saveLink()}
-                disabled={drawerBusy || linkSlug === (drawer.profile.pipeline_slug ?? "")}
-              >
-                Save link
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
                 onClick={startEditing}
                 disabled={
                   drawerBusy ||

@@ -15,11 +15,13 @@ from sqlalchemy import (
     Boolean,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -38,12 +40,24 @@ class SyntheticDatasetProfile(Base):
     __tablename__ = "synthetic_dataset_profiles"
     __table_args__ = (
         UniqueConstraint("name", "source", name="uq_synthetic_profile_name_source"),
+        # One shared Core profile per Knowledge Product and dataset author. Strategy
+        # profiles are allowed to share a product and a pipeline.
+        Index(
+            "uq_synthetic_profile_core",
+            "knowledge_product_id",
+            "source",
+            unique=True,
+            postgresql_where=text("profile_type = 'core'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String, nullable=False)
     # "synthetic" or "manual": the page that created the profile.
     source: Mapped[str] = mapped_column(String, nullable=False, server_default="synthetic")
+    # "core" profiles hold the shared benchmark; "strategy" profiles are linked to one
+    # pipeline and use its RAG strategy for generation.
+    profile_type: Mapped[str] = mapped_column(String, nullable=False, server_default="core")
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     # The Knowledge Product lives in the ingestion service's database, so this is a string
     # and not a foreign key. The collection name is fixed at profile creation.
@@ -60,6 +74,9 @@ class SyntheticDatasetProfile(Base):
     pipeline_slug: Mapped[str | None] = mapped_column(String, nullable=True)
     # A snapshot of the pipeline name, so the page renders without the ingestion service.
     pipeline_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    # The pipeline's RAG strategy, copied when the profile is linked. NULL on legacy rows;
+    # the synthesis worker resolves it from the pipeline when needed.
+    pipeline_strategy: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

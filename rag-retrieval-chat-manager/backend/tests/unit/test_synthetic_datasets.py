@@ -58,6 +58,7 @@ def _profile(knowledge_product_id: str = "kp-1") -> SimpleNamespace:
 def test_profile_needs_an_enabled_vector_destination(client):
     repo = MagicMock()
     repo.get_profile_by_name.return_value = None
+    repo.get_core_profile.return_value = None
 
     with (
         patch("rag_api.routes.synthetic_datasets._session_factory", return_value=_FakeSession),
