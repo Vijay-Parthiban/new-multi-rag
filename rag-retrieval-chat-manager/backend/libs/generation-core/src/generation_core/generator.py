@@ -13,6 +13,7 @@ from rag_shared.types import RerankedChunk
 
 from generation_core.prompt_builder import (
     NO_SOURCES_ANSWER,
+    build_direct_prompt,
     build_fusion_prompt,
     build_query_rewrite_prompt,
     build_rag_prompt,
@@ -136,8 +137,13 @@ class Generator:
         system_prompt: str | None = None,
         history: list[dict[str, str]] | None = None,
         usage: dict[str, int] | None = None,
+        direct: bool = False,
     ) -> str:
-        messages = build_rag_prompt(query, chunks, system_prompt=system_prompt, history=history)
+        messages = (
+            build_direct_prompt(query, history=history)
+            if direct
+            else build_rag_prompt(query, chunks, system_prompt=system_prompt, history=history)
+        )
         model_name = model or self._settings.chat_model
         # One CLIENT span per completion, on the OTel GenAI conventions, so Grafana's AI
         # Observability panels show model, tokens and latency per call.
@@ -257,6 +263,8 @@ class Generator:
         chunks: list[RerankedChunk],
         *,
         model: str | None = None,
+        vision_model: str | None = None,
+        fusion_model: str | None = None,
         max_tokens: int | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
@@ -278,6 +286,8 @@ class Generator:
                 query,
                 chunks,
                 model=model,
+                vision_model=vision_model,
+                fusion_model=fusion_model,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 top_p=top_p,
@@ -309,6 +319,41 @@ class Generator:
             delta = chunk.choices[0].delta
             if delta and delta.content:
                 yield delta.content
+
+    def answer_direct(
+        self,
+        query: str,
+        *,
+        model: str | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        history: list[dict[str, str]] | None = None,
+    ) -> GenerationResult:
+        """Answer without retrieval for Adaptive RAG's no_retrieval branch."""
+        started = time.perf_counter()
+        text = self._generate_text(
+            query,
+            [],
+            model=model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            history=history,
+            direct=True,
+        )
+        latency = {"generate_text": int((time.perf_counter() - started) * 1000)}
+        latency["generate_total"] = sum(latency.values())
+        return GenerationResult(
+            answer=text or "I could not generate an answer right now.",
+            text_answer=text,
+            vision_answer=None,
+            text_chunk_count=0,
+            image_chunk_count=0,
+            latency_ms=latency,
+        )
 
     def generate(
         self,

@@ -151,4 +151,5 @@ def test_pipeline_retrieval_mode_matches_strategy_and_stores():
     assert _retrieval_mode_for_pipeline("hybrid", both) == "hybrid"
     assert _retrieval_mode_for_pipeline("self_rag", both) == "hybrid"
     assert _retrieval_mode_for_pipeline("corrective", lexical_only) == "sparse"
+    assert _retrieval_mode_for_pipeline("adaptive", both) == "hybrid"
     assert _retrieval_mode_for_pipeline("vector", both) == "dense"

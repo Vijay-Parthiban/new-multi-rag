@@ -20,6 +20,9 @@ class GuardrailsRepository:
         mode: str = "both",
         description: str | None = None,
         settings: dict[str, Any] | None = None,
+        knowledge_product_id: str | None = None,
+        slug: str | None = None,
+        is_active: bool = True,
     ) -> GuardrailsConfig:
         config = GuardrailsConfig(
             name=name,
@@ -27,6 +30,9 @@ class GuardrailsRepository:
             mode=mode,
             description=description,
             settings=settings or {},
+            knowledge_product_id=knowledge_product_id,
+            slug=slug,
+            is_active=is_active,
         )
         self._session.add(config)
         self._session.flush()
@@ -35,12 +41,56 @@ class GuardrailsRepository:
     def get_config(self, config_id: uuid.UUID) -> GuardrailsConfig | None:
         return self._session.get(GuardrailsConfig, config_id)
 
-    def list_configs(self, active_only: bool = False) -> list[GuardrailsConfig]:
+    def list_configs(
+        self,
+        active_only: bool = False,
+        knowledge_product_id: str | None = None,
+    ) -> list[GuardrailsConfig]:
         stmt = select(GuardrailsConfig)
         if active_only:
             stmt = stmt.where(GuardrailsConfig.is_active.is_(True))
+        if knowledge_product_id is not None:
+            stmt = stmt.where(GuardrailsConfig.knowledge_product_id == knowledge_product_id)
         stmt = stmt.order_by(GuardrailsConfig.created_at.desc())
         return list(self._session.scalars(stmt).all())
+
+    def replace_for_library(
+        self,
+        knowledge_product_id: str,
+        configs: list[dict[str, Any]],
+    ) -> None:
+        """Materialize the active guard snapshot, keeping old rows for trace history."""
+        wanted: set[uuid.UUID] = set()
+        for item in configs:
+            config_id = uuid.UUID(str(item["id"]))
+            row = self._session.get(GuardrailsConfig, config_id)
+            if row is None:
+                row = GuardrailsConfig(id=config_id)
+                self._session.add(row)
+            elif row.knowledge_product_id not in (None, knowledge_product_id):
+                raise ValueError(
+                    f"guard config {config_id} already belongs to "
+                    f"knowledge product {row.knowledge_product_id}"
+                )
+            row.knowledge_product_id = knowledge_product_id
+            row.slug = item.get("slug")
+            row.name = item["name"]
+            row.description = item.get("description")
+            row.guards = list(item.get("guards") or [])
+            row.settings = dict(item.get("settings") or {})
+            row.mode = str(item.get("mode") or "both")
+            row.is_active = True
+            wanted.add(config_id)
+        self._session.flush()
+        existing = self._session.scalars(
+            select(GuardrailsConfig).where(
+                GuardrailsConfig.knowledge_product_id == knowledge_product_id
+            )
+        ).all()
+        for row in existing:
+            if row.id not in wanted:
+                row.is_active = False
+        self._session.flush()
 
     def update_config(self, config_id: uuid.UUID, **updates: Any) -> GuardrailsConfig | None:
         config = self.get_config(config_id)

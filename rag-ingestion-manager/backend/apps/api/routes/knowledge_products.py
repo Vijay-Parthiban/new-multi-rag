@@ -594,9 +594,13 @@ async def _fetch_model_info() -> list[dict[str, str]]:
     return _models_from_model_info(payload)
 
 
-async def _proxy_models() -> list[dict[str, str]]:
+async def _proxy_models(*, refresh: bool = False) -> list[dict[str, str]]:
     global _model_info_cache
-    if _model_info_cache and time.monotonic() - _model_info_cache[0] < _MODEL_INFO_TTL_S:
+    if (
+        not refresh
+        and _model_info_cache
+        and time.monotonic() - _model_info_cache[0] < _MODEL_INFO_TTL_S
+    ):
         return _model_info_cache[1]
     models = await _fetch_model_info()
     _model_info_cache = (time.monotonic(), models)
@@ -606,6 +610,7 @@ async def _proxy_models() -> list[dict[str, str]]:
 @router.get("/config/litellm-models")
 async def list_litellm_models(
     model_kind: Literal["all", "embedding", "rerank", "chat", "vision", "sparse"] = Query("all"),
+    refresh: bool = Query(False),
 ):
     """Every model the proxy serves, grouped by the mode it reports about itself.
 
@@ -619,7 +624,12 @@ async def list_litellm_models(
     )
 
     try:
-        models = _dedupe_models(await _proxy_models(), sparse)
+        fetched = (
+            await _proxy_models(refresh=True)
+            if isinstance(refresh, bool) and refresh
+            else await _proxy_models()
+        )
+        models = _dedupe_models(fetched, sparse)
     except Exception as exc:
         logger.warning("litellm_models_fetch_failed error=%s", exc)
         # Only models this deployment serves. The previous list offered gpt-4o-mini

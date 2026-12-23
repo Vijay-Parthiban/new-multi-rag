@@ -90,10 +90,10 @@ class Settings(BaseSettings):
     # model. It must be a model the LiteLLM proxy serves; the old NVIDIA embedding
     # function is degraded, so evaluation uses the collab embedding model.
     ragas_embedding_model: str = "collab-embeddinggemma-2"
-    # Rows an evaluation job scores at the same time. The judge client is now per event
-    # loop, so worker threads no longer share one httpx pool across loops; two rows is the
-    # measured default. Lower it to 1 for a proxy that cannot hold concurrent judge prompts.
-    eval_row_concurrency: int = 2
+    # Rows an evaluation job scores at the same time. The judge client is per event loop,
+    # so worker threads no longer share one httpx pool across loops. Four rows keeps a
+    # paired run moving without flooding the proxy; lower it for a rate-limited judge.
+    eval_row_concurrency: int = 4
     ragas_enabled: bool = True
     # ContextEntityRecall is the slowest judge metric: one call per row, with a long
     # entity list, and a reasoning judge can spend the whole 16k budget and still

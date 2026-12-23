@@ -66,14 +66,16 @@ answers and their sources, then the draft row fields:
 | `Expected behaviour` | always | `Answer from the corpus` or `Refuse or abstain` |
 | `Expected answer` | not a refusal | Prefilled with the graded turn's answer |
 | `Expected sources` | not a refusal | Comma-separated; prefilled from the turn's reranked sources |
-| `Question type` | not a refusal | Free text with suggestions from `questionTypes.ts` |
+| `Question type` | not a refusal | Fixed select: the seven synthetic evolutions plus `unanswerable` from `questionTypes.ts` |
 
 `Add to dataset` is disabled while saving, when the conversation is already in the dataset, or when
 a non-refusal row has an empty answer. Skip reasons render human text: `conversation_not_found`,
 `already_added`, `wrong_kind`, `answer_required`, `invalid_row`.
 
 Clicking a dataset row opens `RowEditor`, which edits the stored item through the Dataset Fabric
-preview/update API and refreshes the table in place.
+ preview/update API and refreshes the table in place. Its `Question type` field is the same fixed
+ select as the trace drawer, with `Not set` as the empty choice; a legacy row carrying a
+ non-canonical value keeps that value as an `(existing)` option instead of losing it.
 
 ## 3. API endpoints used
 
@@ -176,5 +178,8 @@ the items, stores a dataset snapshot in MinIO and updates the version's row coun
 - Only user turns are replayed by the evaluator; assistant turns in the file are stored as
   `expected_turns` metadata and are never replayed.
 - Search is debounced 300 ms and filters server-side on the question text; the trace-mode radios
-  filter server-side on `trace_mode`.
+   filter server-side on `trace_mode`.
+- The trace UI adds the selected conversation one at a time; the API accepts 1–50 rows. Each
+  session can be added once per dataset (`already_added`), and only a strategy profile linked to
+  a pipeline has traces to add.
 - `Load more` appends the next page; the list is newest first.

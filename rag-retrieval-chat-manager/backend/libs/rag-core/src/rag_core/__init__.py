@@ -6,6 +6,7 @@ from rag_core.schemas import (
     RerankResult,
     SessionTurn,
     StreamEvent,
+    StrategyConfig,
 )
 from rag_core.session_memory import DEFAULT_TTL_S, SessionMemory
 
@@ -18,5 +19,6 @@ __all__ = [
     "StreamEvent",
     "SessionMemory",
     "SessionTurn",
+    "StrategyConfig",
     "DEFAULT_TTL_S",
 ]

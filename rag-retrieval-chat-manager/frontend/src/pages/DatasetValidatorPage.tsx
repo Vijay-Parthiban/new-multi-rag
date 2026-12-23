@@ -377,18 +377,22 @@ function RowEditor({
               <label className="field-label" htmlFor="dfb-edit-type">
                 Question type
               </label>
-              <input
+              <select
                 id="dfb-edit-type"
                 className="input"
-                list="dfb-edit-type-list"
                 value={type}
                 onChange={(e) => setType(e.target.value)}
-              />
-              <datalist id="dfb-edit-type-list">
+              >
+                <option value="">Not set</option>
+                {type && !QUESTION_TYPES.includes(type) && (
+                  <option value={type}>{type} (existing)</option>
+                )}
                 {QUESTION_TYPES.map((t) => (
-                  <option key={t} value={t} />
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
                 ))}
-              </datalist>
+              </select>
             </div>
             <div>
               <label className="field-label" htmlFor="dfb-edit-behavior">
@@ -1251,19 +1255,19 @@ export default function DatasetValidatorPage() {
                         </div>
                         <div className="sd-field">
                           <label htmlFor="dv-type">Question type</label>
-                          <input
+                          <select
                             className="input"
                             id="dv-type"
-                            list="dv-type-list"
-                            placeholder="Not set"
                             value={questionType}
                             onChange={(event) => setQuestionType(event.target.value)}
-                          />
-                          <datalist id="dv-type-list">
+                          >
+                            <option value="">Not set</option>
                             {QUESTION_TYPES.map((name) => (
-                              <option key={name} value={name} />
+                              <option key={name} value={name}>
+                                {name}
+                              </option>
                             ))}
-                          </datalist>
+                          </select>
                         </div>
                       </>
                     )}

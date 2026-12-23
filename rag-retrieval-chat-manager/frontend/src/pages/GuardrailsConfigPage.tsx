@@ -1,20 +1,38 @@
-import { useEffect, useState, useCallback, useMemo, useRef, type KeyboardEvent, type ReactNode } from "react";
-import { IconGuardrails, IconPlus } from "../components/Icons";
+import { useEffect, useState, useCallback, useMemo, useRef, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { IconEdit, IconGuardrails, IconPlus, IconRefresh, IconTrash } from "../components/Icons";
+import StatusBadge from "../components/StatusBadge";
 import {
+    GuardLibrary,
+    GuardLibraryDetail,
+    GuardLibraryVersion,
+    GuardConfigSnapshot,
+    GuardVersionDetail,
+    GuardConfigDiff,
+    GuardVersionDiff,
     GuardrailsConfig,
     GuardrailsSettings,
     GuardOption,
     GuardParam,
     GuardItemOption,
     OnFailOption,
+    KnowledgeProduct,
     listAvailableGuards,
     listGuardOnFailOptions,
     listGuardrailsConfigs,
-    createGuardrailsConfig,
-    updateGuardrailsConfig,
-    deleteGuardrailsConfig,
+    listKnowledgeProducts,
+    listGuardLibraries,
+    createGuardLibrary,
+    getGuardLibrary,
+    getGuardLibraryVersion,
+    createGuardLibraryVersion,
+    activateGuardLibraryVersion,
+    diffGuardLibraryVersions,
+    createGuardLibraryConfig,
+    updateGuardLibraryConfig,
+    deleteGuardLibraryConfig,
     getLiteLLMModels,
 } from "../api";
+import { formatRelativeTime } from "../utils/format";
 
 const MODES = [
     { id: "input", label: "Input Only" },
@@ -25,6 +43,17 @@ const MODES = [
 /** The service's judge model. The catalog's help text names the same one, and an empty Judge
  *  model follows it, so the select shows it as the selected default without pinning it. */
 const DEFAULT_JUDGE_MODEL = "Gpt-oss-20b";
+
+function describeError(err: unknown): string {
+    if (err && typeof err === "object" && "code" in err && "message" in err) {
+        return `${String(err.code)}: ${String(err.message)}`;
+    }
+    return err instanceof Error ? err.message : String(err);
+}
+
+function shortSha(sha: string): string {
+    return sha.slice(0, 7);
+}
 
 interface ItemPickerProps {
     label: string;
@@ -463,13 +492,27 @@ function ParamField({ guard, param, value, onChange }: ParamFieldProps) {
 }
 
 export default function GuardrailsConfigPage() {
-    const [configs, setConfigs] = useState<GuardrailsConfig[]>([]);
+    const [legacyConfigs, setLegacyConfigs] = useState<GuardrailsConfig[]>([]);
     const [guards, setGuards] = useState<GuardOption[]>([]);
     const [onFailOptions, setOnFailOptions] = useState<OnFailOption[]>(FALLBACK_ON_FAIL);
     const [loading, setLoading] = useState(true);
     const [catalogError, setCatalogError] = useState<string | null>(null);
     const [configsError, setConfigsError] = useState<string | null>(null);
     const [showForm, setShowForm] = useState(false);
+    const [products, setProducts] = useState<KnowledgeProduct[]>([]);
+    const [libraries, setLibraries] = useState<GuardLibrary[]>([]);
+    const [productId, setProductId] = useState("");
+    const [library, setLibrary] = useState<GuardLibraryDetail | null>(null);
+    const [versionId, setVersionId] = useState<string | null>(null);
+    const [versionDetail, setVersionDetail] = useState<GuardVersionDetail | null>(null);
+    const [versionDiff, setVersionDiff] = useState<GuardVersionDiff | null>(null);
+    const [versionModalOpen, setVersionModalOpen] = useState(false);
+    const [versionMessage, setVersionMessage] = useState("");
+    const [versionBaseId, setVersionBaseId] = useState("");
+    const [importIds, setImportIds] = useState<string[]>([]);
+    const [commitMessage, setCommitMessage] = useState("");
+    const [deleteMessage, setDeleteMessage] = useState("");
+    const [busy, setBusy] = useState(false);
 
     const [formName, setFormName] = useState("");
     const [formDescription, setFormDescription] = useState("");
@@ -483,21 +526,65 @@ export default function GuardrailsConfigPage() {
     const [formError, setFormError] = useState<string | null>(null);
     // The config awaiting a delete confirmation. A native confirm() cannot be styled, reads
     // as a browser dialog rather than part of the page, and blocks the whole tab.
-    const [pendingDelete, setPendingDelete] = useState<GuardrailsConfig | null>(null);
+    const [pendingDelete, setPendingDelete] = useState<GuardConfigSnapshot | null>(null);
     const [deleting, setDeleting] = useState(false);
     // The proxy's chat models, for the Judge model selects. A load failure leaves this empty and
     // the field falls back to a text input.
     const [chatModels, setChatModels] = useState<{ id: string; label: string }[]>([]);
 
+    const selectedProduct = products.find((item) => item.id === productId) ?? null;
+    const matchingLibrary = libraries.some((item) => item.knowledge_product_id === productId);
+    const versions = library?.versions ?? [];
+    const selectedVersion = versions.find((item) => item.id === versionId) ?? null;
+    const isLatest = Boolean(
+        selectedVersion && library && selectedVersion.id === library.head_version_id,
+    );
+    const configs: GuardConfigSnapshot[] =
+        versionDetail && versionDetail.version.id === versionId ? versionDetail.configs : [];
+    const legacyForImport = useMemo(
+        () => legacyConfigs.filter((item) => !item.knowledge_product_id),
+        [legacyConfigs],
+    );
+
+    const openLibrary = useCallback(
+        async (libraryId: string, preferredVersionId?: string | null) => {
+            const detail = await getGuardLibrary(libraryId);
+            setLibrary(detail);
+            setLibraries((prev) => [
+                ...prev.filter((item) => item.id !== detail.library.id),
+                detail.library,
+            ]);
+            const nextVersion =
+                preferredVersionId && detail.versions.some((item) => item.id === preferredVersionId)
+                    ? preferredVersionId
+                    : detail.library.active_version_id ??
+                      detail.library.head_version_id ??
+                      detail.versions[0]?.id ??
+                      null;
+            setVersionId(nextVersion);
+            return detail;
+        },
+        [],
+    );
+
     const load = useCallback(async () => {
         setLoading(true);
         setCatalogError(null);
         setConfigsError(null);
-        const [guardsResult, configsResult, onFailResult, modelsResult] = await Promise.allSettled([
+        const [
+            guardsResult,
+            configsResult,
+            onFailResult,
+            modelsResult,
+            productsResult,
+            librariesResult,
+        ] = await Promise.allSettled([
             listAvailableGuards(),
             listGuardrailsConfigs(),
             listGuardOnFailOptions(),
             getLiteLLMModels("chat"),
+            listKnowledgeProducts(),
+            listGuardLibraries(),
         ]);
         if (guardsResult.status === "fulfilled") {
             setGuards(guardsResult.value);
@@ -510,7 +597,7 @@ export default function GuardrailsConfigPage() {
             );
         }
         if (configsResult.status === "fulfilled") {
-            setConfigs(configsResult.value.items);
+            setLegacyConfigs(configsResult.value.items);
         } else {
             setConfigsError(
                 configsResult.reason instanceof Error
@@ -524,10 +611,151 @@ export default function GuardrailsConfigPage() {
         if (modelsResult.status === "fulfilled") {
             setChatModels(modelsResult.value);
         }
+        const nextProducts = productsResult.status === "fulfilled" ? productsResult.value : [];
+        const nextLibraries = librariesResult.status === "fulfilled" ? librariesResult.value : [];
+        setProducts(nextProducts);
+        setLibraries(nextLibraries);
+        const initialProduct =
+            nextLibraries[0]?.knowledge_product_id ?? nextProducts[0]?.id ?? "";
+        setProductId(initialProduct);
+        const found = nextLibraries.find(
+            (item) => item.knowledge_product_id === initialProduct,
+        );
+        if (found) {
+            try {
+                await openLibrary(found.id);
+            } catch (exc) {
+                setConfigsError(describeError(exc));
+            }
+        }
         setLoading(false);
-    }, []);
+    }, [openLibrary]);
 
-    useEffect(() => { load(); }, [load]);
+    useEffect(() => { void load(); }, [load]);
+
+    useEffect(() => {
+        if (!library || !versionId) {
+            setVersionDetail(null);
+            setVersionDiff(null);
+            return;
+        }
+        let alive = true;
+        setVersionDetail(null);
+        setVersionDiff(null);
+        void (async () => {
+            try {
+                const detail = await getGuardLibraryVersion(library.library.id, versionId);
+                if (!alive) return;
+                setVersionDetail(detail);
+                const chosen = library.versions.find((item) => item.id === versionId);
+                const previous = library.versions.find(
+                    (item) => item.version_no === (chosen?.version_no ?? 0) - 1,
+                );
+                if (!previous) {
+                    setVersionDiff(null);
+                    return;
+                }
+                try {
+                    const diff = await diffGuardLibraryVersions(
+                        library.library.id,
+                        versionId,
+                        previous.id,
+                    );
+                    if (alive) setVersionDiff(diff);
+                } catch {
+                    if (alive) setVersionDiff(null);
+                }
+            } catch (exc) {
+                if (alive) setConfigsError(describeError(exc));
+            }
+        })();
+        return () => { alive = false; };
+    }, [library, versionId]);
+
+    const refresh = async () => {
+        setBusy(true);
+        setConfigsError(null);
+        try {
+            const [nextLibraries, legacyResponse] = await Promise.all([
+                listGuardLibraries(),
+                listGuardrailsConfigs(),
+            ]);
+            setLibraries(nextLibraries);
+            setLegacyConfigs(legacyResponse.items ?? []);
+            const found = nextLibraries.find(
+                (item) => item.knowledge_product_id === productId,
+            );
+            if (found) {
+                await openLibrary(found.id, versionId);
+            } else {
+                setLibrary(null);
+                setVersionId(null);
+                setVersionDetail(null);
+                setVersionDiff(null);
+            }
+        } catch (exc) {
+            setConfigsError(describeError(exc));
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const onProductChange = async (nextProductId: string) => {
+        setProductId(nextProductId);
+        setImportIds([]);
+        setConfigsError(null);
+        const found = libraries.find(
+            (item) => item.knowledge_product_id === nextProductId,
+        );
+        if (!found) {
+            setLibrary(null);
+            setVersionId(null);
+            setVersionDetail(null);
+            setVersionDiff(null);
+            return;
+        }
+        setBusy(true);
+        try {
+            await openLibrary(found.id);
+        } catch (exc) {
+            setConfigsError(describeError(exc));
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const onCreateLibrary = async (event: FormEvent) => {
+        event.preventDefault();
+        if (!productId) {
+            setConfigsError("Pick a Knowledge Product first.");
+            return;
+        }
+        setBusy(true);
+        setConfigsError(null);
+        try {
+            const created = await createGuardLibrary({
+                knowledge_product_id: productId,
+                import_config_ids: importIds,
+            });
+            setLibrary(created);
+            setLibraries((prev) => [
+                ...prev.filter((item) => item.id !== created.library.id),
+                created.library,
+            ]);
+            setImportIds([]);
+            setVersionId(
+                created.library.active_version_id ??
+                    created.head_version_id ??
+                    created.versions[0]?.id ??
+                    null,
+            );
+        } catch (exc) {
+            setConfigsError(describeError(exc));
+            await listGuardLibraries().then(setLibraries).catch(() => undefined);
+        } finally {
+            setBusy(false);
+        }
+    };
 
     const resetForm = () => {
         setFormName("");
@@ -539,6 +767,7 @@ export default function GuardrailsConfigPage() {
         setEditingId(null);
         setShowForm(false);
         setFormError(null);
+        setCommitMessage("");
     };
 
     // Selecting a guard seeds its parameters from the catalog defaults. Deselecting
@@ -567,7 +796,7 @@ export default function GuardrailsConfigPage() {
         setFormError(null);
     };
 
-    const openEdit = (c: GuardrailsConfig) => {
+    const openEdit = (c: GuardConfigSnapshot) => {
         const saved = c.settings ?? {};
         const seeded: Record<string, ParamValues> = {};
         for (const id of c.guards) {
@@ -586,6 +815,7 @@ export default function GuardrailsConfigPage() {
         );
         setFormMode(c.mode);
         setEditingId(c.id);
+        setCommitMessage("");
         setShowForm(true);
         setFormError(null);
     };
@@ -618,78 +848,121 @@ export default function GuardrailsConfigPage() {
             setFormError("Give the config a name and select at least one validator.");
             return;
         }
+        if (!library || !selectedVersion) {
+            setFormError("Select a guard library version first.");
+            return;
+        }
+        const message = commitMessage.trim();
+        if (!message) {
+            setFormError("Commit message is required.");
+            return;
+        }
         setSaving(true);
         setFormError(null);
         const settings = buildSettings(selectedGuards, formParams, formJudgeModel);
         try {
-            if (editingId) {
-                await updateGuardrailsConfig(editingId, {
-                    name: formName.trim(),
-                    description: formDescription.trim() || undefined,
-                    guards: formGuards,
-                    mode: formMode,
-                    settings,
-                });
-            } else {
-                await createGuardrailsConfig({
-                    name: formName.trim(),
-                    description: formDescription.trim() || undefined,
-                    guards: formGuards,
-                    mode: formMode,
-                    settings,
-                });
-            }
+            const body = {
+                name: formName.trim(),
+                description: formDescription.trim() || null,
+                guards: formGuards,
+                mode: formMode,
+                settings,
+                message,
+                expected_head: selectedVersion.commit_sha,
+            };
+            const result = editingId
+                ? await updateGuardLibraryConfig(
+                      library.library.id,
+                      selectedVersion.id,
+                      editingId,
+                      body,
+                  )
+                : await createGuardLibraryConfig(
+                      library.library.id,
+                      selectedVersion.id,
+                      body,
+                  );
             resetForm();
-            await load();
+            await openLibrary(library.library.id, result.version.id);
         } catch (e) {
             console.error("Save failed", e);
-            setFormError(e instanceof Error ? e.message : "Save failed");
+            setFormError(describeError(e));
         } finally {
             setSaving(false);
         }
     };
 
     const runDelete = async () => {
-        if (!pendingDelete) return;
+        if (!pendingDelete || !library || !selectedVersion) return;
+        const message = deleteMessage.trim();
+        if (!message) {
+            setConfigsError("Commit message is required to delete a config.");
+            return;
+        }
         setDeleting(true);
         try {
-            await deleteGuardrailsConfig(pendingDelete.id);
+            const result = await deleteGuardLibraryConfig(
+                library.library.id,
+                selectedVersion.id,
+                pendingDelete.id,
+                { message, expected_head: selectedVersion.commit_sha },
+            );
             setPendingDelete(null);
-            await load();
+            setDeleteMessage("");
+            await openLibrary(library.library.id, result.version.id);
         } catch (e) {
             console.error("Delete failed", e);
+            setConfigsError(describeError(e));
         } finally {
             setDeleting(false);
         }
     };
 
-    const handleToggleActive = async (c: GuardrailsConfig) => {
+    const openVersionModal = () => {
+        const nextNo = (versions[0]?.version_no ?? 0) + 1;
+        setVersionBaseId(
+            selectedVersion?.id ??
+                library?.library.active_version_id ??
+                versions[0]?.id ??
+                "",
+        );
+        setVersionMessage(`Create version v${nextNo}`);
+        setVersionModalOpen(true);
+    };
+
+    const submitVersion = async (event: FormEvent) => {
+        event.preventDefault();
+        if (!library) return;
+        const message = versionMessage.trim();
+        if (!message) {
+            setConfigsError("Version message is required.");
+            return;
+        }
+        setBusy(true);
         try {
-            await updateGuardrailsConfig(c.id, { is_active: !c.is_active });
-            await load();
-        } catch (e) {
-            console.error("Toggle failed", e);
+            const created = await createGuardLibraryVersion(library.library.id, {
+                base_version_id: versionBaseId || undefined,
+                message,
+            });
+            setVersionModalOpen(false);
+            await openLibrary(library.library.id, created.id);
+        } catch (exc) {
+            setConfigsError(describeError(exc));
+        } finally {
+            setBusy(false);
         }
     };
 
-    /** A copy of one config under a free name. The settings travel as they are, so a pinned
-     *  judge model and every policy come with it. */
-    const handleDuplicate = async (c: GuardrailsConfig) => {
-        const taken = new Set(configs.map((existing) => existing.name));
-        let name = `${c.name} copy`;
-        for (let n = 2; taken.has(name); n += 1) name = `${c.name} copy ${n}`;
+    const onActivateVersion = async (version: GuardLibraryVersion) => {
+        if (!library) return;
+        setBusy(true);
         try {
-            await createGuardrailsConfig({
-                name,
-                description: c.description || undefined,
-                guards: [...c.guards],
-                mode: c.mode,
-                settings: c.settings,
-            });
-            await load();
-        } catch (e) {
-            console.error("Duplicate failed", e);
-            setConfigsError(e instanceof Error ? e.message : "Could not duplicate the config.");
+            await activateGuardLibraryVersion(library.library.id, version.id);
+            await openLibrary(library.library.id, version.id);
+        } catch (exc) {
+            setConfigsError(describeError(exc));
+        } finally {
+            setBusy(false);
         }
     };
 
@@ -727,13 +1000,38 @@ export default function GuardrailsConfigPage() {
                         </p>
                     </div>
                 </div>
-                <button
-                    className="btn btn-primary"
-                    onClick={() => { resetForm(); setShowForm(true); }}
-                >
-                    <IconPlus size={14} />
-                    New Config
-                </button>
+                <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                    <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => void refresh()}
+                        disabled={busy}
+                    >
+                        <IconRefresh size={14} />
+                        Refresh
+                    </button>
+                    {library && (
+                        <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            onClick={openVersionModal}
+                            disabled={busy}
+                        >
+                            <IconPlus size={14} />
+                            New version
+                        </button>
+                    )}
+                    {library && selectedVersion && (
+                        <button
+                            className="btn btn-primary"
+                            onClick={() => { resetForm(); setShowForm(true); }}
+                            disabled={busy}
+                        >
+                            <IconPlus size={14} />
+                            New Config
+                        </button>
+                    )}
+                </div>
             </div>
 
             {catalogError && (
@@ -748,7 +1046,193 @@ export default function GuardrailsConfigPage() {
                 </div>
             )}
 
-            {showForm && (
+            <section className="sd-profiles">
+                <div className="sd-product">
+                    <div className="sd-field">
+                        <label htmlFor="guard-product">Knowledge Product</label>
+                        <select
+                            className="input"
+                            id="guard-product"
+                            value={productId}
+                            onChange={(event) => void onProductChange(event.target.value)}
+                            disabled={busy}
+                        >
+                            <option value="">Pick a product</option>
+                            {products.map((product) => (
+                                <option key={product.id} value={product.id}>
+                                    {product.name}
+                                </option>
+                            ))}
+                        </select>
+                    </div>
+                </div>
+            </section>
+
+            {configsError && (
+                <div className="gr-catalog-error" style={{ marginBottom: "1rem" }}>
+                    <p>{configsError}</p>
+                    <button type="button" className="btn btn-sm" onClick={() => void load()}>
+                        Retry
+                    </button>
+                </div>
+            )}
+
+            {loading ? (
+                <p className="gr-loading">Loading guard config libraries...</p>
+            ) : !productId ? (
+                <div className="gr-empty">
+                    <p>Pick a Knowledge Product to open its guard library.</p>
+                </div>
+            ) : !library ? (
+                !matchingLibrary ? (
+                    <section className="panel" style={{ padding: "1.25rem", display: "grid", gap: "0.9rem" }}>
+                        <div>
+                            <h2 className="sd-section-title">
+                                No guard library for {selectedProduct?.name ?? "this Knowledge Product"} yet
+                            </h2>
+                            <p className="fabric-meta" style={{ marginTop: "0.35rem" }}>
+                                Create one bare Git repository. Each version can hold multiple guard
+                                configs and keep its own commit history; activate the version pipelines
+                                should read.
+                            </p>
+                        </div>
+                        <form onSubmit={onCreateLibrary} style={{ display: "grid", gap: "0.8rem" }}>
+                            {legacyForImport.length > 0 && (
+                                <div className="sd-field">
+                                    <span className="field-label">Import existing global configs (optional)</span>
+                                    <div style={{ display: "grid", gap: "0.35rem" }}>
+                                        {legacyForImport.map((config) => (
+                                            <label
+                                                key={config.id}
+                                                style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}
+                                            >
+                                                <input
+                                                    type="checkbox"
+                                                    checked={importIds.includes(config.id)}
+                                                    onChange={() =>
+                                                        setImportIds((prev) =>
+                                                            prev.includes(config.id)
+                                                                ? prev.filter((id) => id !== config.id)
+                                                                : [...prev, config.id],
+                                                        )
+                                                    }
+                                                />
+                                                <span>{config.name}</span>
+                                            </label>
+                                        ))}
+                                    </div>
+                                    <p className="field-hint">
+                                        Imported configs keep their UUIDs, so existing pipelines keep
+                                        working.
+                                    </p>
+                                </div>
+                            )}
+                            <div className="sd-form-actions">
+                                <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
+                                    <IconPlus size={14} />
+                                    {busy ? "Creating…" : "Create guard library"}
+                                </button>
+                            </div>
+                        </form>
+                    </section>
+                ) : (
+                    <p className="gr-loading">Loading guard library...</p>
+                )
+            ) : (
+                <>
+                    <div className="sd-profile-head">
+                        <div>
+                            <h2 className="sd-section-title">
+                                {library.library.knowledge_product_name ?? "Guard library"}
+                            </h2>
+                            <p className="fabric-meta">
+                                {versions.length} {versions.length === 1 ? "version" : "versions"} ·{" "}
+                                {library.library.active_version_id
+                                    ? `active v${library.library.active_version_no} (${library.library.active_config_count} configs)`
+                                    : "no active version"}
+                            </p>
+                        </div>
+                    </div>
+                    {selectedVersion && (
+                        <section className="panel" style={{ marginBottom: "1rem" }}>
+                            <div className="panel-header">
+                                <div className="sd-version-title">
+                                    <h3 className="panel-title sd-num">v{selectedVersion.version_no}</h3>
+                                    {selectedVersion.is_active && <StatusBadge status="active" />}
+                                    {isLatest && <span className="fabric-meta">latest version</span>}
+                                </div>
+                                <div className="sd-header-actions">
+                                    {!selectedVersion.is_active && (
+                                        <button
+                                            type="button"
+                                            className="btn btn-sm btn-secondary"
+                                            onClick={() => void onActivateVersion(selectedVersion)}
+                                            disabled={busy}
+                                        >
+                                            Activate version
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                            <div className="sd-version-body">
+                                <dl className="sd-facts">
+                                    <div>
+                                        <dt>Commit message</dt>
+                                        <dd>{selectedVersion.message}</dd>
+                                    </div>
+                                    <div>
+                                        <dt>Author</dt>
+                                        <dd>{selectedVersion.author}</dd>
+                                    </div>
+                                    <div>
+                                        <dt>Created</dt>
+                                        <dd>
+                                            {selectedVersion.created_at
+                                                ? formatRelativeTime(selectedVersion.created_at)
+                                                : "—"}
+                                        </dd>
+                                    </div>
+                                    <div>
+                                        <dt>Git tag / commit</dt>
+                                        <dd title={selectedVersion.commit_sha}>
+                                            {selectedVersion.tag} · {shortSha(selectedVersion.commit_sha)}
+                                        </dd>
+                                    </div>
+                                </dl>
+                                {versions.length > 1 && (
+                                    <div style={{ marginTop: "1rem" }}>
+                                        {versionDiff && versionDiff.changes.length > 0 ? (
+                                            <details className="panel" style={{ padding: "0.75rem" }}>
+                                                <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+                                                    Changes vs v{versionDiff.from_version.version_no}
+                                                </summary>
+                                                <div style={{ display: "grid", gap: "0.7rem", marginTop: "0.75rem" }}>
+                                                    {versionDiff.changes.map((change: GuardConfigDiff) => (
+                                                        <div key={`${change.change}-${change.slug ?? change.name}`}>
+                                                            <div style={{ marginBottom: "0.25rem" }}>
+                                                                <strong>{change.name}</strong>{" "}
+                                                                <span className="fabric-meta">{change.change}</span>
+                                                            </div>
+                                                            <pre className="prompt-diff">{change.diff || "No content diff"}</pre>
+                                                        </div>
+                                                    ))}
+                                                </div>
+                                            </details>
+                                        ) : (
+                                            <p className="fabric-meta" style={{ margin: 0 }}>
+                                                {versionDetail
+                                                    ? "No differences from the previous version."
+                                                    : "Loading changes…"}
+                                            </p>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        </section>
+                    )}
+                    <div className="prompt-layout">
+                        <div style={{ display: "grid", gap: "1rem", minWidth: 0 }}>
+                            {showForm && (
                 <div className="gr-card gr-form-card">
                     <h3>{editingId ? "Edit Config" : "Create Config"}</h3>
 
@@ -946,6 +1430,23 @@ export default function GuardrailsConfigPage() {
                         </p>
                     )}
 
+                    <label className="gr-label" htmlFor="gr-commit-message">
+                        Commit message
+                    </label>
+                    <input
+                        id="gr-commit-message"
+                        className="gr-input"
+                        value={commitMessage}
+                        maxLength={500}
+                        placeholder="What changed in this version?"
+                        onChange={(e) => setCommitMessage(e.target.value)}
+                    />
+                    <p className="field-hint">
+                        Saving commits to v{selectedVersion?.version_no ?? "this version"}. If the
+                        version is active, pipelines read the change immediately; otherwise activate
+                        the version when ready.
+                    </p>
+
                     <div className="gr-form-actions">
                         <button className="btn btn-secondary" onClick={resetForm}>Cancel</button>
                         <button
@@ -957,22 +1458,13 @@ export default function GuardrailsConfigPage() {
                         </button>
                     </div>
                 </div>
-            )}
+                            )}
 
-            {configsError && (
-                <div className="gr-catalog-error" style={{ marginBottom: "1rem" }}>
-                    <p>{configsError}</p>
-                    <button type="button" className="btn btn-sm" onClick={() => void load()}>
-                        Retry
-                    </button>
-                </div>
-            )}
-
-            {loading ? (
+            {!versionDetail || versionDetail.version.id !== selectedVersion?.id ? (
                 <p className="gr-loading">Loading configs...</p>
             ) : configs.length === 0 ? (
                 <div className="gr-empty">
-                    <p>No guardrails configurations yet.</p>
+                    <p>This version has no guardrails configurations yet.</p>
                     <p>Click "+ New Config" to create one.</p>
                 </div>
             ) : (
@@ -1016,16 +1508,56 @@ export default function GuardrailsConfigPage() {
                                 })}
                             </div>
                             <div className="gr-config-actions">
-                                <button className="btn btn-sm" onClick={() => handleToggleActive(c)}>
-                                    {c.is_active ? "Disable" : "Enable"}
+                                <button type="button" className="btn btn-sm" onClick={() => openEdit(c)}>
+                                    <IconEdit size={14} />
+                                    Edit
                                 </button>
-                                <button className="btn btn-sm" onClick={() => void handleDuplicate(c)}>Duplicate</button>
-                                <button className="btn btn-sm" onClick={() => openEdit(c)}>Edit</button>
-                                <button className="btn btn-sm btn-danger" onClick={() => setPendingDelete(c)}>Delete</button>
+                                <button
+                                    type="button"
+                                    className="btn btn-sm btn-danger"
+                                    onClick={() => { setPendingDelete(c); setDeleteMessage(""); }}
+                                >
+                                    <IconTrash size={14} />
+                                    Delete
+                                </button>
                             </div>
                         </div>
                     ))}
                 </div>
+            )}
+                        </div>
+                        <aside className="panel prompt-version-rail">
+                            <div className="panel-header">
+                                <h3 className="panel-title">Versions</h3>
+                                <span className="fabric-meta">{versions.length}</span>
+                            </div>
+                            <div style={{ display: "grid", gap: "0.5rem", padding: "0.75rem" }}>
+                                {versions.map((version) => (
+                                    <button
+                                        type="button"
+                                        key={version.id}
+                                        className={`prompt-version-item${
+                                            version.id === versionId ? " prompt-version-item--selected" : ""
+                                        }`}
+                                        onClick={() => setVersionId(version.id)}
+                                    >
+                                        <span className="prompt-version-item-head">
+                                            <strong>v{version.version_no}</strong>
+                                            {version.is_active && <StatusBadge status="active" />}
+                                        </span>
+                                        <span className="fabric-meta">{version.message}</span>
+                                        <span className="fabric-meta">
+                                            {version.author} ·{" "}
+                                            {version.created_at ? formatRelativeTime(version.created_at) : "—"} ·{" "}
+                                            {shortSha(version.commit_sha)} · {version.config_count}{" "}
+                                            {version.config_count === 1 ? "config" : "configs"}
+                                        </span>
+                                    </button>
+                                ))}
+                            </div>
+                        </aside>
+                    </div>
+                </>
             )}
 
             {pendingDelete && (
@@ -1047,9 +1579,20 @@ export default function GuardrailsConfigPage() {
                         </div>
                         <div className="modal-body">
                             <p className="gr-modal-body">
-                                <strong>{pendingDelete.name}</strong> stops applying to every chat
-                                that uses it. This cannot be undone.
+                                <strong>{pendingDelete.name}</strong> is removed from this version.
+                                Older Git versions keep their snapshot; the active version stops
+                                offering it.
                             </p>
+                            <label className="gr-label" htmlFor="gr-delete-message">
+                                Commit message
+                            </label>
+                            <input
+                                id="gr-delete-message"
+                                className="gr-input"
+                                value={deleteMessage}
+                                onChange={(e) => setDeleteMessage(e.target.value)}
+                                placeholder="Why are you deleting this config?"
+                            />
                         </div>
                         <div className="modal-footer">
                             <button
@@ -1064,12 +1607,86 @@ export default function GuardrailsConfigPage() {
                                 type="button"
                                 className="btn btn-sm btn-danger"
                                 onClick={() => void runDelete()}
-                                disabled={deleting}
+                                disabled={deleting || !deleteMessage.trim()}
                             >
                                 {deleting ? "Deleting…" : "Delete"}
                             </button>
                         </div>
                     </div>
+                </div>
+            )}
+
+            {versionModalOpen && library && (
+                <div
+                    className="modal-overlay"
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="guard-version-modal-title"
+                    onClick={() => setVersionModalOpen(false)}
+                >
+                    <form
+                        className="modal-panel modal-panel--md"
+                        onSubmit={submitVersion}
+                        onClick={(event) => event.stopPropagation()}
+                    >
+                        <div className="modal-header">
+                            <h2 className="modal-title" id="guard-version-modal-title">
+                                New guard version
+                            </h2>
+                            <button
+                                type="button"
+                                className="modal-close"
+                                onClick={() => setVersionModalOpen(false)}
+                                aria-label="Close"
+                            >
+                                ✕
+                            </button>
+                        </div>
+                        <div className="modal-body">
+                            <p className="fabric-meta">
+                                The new version starts as a copy of the selected base version. Then
+                                add, edit, or delete guard configs under it.
+                            </p>
+                            <label className="field-label" htmlFor="guard-version-base">
+                                Base version
+                            </label>
+                            <select
+                                id="guard-version-base"
+                                className="input"
+                                value={versionBaseId}
+                                onChange={(event) => setVersionBaseId(event.target.value)}
+                            >
+                                {versions.map((version) => (
+                                    <option key={version.id} value={version.id}>
+                                        v{version.version_no}
+                                        {version.is_active ? " (active)" : ""} · {version.message}
+                                    </option>
+                                ))}
+                            </select>
+                            <label className="field-label" htmlFor="guard-version-message">
+                                Version message
+                            </label>
+                            <input
+                                id="guard-version-message"
+                                className="input"
+                                value={versionMessage}
+                                maxLength={500}
+                                onChange={(event) => setVersionMessage(event.target.value)}
+                            />
+                        </div>
+                        <div className="modal-footer">
+                            <button
+                                type="button"
+                                className="btn btn-secondary"
+                                onClick={() => setVersionModalOpen(false)}
+                            >
+                                Cancel
+                            </button>
+                            <button type="submit" className="btn btn-primary" disabled={busy}>
+                                {busy ? "Creating…" : "Create version"}
+                            </button>
+                        </div>
+                    </form>
                 </div>
             )}
         </div>

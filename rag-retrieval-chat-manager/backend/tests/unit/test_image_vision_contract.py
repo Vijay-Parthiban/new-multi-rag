@@ -93,6 +93,7 @@ def test_a_text_images_product_serves_only_the_page_image_strategy() -> None:
         "hybrid",
         "self_rag",
         "corrective",
+        "adaptive",
     ]
 
 

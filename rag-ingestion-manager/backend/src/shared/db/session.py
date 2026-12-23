@@ -142,6 +142,7 @@ def _ensure_sqlite_columns(sqlite_path) -> None:
                 "image_embedding_model TEXT DEFAULT 'nvidia-embed-nemo3.5-1B-multimodal'",
             ),
             ("pipelines", "model_settings JSON"),
+            ("pipelines", "strategy_config JSON"),
             ("pipelines", "retrieve_limit INTEGER NOT NULL DEFAULT 20"),
             ("pipelines", "rerank_enabled BOOLEAN NOT NULL DEFAULT 1"),
             ("pipelines", "rerank_top_k INTEGER NOT NULL DEFAULT 5"),

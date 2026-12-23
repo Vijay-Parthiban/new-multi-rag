@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 from eval_core.attribution import (
@@ -48,7 +48,12 @@ def _retrieval_mode_for_pipeline(strategy: str, stores: Any) -> str:
     """The trace/config mode label that matches a knowledge-product strategy."""
     if strategy == KpStrategy.LEXICAL:
         return SearchMode.SPARSE.value
-    if strategy in (KpStrategy.HYBRID, KpStrategy.SELF_RAG, KpStrategy.CORRECTIVE):
+    if strategy in (
+        KpStrategy.HYBRID,
+        KpStrategy.SELF_RAG,
+        KpStrategy.CORRECTIVE,
+        KpStrategy.ADAPTIVE,
+    ):
         if getattr(stores, "qdrant_collection", None) and getattr(
             stores, "opensearch_index", None
         ):
@@ -94,10 +99,17 @@ class EvalRunConfig(BaseModel):
     seed: int | None = None
     # Rows the worker scores at the same time. Absent means the deployment's setting.
     row_concurrency: int | None = Field(default=None, ge=1, le=16)
+    # Evaluation funnel tier. `standard` runs the complete core metric suite;
+    # `fast` runs deterministic/retrieval checks and records skipped judge metrics
+    # with `tier_fast`; `deep` adds the optional context-entity and deep-judge calls.
+    evaluation_tier: Literal["fast", "standard", "deep"] = "standard"
     # RAG execution strategy
     rag_mode: str = "normal"  # "normal" | "self_corrective"
     self_corrective_max_loops: int = 3
     router_enabled: bool = False  # False by default for deterministic offline eval
+    # Strategy-specific settings copied from the resolved pipeline
+    # (relevance threshold, self-reflection revisions, Adaptive RAG routing).
+    strategy_config: dict[str, Any] | None = None
     # The LLM-as-judge for the RAGAS metrics. Empty means the service default
     # (`settings.ragas_judge_model`), so an existing caller keeps today's behaviour.
     judge_model: str | None = None
@@ -805,6 +817,7 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
         # run-level overrides, which lets a caller normalise retrieval depth or the
         # reranker across strategies without editing every pipeline record.
         updates["rag_strategy"] = strategy
+        updates["strategy_config"] = pipeline.get("strategy_config") or None
         updates["collection"] = stores.qdrant_collection
         updates["opensearch_index"] = stores.opensearch_index
         updates["pg_schema"] = stores.pg_schema
@@ -876,16 +889,25 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
     updates["judge_model_replaced"] = judge_replaced
     updates["rerank_model"] = rerank_model
     updates["rerank_model_replaced"] = rerank_replaced
-    updates["ragas_enabled"] = settings.ragas_enabled
+    evaluation_tier = body.config.evaluation_tier or "standard"
+    updates["evaluation_tier"] = evaluation_tier
+    if evaluation_tier == "fast":
+        updates["ragas_enabled"] = False
+        updates["deep_judge_metrics"] = False
+    elif evaluation_tier == "deep":
+        updates["ragas_enabled"] = settings.ragas_enabled
+        updates["deep_judge_metrics"] = True
+    else:
+        updates["ragas_enabled"] = settings.ragas_enabled
+        updates["deep_judge_metrics"] = (
+            bool(body.config.deep_judge_metrics)
+            if body.config.deep_judge_metrics is not None
+            else bool(getattr(settings, "ragas_deep_judge_enabled", False))
+        )
     updates["generation_model"] = (
         body.config.generation_model
         or (pipeline.get("chat_model") if pipeline else None)
         or settings.chat_model
-    )
-    updates["deep_judge_metrics"] = (
-        bool(body.config.deep_judge_metrics)
-        if body.config.deep_judge_metrics is not None
-        else bool(getattr(settings, "ragas_deep_judge_enabled", False))
     )
     updates["judge_same_as_generator"] = judge_model == updates["generation_model"]
 

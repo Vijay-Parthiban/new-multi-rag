@@ -9,17 +9,42 @@ import {
   listEvaluationRunItems,
 } from "../api";
 import TriadPanel, { STAGE_TONE, stageLabel } from "../components/TriadPanel";
+import {
+  type EvalStage,
+  type MetricBag,
+  STAGE_LABEL,
+  STAGE_ORDER,
+  allMetrics,
+  formatMetricValue,
+  headlineMetrics,
+  metricAuxiliary,
+  skipReasonLabel,
+} from "../utils/evalMetrics";
 
 /**
  * One evaluation run, in full.
  *
- * The summary at the top answers "is this pipeline good". The table answers "where is it
- * bad", which is the question that decides what to change. Each row carries its own three
- * triad scores and the stage those scores point at, and opens to show the passages the
- * retriever returned beside the passages the generator actually saw.
+ * The top of the page answers "is this pipeline good" with the stage diagnosis and
+ * configuration. The Full metrics details tab is the complete, grouped metric view
+ * (headline first, diagnostics optional). The Question rows tab answers "where is it
+ * bad": each row opens to its answer, expected answer, retrieved passages and row metrics.
  */
 
 const POLL_MS = 5000;
+
+type ScopeBlock = {
+  retrieval?: MetricBag;
+  reranker?: MetricBag;
+  generation?: MetricBag;
+  coverage?: Record<string, Record<string, number>>;
+  item_count?: number;
+};
+
+type RunAggregate = ScopeBlock & {
+  judge_failures?: number;
+  judge_error_rate?: number | null;
+  scopes?: Record<string, ScopeBlock>;
+};
 
 function parseRunId(pathname: string): string | null {
   const m = pathname.match(/^\/golden-evaluations\/runs\/([^/]+)/);
@@ -90,7 +115,7 @@ function ChunkList({
   tone,
 }: {
   title: string;
-  chunks: Array<Record<string, any>>;
+  chunks: Array<Record<string, unknown>>;
   tone: string;
 }) {
   if (!chunks.length) {
@@ -135,45 +160,56 @@ function ChunkList({
 
 function MetricBlock({
   title,
+  stage,
   metrics,
 }: {
   title: string;
-  metrics: Record<string, any> | null | undefined;
+  stage: EvalStage;
+  metrics: MetricBag | null | undefined;
 }) {
-  const entries = Object.entries(metrics || {}).filter(
-    ([, value]) => typeof value === "number" && Number.isFinite(value),
-  );
-  const extra = Object.entries(metrics || {}).filter(
-    ([key, value]) => key !== "skipped" && typeof value === "string" && value.trim(),
-  );
-  const skipped = (metrics?.skipped ?? {}) as Record<string, string>;
-  if (!entries.length && !extra.length && !Object.keys(skipped).length) return null;
-
+  const block = metrics || ({} as MetricBag);
+  const headline = headlineMetrics(stage, block);
+  const all = allMetrics(stage, block);
+  if (!all.length) return null;
+  const skipped = all.filter((row) => row.skipReason);
   return (
-    <div style={{ display: "grid", gap: "0.3rem", minWidth: 0 }}>
+    <div style={{ display: "grid", gap: "0.35rem", minWidth: 0 }}>
       <div style={{ fontSize: "0.7rem", fontWeight: 700, color: "#94a3b8" }}>{title}</div>
-      {entries.length > 0 && (
-        <div style={{ display: "flex", gap: "0.35rem 0.9rem", flexWrap: "wrap" }}>
-          {entries.map(([key, value]) => (
-            <span key={key} style={{ fontSize: "0.7rem", color: "#64748b" }}>
-              {key}{" "}
-              <strong className="mono" style={{ color: "#cbd5e1" }}>
-                {key.endsWith("_ms") ? `${Math.round(value)} ms` : value.toFixed(3)}
+      {headline.length > 0 ? (
+        <div style={{ display: "flex", gap: "0.3rem 0.9rem", flexWrap: "wrap" }}>
+          {headline.map(({ def, value, skipReason }) => (
+            <span key={def.key} title={def.description} style={{ fontSize: "0.7rem", color: "#64748b" }}>
+              {def.label}{" "}
+              <strong
+                className="mono"
+                style={{ color: value === undefined ? "#fbbf24" : "#cbd5e1" }}
+              >
+                {value === undefined ? "—" : formatMetricValue(def.key, value)}
               </strong>
+              {skipReason && (
+                <span style={{ color: "#fbbf24" }}> · {skipReasonLabel(skipReason)}</span>
+              )}
             </span>
           ))}
         </div>
+      ) : (
+        <span style={{ fontSize: "0.7rem", color: "#64748b" }}>No headline metrics for this block.</span>
       )}
-      {extra.map(([key, value]) => (
-        <span key={key} style={{ fontSize: "0.7rem", color: "#94a3b8" }}>
-          {key}: {String(value)}
-        </span>
-      ))}
-      {Object.keys(skipped).length > 0 && (
-        <span style={{ fontSize: "0.7rem", color: "#fbbf24" }}>
-          skipped: {Object.entries(skipped).map(([key, reason]) => `${key} (${reason})`).join(", ")}
-        </span>
-      )}
+      <details style={{ fontSize: "0.68rem", color: "#64748b" }}>
+        <summary style={{ cursor: "pointer" }}>
+          All row metrics ({all.length}){skipped.length ? ` · ${skipped.length} skipped` : ""}
+        </summary>
+        <div style={{ display: "grid", gap: "0.2rem", marginTop: "0.35rem" }}>
+          {all.map(({ def, value, skipReason }) => (
+            <span key={def.key} style={{ display: "flex", justifyContent: "space-between", gap: "0.75rem" }}>
+              <span>{def.label}</span>
+              <span className="mono" style={{ color: value === undefined ? "#fbbf24" : "#cbd5e1" }}>
+                {value === undefined ? skipReasonLabel(skipReason) || "Not scored" : formatMetricValue(def.key, value)}
+              </span>
+            </span>
+          ))}
+        </div>
+      </details>
     </div>
   );
 }
@@ -186,12 +222,165 @@ function RowMetrics({ item }: { item: EvalRunItemRow }) {
         padding: "0.65rem 0.75rem",
         display: "grid",
         gap: "0.7rem",
-        gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))",
+        gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))",
       }}
     >
-      <MetricBlock title="Retrieval metrics" metrics={item.retrieval_metrics} />
-      <MetricBlock title="Reranker metrics" metrics={item.rerank_metrics} />
-      <MetricBlock title="Generation metrics" metrics={item.generation_metrics} />
+      <MetricBlock title="Retrieval" stage="retrieval" metrics={item.retrieval_metrics} />
+      <MetricBlock title="Reranker" stage="reranker" metrics={item.rerank_metrics} />
+      <MetricBlock title="Generation" stage="generation" metrics={item.generation_metrics} />
+    </div>
+  );
+}
+
+/** Complete, grouped metric table for one run; raw stats stay under Diagnostics. */
+function FullMetricsPanel({ run }: { run: EvalRunResponse }) {
+  const agg = (run.aggregate_metrics || {}) as RunAggregate;
+  const scopeKeys = Object.keys(agg.scopes || {});
+  const [scope, setScope] = useState<string>("overall");
+  const [stage, setStage] = useState<EvalStage>("retrieval");
+  const [query, setQuery] = useState("");
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+
+  const block: ScopeBlock = scope === "overall" ? agg : agg.scopes?.[scope] || {};
+  const stageMetrics = (block[stage] || {}) as MetricBag;
+  const coverage = block.coverage?.[stage];
+  const itemCount = block.item_count ?? agg.item_count;
+  const allRows = allMetrics(stage, stageMetrics, coverage, itemCount);
+  const needle = query.trim().toLowerCase();
+  const rows = allRows.filter(({ def, skipReason }) => {
+    if (!showDiagnostics && !def.headline) return false;
+    if (!needle) return true;
+    return (
+      def.label.toLowerCase().includes(needle) ||
+      def.key.toLowerCase().includes(needle) ||
+      def.group.toLowerCase().includes(needle) ||
+      (skipReason || "").toLowerCase().includes(needle)
+    );
+  });
+  const skippedVisible = rows.filter((row) => row.skipReason).length;
+
+  return (
+    <div className="panel" style={{ marginBottom: "1rem" }}>
+      <div className="panel-header" style={{ flexWrap: "wrap", gap: "0.6rem" }}>
+        <div>
+          <h3 className="panel-title">Full metrics details</h3>
+          <span className="muted" style={{ fontSize: "0.72rem" }}>
+            {STAGE_LABEL[stage]} · {scope === "overall" ? "Overall" : scope === "core" ? "Core profile" : scope === "strategy" ? "Strategy profile" : scope} ·{" "}
+            {rows.length} metrics shown{skippedVisible ? ` · ${skippedVisible} not scored` : ""}
+          </span>
+        </div>
+        <div style={{ display: "flex", gap: "0.35rem", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className={`btn btn-sm ${scope === "overall" ? "btn-primary" : "btn-ghost"}`}
+            onClick={() => setScope("overall")}
+          >
+            Overall
+          </button>
+          {scopeKeys.map((key) => (
+            <button
+              key={key}
+              type="button"
+              className={`btn btn-sm ${scope === key ? "btn-primary" : "btn-ghost"}`}
+              onClick={() => setScope(key)}
+            >
+              {key === "core" ? "Core profile" : key === "strategy" ? "Strategy profile" : key}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div style={{ padding: "0.75rem 1rem", display: "grid", gap: "0.7rem" }}>
+        <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
+          {STAGE_ORDER.map((key) => (
+            <button
+              key={key}
+              type="button"
+              className={`btn btn-sm ${stage === key ? "btn-primary" : "btn-ghost"}`}
+              onClick={() => setStage(key)}
+            >
+              {STAGE_LABEL[key]}
+            </button>
+          ))}
+          <input
+            className="input"
+            placeholder="Filter metrics…"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            style={{ width: 210, marginLeft: "auto", fontSize: "0.8rem" }}
+          />
+          <label className="muted" style={{ display: "flex", gap: "0.35rem", alignItems: "center", fontSize: "0.75rem" }}>
+            <input
+              type="checkbox"
+              checked={showDiagnostics}
+              onChange={(e) => setShowDiagnostics(e.target.checked)}
+            />
+            diagnostics
+          </label>
+        </div>
+        {run.status === "running" || run.status === "queued" ? (
+          <p className="muted" style={{ fontSize: "0.75rem", margin: 0 }}>
+            This run is still {run.status}; metric values and coverage fill in as rows complete.
+          </p>
+        ) : null}
+        {rows.length === 0 ? (
+          <div className="panel-empty">
+            No metrics match this view.{!showDiagnostics ? " Enable diagnostics to see secondary and performance fields." : ""}
+          </div>
+        ) : (
+          <div className="repo-table-wrap">
+            <table className="repo-table" style={{ width: "100%" }}>
+              <thead>
+                <tr>
+                  <th>Metric</th>
+                  <th>Value</th>
+                  <th>Coverage</th>
+                  <th>Status / diagnostics</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map(({ def, value, coverage: covered, skipReason }) => {
+                  const aux = metricAuxiliary(stageMetrics, def.key);
+                  const hasAux = aux.stderr !== undefined || aux.ciLow !== undefined;
+                  return (
+                    <tr key={def.key}>
+                      <td>
+                        <div style={{ fontSize: "0.82rem", color: "#e2e8f0" }} title={def.description}>
+                          {def.label}
+                        </div>
+                        <div style={{ fontSize: "0.66rem", color: "#64748b", fontFamily: "monospace" }}>
+                          {def.key} · {def.group}
+                        </div>
+                      </td>
+                      <td className="mono" style={{ fontSize: "0.85rem", color: value === undefined ? "#fbbf24" : "#e2e8f0" }}>
+                        {value === undefined ? "—" : formatMetricValue(def.key, value)}
+                      </td>
+                      <td className="muted" style={{ fontSize: "0.75rem" }}>
+                        {covered !== undefined ? `${covered}/${itemCount ?? "?"} rows` : "—"}
+                      </td>
+                      <td style={{ fontSize: "0.72rem", color: skipReason ? "#fbbf24" : "#94a3b8" }}>
+                        {skipReason
+                          ? skipReasonLabel(skipReason)
+                          : value === undefined
+                            ? "Not scored"
+                            : def.headline
+                              ? "Complete"
+                              : "Diagnostic"}
+                        {showDiagnostics && hasAux && (
+                          <div className="mono" style={{ fontSize: "0.66rem", color: "#64748b", marginTop: 2 }}>
+                            {aux.stderr !== undefined && `± ${aux.stderr.toFixed(3)}`}
+                            {aux.ciLow !== undefined && aux.ciHigh !== undefined &&
+                              ` · 95% CI [${aux.ciLow.toFixed(3)}, ${aux.ciHigh.toFixed(3)}]`}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -206,6 +395,7 @@ export default function EvalRunDetailPage() {
   const [error, setError] = useState<string | null>(null);
   const [openItems, setOpenItems] = useState<Set<string>>(new Set());
   const [onlyProblems, setOnlyProblems] = useState(false);
+  const [view, setView] = useState<"metrics" | "rows">("metrics");
 
   const load = useCallback(async (id: string) => {
     const [r, rows] = await Promise.all([getEvaluationRun(id), listEvaluationRunItems(id)]);
@@ -220,8 +410,8 @@ export default function EvalRunDetailPage() {
       try {
         await load(runId);
         if (!cancelled) setError(null);
-      } catch (e: any) {
-        if (!cancelled) setError(e?.message || "Could not read this run.");
+      } catch (e: unknown) {
+        if (!cancelled) setError(e instanceof Error ? e.message : "Could not read this run.");
       }
     };
     void tick();
@@ -315,6 +505,10 @@ export default function EvalRunDetailPage() {
             <Stat label="Rerank" value={run.config?.rerank_enabled ? "on" : "off"} />
             <Stat label="Chat model" value={String(run.config?.generation_model ?? "—")} />
             <Stat label="Judge" value={String(run.config?.judge_model ?? "service default")} />
+            <Stat label="Tier" value={String(run.config?.evaluation_tier ?? "standard")} />
+            {typeof run.config?.row_concurrency === "number" && (
+              <Stat label="Parallel rows" value={String(run.config.row_concurrency)} />
+            )}
             <Stat
               label="Prompt"
               value={
@@ -347,136 +541,174 @@ export default function EvalRunDetailPage() {
 
       {run?.error_message && <div className="alert alert-warn">{run.error_message}</div>}
 
-      {run && <TriadPanel triad={diagnosis?.triad ?? {}} diagnosis={diagnosis} />}
+      {run && (
+        <TriadPanel
+          triad={diagnosis?.triad ?? {}}
+          diagnosis={diagnosis}
+          unscoredMessage={
+            run.config?.evaluation_tier === "fast"
+              ? "Fast tier skips LLM triad judges. Use Standard for complete core scoring or Deep audit for additional diagnostics."
+              : undefined
+          }
+        />
+      )}
 
-      <div className="panel">
-        <div className="panel-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "1rem" }}>
-          <span className="panel-title">Rows ({shown.length}{onlyProblems ? ` of ${items.length}` : ""})</span>
-          <label className="muted" style={{ fontSize: "0.75rem", display: "flex", gap: "0.35rem", alignItems: "center" }}>
-            <input type="checkbox" checked={onlyProblems} onChange={(e) => setOnlyProblems(e.target.checked)} />
-            only rows with a problem
-          </label>
+      {run && (
+        <div style={{ display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className={`btn btn-sm ${view === "metrics" ? "btn-primary" : "btn-ghost"}`}
+            onClick={() => setView("metrics")}
+          >
+            Full metrics details
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${view === "rows" ? "btn-primary" : "btn-ghost"}`}
+            onClick={() => setView("rows")}
+          >
+            Question rows ({items.length})
+          </button>
+          <span className="muted" style={{ fontSize: "0.75rem" }}>
+            {view === "metrics"
+              ? "All metrics grouped by stage, with scope, coverage and diagnostics filters."
+              : "Per-question answers, passages, scores and stage diagnosis."}
+          </span>
         </div>
+      )}
 
-        {!shown.length && (
-          <div className="panel-empty">
-            {items.length ? "Every scored row passed." : active ? "Waiting for the first row." : "No rows."}
+      {run && view === "metrics" && <FullMetricsPanel run={run} />}
+
+      {run && view === "rows" && (
+        <div className="panel">
+          <div className="panel-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "1rem" }}>
+            <span className="panel-title">Rows ({shown.length}{onlyProblems ? ` of ${items.length}` : ""})</span>
+            <label className="muted" style={{ fontSize: "0.75rem", display: "flex", gap: "0.35rem", alignItems: "center" }}>
+              <input type="checkbox" checked={onlyProblems} onChange={(e) => setOnlyProblems(e.target.checked)} />
+              only rows with a problem
+            </label>
           </div>
-        )}
 
-        {shown.map((item) => {
-          const open = openItems.has(item.item_id);
-          return (
-            <div key={item.item_id} style={{ borderTop: "1px solid rgba(148,163,184,0.12)", padding: "0.7rem 0.9rem" }}>
-              <div style={{ display: "flex", gap: "1rem", alignItems: "flex-start" }}>
-                <button
-                  className="btn btn-ghost btn-sm"
-                  style={{ flexShrink: 0, minWidth: 30 }}
-                  onClick={() => toggle(item.item_id)}
-                  aria-expanded={open}
-                >
-                  {open ? "−" : "+"}
-                </button>
-                <div style={{ flex: 1, display: "grid", gap: "0.35rem", minWidth: 0 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", gap: "1rem", flexWrap: "wrap" }}>
-                    <span style={{ fontSize: "0.85rem", color: "#e2e8f0" }}>{item.question ?? "(no question)"}</span>
-                    <MiniTriad item={item} />
-                  </div>
-                  <div style={{ display: "flex", gap: "1rem", alignItems: "baseline", flexWrap: "wrap" }}>
-                    <RowDiagnosis item={item} />
-                    {item.benchmark_scope && (
-                      <span
-                        className="status-badge"
-                        style={{
-                          background: "rgba(99,102,241,0.14)",
-                          color: "#a5b4fc",
-                          fontSize: "0.68rem",
-                        }}
-                      >
-                        {item.benchmark_scope === "core"
-                          ? "Core profile"
-                          : item.benchmark_scope === "strategy"
-                            ? "Strategy profile"
-                            : item.benchmark_scope}
-                      </span>
-                    )}
-                    {item.category && (
-                      <span style={{ fontSize: "0.7rem", color: "#64748b" }}>type: {item.category}</span>
-                    )}
-                    {item.status !== "completed" && (
-                      <span style={{ fontSize: "0.7rem", color: "#f87171" }}>{item.status}</span>
-                    )}
-                  </div>
-                  {item.error_message && (
-                    <span style={{ fontSize: "0.72rem", color: "#f87171" }}>{item.error_message}</span>
-                  )}
+          {!shown.length && (
+            <div className="panel-empty">
+              {items.length ? "Every scored row passed." : active ? "Waiting for the first row." : "No rows."}
+            </div>
+          )}
 
-                  {open && (
-                    <div style={{ display: "grid", gap: "0.6rem", marginTop: "0.5rem" }}>
-                      {(item.generated_turns?.length ?? 0) > 0 && (
-                        <div>
-                          <div style={{ fontSize: "0.72rem", fontWeight: 700, color: "#94a3b8", marginBottom: 3 }}>
-                            Conversation
-                          </div>
-                          <ol style={{ display: "grid", gap: "0.4rem", margin: 0, padding: 0, listStyle: "none" }}>
-                            {item.generated_turns!.map((turn, index) => (
-                              <li
-                                key={`${turn.role}-${index}`}
-                                style={{
-                                  display: "grid",
-                                  gridTemplateColumns: "64px 1fr",
-                                  gap: "0.6rem",
-                                  fontSize: "0.78rem",
-                                  lineHeight: 1.5,
-                                }}
-                              >
-                                <span
+          {shown.map((item) => {
+            const open = openItems.has(item.item_id);
+            return (
+              <div key={item.item_id} style={{ borderTop: "1px solid rgba(148,163,184,0.12)", padding: "0.7rem 0.9rem" }}>
+                <div style={{ display: "flex", gap: "1rem", alignItems: "flex-start" }}>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    style={{ flexShrink: 0, minWidth: 30 }}
+                    onClick={() => toggle(item.item_id)}
+                    aria-expanded={open}
+                  >
+                    {open ? "−" : "+"}
+                  </button>
+                  <div style={{ flex: 1, display: "grid", gap: "0.35rem", minWidth: 0 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: "1rem", flexWrap: "wrap" }}>
+                      <span style={{ fontSize: "0.85rem", color: "#e2e8f0" }}>{item.question ?? "(no question)"}</span>
+                      <MiniTriad item={item} />
+                    </div>
+                    <div style={{ display: "flex", gap: "1rem", alignItems: "baseline", flexWrap: "wrap" }}>
+                      <RowDiagnosis item={item} />
+                      {item.benchmark_scope && (
+                        <span
+                          className="status-badge"
+                          style={{
+                            background: "rgba(99,102,241,0.14)",
+                            color: "#a5b4fc",
+                            fontSize: "0.68rem",
+                          }}
+                        >
+                          {item.benchmark_scope === "core"
+                            ? "Core profile"
+                            : item.benchmark_scope === "strategy"
+                              ? "Strategy profile"
+                              : item.benchmark_scope}
+                        </span>
+                      )}
+                      {item.category && (
+                        <span style={{ fontSize: "0.7rem", color: "#64748b" }}>type: {item.category}</span>
+                      )}
+                      {item.status !== "completed" && (
+                        <span style={{ fontSize: "0.7rem", color: "#f87171" }}>{item.status}</span>
+                      )}
+                    </div>
+                    {item.error_message && (
+                      <span style={{ fontSize: "0.72rem", color: "#f87171" }}>{item.error_message}</span>
+                    )}
+
+                    {open && (
+                      <div style={{ display: "grid", gap: "0.6rem", marginTop: "0.5rem" }}>
+                        {(item.generated_turns?.length ?? 0) > 0 && (
+                          <div>
+                            <div style={{ fontSize: "0.72rem", fontWeight: 700, color: "#94a3b8", marginBottom: 3 }}>
+                              Conversation
+                            </div>
+                            <ol style={{ display: "grid", gap: "0.4rem", margin: 0, padding: 0, listStyle: "none" }}>
+                              {item.generated_turns!.map((turn, index) => (
+                                <li
+                                  key={`${turn.role}-${index}`}
                                   style={{
-                                    color: turn.role === "user" ? "#93c5fd" : "#94a3b8",
-                                    fontWeight: 600,
+                                    display: "grid",
+                                    gridTemplateColumns: "64px 1fr",
+                                    gap: "0.6rem",
+                                    fontSize: "0.78rem",
+                                    lineHeight: 1.5,
                                   }}
                                 >
-                                  {turn.role === "user" ? "User" : "Assistant"}
-                                </span>
-                                <span style={{ color: turn.role === "user" ? "#e2e8f0" : "#cbd5e1" }}>
-                                  {turn.content}
-                                </span>
-                              </li>
-                            ))}
-                          </ol>
-                        </div>
-                      )}
-                      <div>
-                        <div style={{ fontSize: "0.72rem", fontWeight: 700, color: "#94a3b8", marginBottom: 3 }}>
-                          Answer
-                        </div>
-                        <div style={{ fontSize: "0.78rem", color: "#cbd5e1", lineHeight: 1.55 }}>
-                          {item.generated_answer || "(empty)"}
-                        </div>
-                      </div>
-                      {item.ground_truth_answer && (
+                                  <span
+                                    style={{
+                                      color: turn.role === "user" ? "#93c5fd" : "#94a3b8",
+                                      fontWeight: 600,
+                                    }}
+                                  >
+                                    {turn.role === "user" ? "User" : "Assistant"}
+                                  </span>
+                                  <span style={{ color: turn.role === "user" ? "#e2e8f0" : "#cbd5e1" }}>
+                                    {turn.content}
+                                  </span>
+                                </li>
+                              ))}
+                            </ol>
+                          </div>
+                        )}
                         <div>
                           <div style={{ fontSize: "0.72rem", fontWeight: 700, color: "#94a3b8", marginBottom: 3 }}>
-                            Expected
+                            Answer
                           </div>
                           <div style={{ fontSize: "0.78rem", color: "#cbd5e1", lineHeight: 1.55 }}>
-                            {item.ground_truth_answer}
+                            {item.generated_answer || "(empty)"}
                           </div>
                         </div>
-                      )}
-                      <div style={{ display: "grid", gap: "0.75rem", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>
-                        <ChunkList title="Retrieved" chunks={item.retrieved_chunks ?? []} tone="#38bdf8" />
-                        <ChunkList title="After rerank (what the model read)" chunks={item.reranked_chunks ?? []} tone="#a78bfa" />
+                        {item.ground_truth_answer && (
+                          <div>
+                            <div style={{ fontSize: "0.72rem", fontWeight: 700, color: "#94a3b8", marginBottom: 3 }}>
+                              Expected
+                            </div>
+                            <div style={{ fontSize: "0.78rem", color: "#cbd5e1", lineHeight: 1.55 }}>
+                              {item.ground_truth_answer}
+                            </div>
+                          </div>
+                        )}
+                        <div style={{ display: "grid", gap: "0.75rem", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))" }}>
+                          <ChunkList title="Retrieved" chunks={item.retrieved_chunks ?? []} tone="#38bdf8" />
+                          <ChunkList title="After rerank (what the model read)" chunks={item.reranked_chunks ?? []} tone="#a78bfa" />
+                        </div>
+                        <RowMetrics item={item} />
                       </div>
-                      <RowMetrics item={item} />
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

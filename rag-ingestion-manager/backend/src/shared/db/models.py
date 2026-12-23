@@ -57,6 +57,7 @@ class RagStrategy(str, enum.Enum):
     # See rag_core.reflection on the retrieval side.
     SELF_RAG = "self_rag"
     CORRECTIVE = "corrective"
+    ADAPTIVE = "adaptive"
     # Reads the page-image vectors of a text-with-images product and answers from
     # the images themselves. It needs the vector store and no other.
     IMAGE_VISION = "image_vision"
@@ -431,6 +432,9 @@ class Pipeline(Base):
     # Sampling settings for the answering call, as JSON. Nullable, and a null
     # means the retrieval manager's service defaults apply.
     model_settings: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # Strategy-specific settings (relevance threshold, self-reflection revisions,
+    # Adaptive RAG routing and retrieval rounds), as JSON.
+    strategy_config: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

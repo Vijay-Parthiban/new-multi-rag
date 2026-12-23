@@ -57,6 +57,15 @@ Conversation lifecycle:
 show the 120-character preview or `Session <first 8>`, the message count and the last time, with a
 kebab menu offering **Delete conversation**.
 
+**Page refresh and pipeline selection.** `ChatPage` is mounted persistently by `AppLayout`, so it
+refreshes on every visit to `/chat` rather than remounting: pipelines, sessions, stats, datasets,
+guardrails configs and prompt templates reload, and the active session's messages reload when one
+is open. The chosen pipeline id is stored in `localStorage` under `chat.selectedPipelineId`; a
+refresh restores that pipeline, ignores stale responses, and updates its details in place. Changing
+pipeline clears the active conversation and seeds the retrieval mode, retrieval settings, prompt,
+guardrails and model settings from the saved pipeline. When saved pipeline settings change on a
+later visit, the working copies re-seed to the new values.
+
 Assistant messages render through `MarkdownMessage` (react-markdown, GFM, math, KaTeX). Source
 citations show the first 3 reranked chunks as `<source_locator> (Score: <rerank_score to 2dp>)`
 plus an `N sources` badge. There is no chunk inspector.
@@ -77,7 +86,7 @@ live progress (status, `items_completed/items_total`, aggregate metrics) and his
 | `DELETE` | `/chat/messages/{message_id}` | Delete one message |
 | `GET` | `/chat/messages/{message_id}/metrics` | Per-message metrics (polled) |
 | `GET` | `/chat/stats?limit=10` | Historical averages |
-| `GET` | `/api/pipelines` | Pipeline selector (8007) |
+| `GET` | `/api/pipelines` | Pipeline selector (8007), refreshed on every `/chat` visit |
 | `GET` | `/prompt-templates`, `/guardrails/configs` | Override selects (8001) |
 | `GET` | `/evaluate/datasets` | Golden dataset picker |
 | `POST` | `/evaluate/runs`, `GET /evaluate/runs/{id}` | In-page evaluation run |

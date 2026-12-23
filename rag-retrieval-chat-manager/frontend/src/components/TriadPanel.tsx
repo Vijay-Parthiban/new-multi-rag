@@ -103,12 +103,15 @@ export default function TriadPanel({
   triad,
   diagnosis,
   compact = false,
+  unscoredMessage,
 }: {
   triad: TriadScores;
   diagnosis?: RunDiagnosis | null;
   compact?: boolean;
+  unscoredMessage?: string;
 }) {
   const dominant = diagnosis?.dominant_stage ?? null;
+  const noScores = METRICS.every((spec) => triad?.[spec.key] == null);
   return (
     <div className="panel" style={{ padding: "1rem 1.1rem", display: "grid", gap: "0.9rem" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: "1rem" }}>
@@ -140,7 +143,19 @@ export default function TriadPanel({
         ))}
       </div>
 
-      {diagnosis?.summary && (
+      {noScores && unscoredMessage ? (
+        <div
+          style={{
+            fontSize: "0.82rem",
+            lineHeight: 1.5,
+            color: "#cbd5e1",
+            borderLeft: "3px solid #64748b",
+            paddingLeft: "0.7rem",
+          }}
+        >
+          {unscoredMessage}
+        </div>
+      ) : diagnosis?.summary ? (
         <div
           style={{
             fontSize: "0.82rem",
@@ -152,9 +167,9 @@ export default function TriadPanel({
         >
           {diagnosis.summary}
         </div>
-      )}
+      ) : null}
 
-      {diagnosis?.stage_counts && (
+      {!(noScores && unscoredMessage) && diagnosis?.stage_counts && (
         <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
           {(Object.keys(diagnosis.stage_counts) as DiagnosisStage[])
             .filter((stage) => diagnosis.stage_counts[stage] > 0)

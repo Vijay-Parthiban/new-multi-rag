@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import PageHeader from "../components/PageHeader";
@@ -10,7 +10,6 @@ import {
   DatasetProfileFile,
   destinationStoreLabel,
   EvalPipelineDefaults,
-  EvalRunItemRow,
   EvalRunResponse,
   DatasetCoveragePreview,
   GuardrailsConfig,
@@ -26,7 +25,6 @@ import {
   listPipelineRuns,
   listUploadedProfiles,
   listSyntheticProfiles,
-  listEvaluationRunItems,
   listGuardrailsConfigs,
   listPipelines,
   listPromptTemplates,
@@ -34,19 +32,36 @@ import {
   PromptTemplate,
 } from "../api";
 import { formatRelativeTime } from "../utils/format";
+import {
+  EvalStage,
+  headlineMetrics,
+  formatMetricValue,
+  skipReasonLabel,
+  STAGE_LABEL,
+  STAGE_ORDER,
+  type MetricBag,
+  type MetricDef,
+} from "../utils/evalMetrics";
 
 const PAGE_SIZE = 10;
 
 // The strategies this page can score. Retrieval-to-generation metrics read text passages;
 // the page-image strategy answers from page images, so it has nothing for them to read. The
 // route refuses it as well, so this is the copy and the frozen button, not the only gate.
-const EVALUABLE_STRATEGIES: readonly string[] = ["vector", "lexical", "hybrid", "self_rag", "corrective"];
+const EVALUABLE_STRATEGIES: readonly string[] = [
+  "vector",
+  "lexical",
+  "hybrid",
+  "self_rag",
+  "corrective",
+  "adaptive",
+];
 
 // Named once, so the check and the message can never disagree about which strategy it is.
 const VISION_STRATEGY = "image_vision";
 
 const VISION_BLOCK_MESSAGE =
-  "Image Vision RAG cannot be evaluated offline. Retrieval-to-generation scoring reads text passages, and this pipeline answers from page images. Pick a vector, keyword, hybrid, self-reflective or corrective pipeline.";
+  "Image Vision RAG cannot be evaluated offline. Retrieval-to-generation scoring reads text passages, and this pipeline answers from page images. Pick a vector, keyword, hybrid, self-reflective, corrective or adaptive pipeline.";
 
 // The two radios the page offers. A kind the selected profile does not hold is frozen,
 // not hidden, so the page says which dataset is missing.
@@ -55,17 +70,13 @@ const KIND_LABEL: Record<DatasetKind, string> = {
   multi_turn: "Multi-turn evaluation",
 };
 
-/** A rank correlation, timing, or strategy-rate diagnostic is not a quality score. */
-const NON_QUALITY =
-  /(_ms$|kendall_tau|mrr_delta|mrr_before|abstention_rate|grader_keep_rate|grader_reject_rate|grounding_rate|revision_rate)/;
-const isQualityKey = (key: string) => !NON_QUALITY.test(key.replace(/^mean_/, ""));
-
 /** The shape of a run's stored aggregate. */
 type Agg = {
   retrieval?: Record<string, number>;
   reranker?: Record<string, number>;
   generation?: Record<string, number>;
   coverage?: Record<string, Record<string, number>>;
+  item_count?: number;
   judge_failures?: number;
   judge_error_rate?: number | null;
   categories?: Record<
@@ -74,6 +85,7 @@ type Agg = {
       retrieval?: Record<string, number>;
       reranker?: Record<string, number>;
       generation?: Record<string, number>;
+      coverage?: Record<string, Record<string, number>>;
       item_count?: number;
     }
   >;
@@ -83,6 +95,7 @@ type Agg = {
       retrieval?: Record<string, number>;
       reranker?: Record<string, number>;
       generation?: Record<string, number>;
+      coverage?: Record<string, Record<string, number>>;
       item_count?: number;
     }
   >;
@@ -107,153 +120,170 @@ type ProfileSource = "synthetic" | "manual";
 const MEMORY_BLOCK_MESSAGE =
   "This dataset holds multi-turn conversations, and the selected pipeline has no session memory. Enable a Redis destination on its Knowledge Product, or pick a single-turn dataset.";
 
-function formatMetric(value: unknown): string {
-  if (typeof value !== "number" || Number.isNaN(value)) return "—";
-  return value.toFixed(3);
+function CoverageBadge({
+  covered,
+  total,
+}: {
+  covered: number | undefined;
+  total: number | undefined;
+}) {
+  if (covered === undefined) return null;
+  const partial = total !== undefined && covered < total;
+  return (
+    <span
+      style={{
+        fontSize: "0.66rem",
+        color: partial ? "var(--warning, #f59e0b)" : "var(--muted, #94a3b8)",
+      }}
+    >
+      {covered}/{total ?? "?"} rows
+    </span>
+  );
 }
 
-// MeanBarChart removed per request
+function MetricValueCard({
+  label,
+  metricKey,
+  value,
+  covered,
+  total,
+  skipReason,
+  description,
+  delta,
+  paired,
+}: {
+  label: string;
+  metricKey: string;
+  value: number | undefined;
+  covered: number | undefined;
+  total: number | undefined;
+  skipReason?: string;
+  description?: string;
+  delta?: number | null;
+  paired?: { n: number; ci95_low: number; ci95_high: number; p_value: number };
+}) {
+  const notScored = value === undefined;
+  return (
+    <div
+      title={description}
+      style={{
+        background: "var(--surface-2, rgba(255,255,255,0.04))",
+        border: `1px solid ${notScored ? "rgba(245,158,11,0.32)" : "var(--border)"}`,
+        borderRadius: 8,
+        padding: "0.55rem 0.75rem",
+        display: "flex",
+        flexDirection: "column",
+        gap: "0.15rem",
+        minWidth: 0,
+      }}
+    >
+      <span className="muted" style={{ fontSize: "0.72rem", lineHeight: 1.25 }}>
+        {label}
+      </span>
+      <span
+        className="mono"
+        style={{
+          fontSize: "1.05rem",
+          fontWeight: 700,
+          color: notScored ? "var(--muted, #94a3b8)" : undefined,
+        }}
+      >
+        {notScored ? "Not scored" : formatMetricValue(metricKey, value)}
+      </span>
+      <div style={{ display: "flex", gap: "0.4rem", alignItems: "center", flexWrap: "wrap" }}>
+        <CoverageBadge covered={covered} total={total} />
+        {skipReason && (
+          <span style={{ fontSize: "0.66rem", color: "var(--warning, #f59e0b)" }}>
+            {skipReasonLabel(skipReason)}
+          </span>
+        )}
+      </div>
+      {delta !== null && delta !== undefined && (
+        <span
+          className="mono"
+          style={{
+            fontSize: "0.68rem",
+            color: delta >= 0 ? "var(--success, #10b981)" : "var(--danger, #ef4444)",
+          }}
+        >
+          Δ {delta >= 0 ? "+" : ""}
+          {delta.toFixed(3)}
+        </span>
+      )}
+      {paired && (
+        <span
+          className="mono muted"
+          style={{ fontSize: "0.64rem", lineHeight: 1.35 }}
+          title="Candidate minus baseline over matched rows; paired bootstrap 95% CI and sign-flip p-value"
+        >
+          paired n={paired.n} · [{paired.ci95_low.toFixed(3)}, {paired.ci95_high.toFixed(3)}] · p={paired.p_value.toFixed(3)}
+        </span>
+      )}
+    </div>
+  );
+}
 
 function StageKpis({
   title,
+  stage,
   metrics,
+  coverage,
   itemCount,
 }: {
   title: string;
+  stage: EvalStage;
   metrics: Record<string, number> | undefined;
+  coverage?: Record<string, number>;
   itemCount?: number;
 }) {
-  const hasAnswerCorrectness =
-    typeof (metrics || {}).mean_answer_correctness === "number";
-  const entries = Object.entries(metrics || {}).filter(
-    ([k, v]) =>
-      typeof v === "number" &&
-      !(k === "mean_accuracy" && hasAnswerCorrectness),
-  );
-  const qualityValues = entries.filter(([k]) => isQualityKey(k)).map(([, v]) => v);
-  const avgQuality = qualityValues.length > 0
-    ? qualityValues.reduce((a, b) => a + b, 0) / qualityValues.length
-    : null;
-
+  const rows = headlineMetrics(stage, metrics as MetricBag, coverage, itemCount);
+  if (!rows.length) return null;
   return (
     <div className="panel" style={{ flex: 1, minWidth: 220 }}>
       <div className="panel-header">
         <h3 className="panel-title">{title}</h3>
         {itemCount !== undefined && (
-          <span className="muted" style={{ fontSize: "0.75rem" }}>{itemCount} items</span>
+          <span className="muted" style={{ fontSize: "0.72rem" }}>
+            {itemCount} items
+          </span>
         )}
       </div>
-      <div style={{ padding: "0.75rem 1rem", display: "grid", gap: "0.5rem" }}>
-        {avgQuality !== null && (
-          <div style={{ paddingBottom: "0.5rem", borderBottom: "1px solid var(--border)" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ fontSize: "0.85rem" }}>Avg quality</strong>
-              <strong className="mono">{formatMetric(avgQuality)}</strong>
-            </div>
-            {avgQuality < 0.65 && (
-              <div style={{ color: "#ef4444", fontSize: "0.75rem", marginTop: "0.25rem", fontWeight: 500 }}>
-                Category quality is poor
-              </div>
-            )}
+      <div style={{ padding: "0.65rem 0.85rem", display: "grid", gap: "0.45rem" }}>
+        {rows.map(({ def, value, coverage: covered, skipReason }) => (
+          <div
+            key={def.key}
+            title={def.description}
+            style={{ display: "flex", justifyContent: "space-between", gap: "0.75rem", alignItems: "baseline" }}
+          >
+            <span className="muted" style={{ fontSize: "0.78rem", lineHeight: 1.25 }}>
+              {def.label}
+            </span>
+            <span style={{ display: "flex", gap: "0.4rem", alignItems: "baseline", flexWrap: "wrap", justifyContent: "flex-end" }}>
+              <strong
+                className="mono"
+                style={{
+                  fontSize: "0.8rem",
+                  color: value === undefined ? "var(--warning, #f59e0b)" : undefined,
+                }}
+              >
+                {value === undefined ? "Not scored" : formatMetricValue(def.key, value)}
+              </strong>
+              {skipReason ? (
+                <span style={{ fontSize: "0.65rem", color: "var(--warning, #f59e0b)" }}>
+                  {skipReasonLabel(skipReason)}
+                </span>
+              ) : (
+                <span className="muted" style={{ fontSize: "0.65rem" }}>
+                  {covered ?? "—"}/{itemCount ?? "?"} rows
+                </span>
+              )}
+            </span>
           </div>
-        )}
-
-        {entries.length === 0 ? (
-          <span className="muted">No metrics yet</span>
-        ) : (
-          entries.map(([k, v]) => (
-            <div key={k} style={{ display: "flex", justifyContent: "space-between", gap: "1rem" }}>
-              <span className="muted" style={{ fontSize: "0.8rem" }}>
-                {k.replace(/^mean_/, "")}
-              </span>
-              <span className="mono">{formatMetric(v)}</span>
-            </div>
-          ))
-        )}
+        ))}
       </div>
     </div>
   );
 }
-
-// ── Canvas chart (bar) – no external deps ──────────────────────────────────
-function MetricsBarChart({ data }: { data: { label: string; value: number }[] }) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const W = canvas.width;
-    const H = canvas.height;
-    const PAD = { top: 16, right: 16, bottom: 36, left: 48 };
-    const chartW = W - PAD.left - PAD.right;
-    const chartH = H - PAD.top - PAD.bottom;
-    const barGap = 12;
-    const barW = Math.max(20, (chartW - barGap * (data.length - 1)) / Math.max(data.length, 1));
-    const isDark = document.documentElement.classList.contains("dark") ||
-      window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const textCol = isDark ? "rgba(200,212,233,0.85)" : "rgba(50,60,80,0.9)";
-    const gridCol = isDark ? "rgba(255,255,255,0.07)" : "rgba(0,0,0,0.07)";
-    const barCols = ["#3b82f6", "#10b981", "#f59e0b", "#8b5cf6", "#ef4444", "#06b6d4"];
-
-    ctx.clearRect(0, 0, W, H);
-
-    // Grid lines at 0, 0.25, 0.5, 0.75, 1
-    for (let t = 0; t <= 4; t++) {
-      const y = PAD.top + chartH - (t / 4) * chartH;
-      ctx.strokeStyle = gridCol;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(PAD.left, y);
-      ctx.lineTo(PAD.left + chartW, y);
-      ctx.stroke();
-      ctx.fillStyle = textCol;
-      ctx.font = "10px system-ui";
-      ctx.textAlign = "right";
-      ctx.fillText((t * 0.25).toFixed(2), PAD.left - 6, y + 3);
-    }
-
-    data.forEach((d, i) => {
-      // Signed metrics (tau / delta) use absolute magnitude for bar height
-      const magnitude = Math.abs(d.value || 0);
-      const bh = Math.min(1, magnitude <= 1 ? magnitude : Math.min(1, magnitude / Math.max(...data.map(x => Math.abs(x.value) || 1)))) * chartH;
-      const x = PAD.left + i * (barW + barGap);
-      const y = PAD.top + chartH - bh;
-      ctx.fillStyle = barCols[i % barCols.length];
-      ctx.beginPath();
-      ctx.roundRect(x, y, barW, bh, [4, 4, 0, 0]);
-      ctx.fill();
-
-      // Value label
-      ctx.fillStyle = textCol;
-      ctx.font = "bold 10px system-ui";
-      ctx.textAlign = "center";
-      ctx.fillText(d.value.toFixed(3), x + barW / 2, Math.max(PAD.top + 12, y - 4));
-
-      // Key label (rotated)
-      ctx.save();
-      ctx.translate(x + barW / 2, PAD.top + chartH + 6);
-      ctx.rotate(Math.PI / 5);
-      ctx.font = "10px system-ui";
-      ctx.textAlign = "left";
-      ctx.fillStyle = textCol;
-      ctx.fillText(d.label.replace(/^mean_/, ""), 0, 0);
-      ctx.restore();
-    });
-  }, [data]);
-
-  return (
-    <canvas
-      ref={canvasRef}
-      width={Math.max(280, data.length * 80)}
-      height={180}
-      style={{ display: "block", width: "100%", height: 180 }}
-    />
-  );
-}
-
-// ── Stage-filtered KPI panel with chart toggle ────────────────────────────
-type Stage = "retrieval" | "reranker" | "generation";
 
 function OverallKpis({
   agg,
@@ -264,34 +294,18 @@ function OverallKpis({
   baseline?: Agg | null;
   comparison?: RunComparisonResponse | null;
 }) {
-  const [stage, setStage] = useState<Stage>("retrieval");
-  const [showChart, setShowChart] = useState(false);
-
-  const stageMetrics: Record<string, number> | undefined = agg[stage];
-  // The standard error and interval ride beside their mean; they are not metrics of their
-  // own and would otherwise render as extra cards. BLEU/ROUGE/chrF stay in the stored block
-  // and the run detail, but they are string-overlap proxies, not headline quality.
-  const AUXILIARY = /^(stderr_|ci95_low_|ci95_high_)/;
-  const NOISE = /^mean_(bleu|rouge|chrf)$/;
-  const hasAnswerCorrectness =
-    typeof stageMetrics?.mean_answer_correctness === "number";
-  const entries = Object.entries(stageMetrics || {}).filter(
-    ([k, v]) =>
-      typeof v === "number" &&
-      !AUXILIARY.test(k) &&
-      !NOISE.test(k) &&
-      !(k === "mean_accuracy" && hasAnswerCorrectness),
+  const [stage, setStage] = useState<EvalStage>("retrieval");
+  const stageMetrics = agg[stage] as MetricBag | undefined;
+  const rows = headlineMetrics(
+    stage,
+    stageMetrics,
+    agg.coverage?.[stage],
+    agg.item_count,
   );
-  // The reasons a metric could not score are stored beside the numbers.
-  const skips =
-    ((stageMetrics as unknown as { skipped?: Record<string, string> } | undefined)?.skipped) ?? {};
-  const chartData = entries.map(([k, v]) => ({ label: k.replace(/^mean_/, ""), value: v }));
-
-  const STAGES: { key: Stage; label: string; emoji: string }[] = [
-    { key: "retrieval", label: "Retrieval", emoji: "🔍" },
-    { key: "reranker", label: "Reranker", emoji: "🔀" },
-    { key: "generation", label: "Generation", emoji: "✨" },
-  ];
+  const skipped = (stageMetrics?.skipped ?? {}) as Record<string, string>;
+  const skippedOther = Object.keys(skipped).filter(
+    (key) => !rows.some((row) => row.def.key === key),
+  );
 
   return (
     <div className="panel" style={{ marginBottom: "1rem" }}>
@@ -305,110 +319,59 @@ function OverallKpis({
               : ""}
           </span>
         )}
-        <div style={{ display: "flex", gap: "0.4rem" }}>
-          {STAGES.map(s => (
+        <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
+          {STAGE_ORDER.map((key) => (
             <button
-              key={s.key}
+              key={key}
               type="button"
-              className={`btn btn-sm ${stage === s.key ? "btn-primary" : "btn-ghost"}`}
-              onClick={() => setStage(s.key)}
+              className={`btn btn-sm ${stage === key ? "btn-primary" : "btn-ghost"}`}
+              onClick={() => setStage(key)}
             >
-              {s.emoji} {s.label}
+              {STAGE_LABEL[key]}
             </button>
           ))}
-          <button
-            type="button"
-            className={`btn btn-sm ${showChart ? "btn-primary" : "btn-ghost"}`}
-            onClick={() => setShowChart(prev => !prev)}
-            title="Toggle chart view"
-          >
-            📊 Chart
-          </button>
         </div>
       </div>
       <div style={{ padding: "0.75rem 1rem" }}>
-        {entries.length === 0 ? (
-          <span className="muted">No metrics for {stage} yet</span>
-        ) : showChart ? (
-          <MetricsBarChart data={chartData} />
+        <p className="muted" style={{ fontSize: "0.72rem", margin: "0 0 0.65rem" }}>
+          Headline quality KPIs with per-metric row coverage. Full metrics, confidence intervals,
+          latency and token diagnostics are under <strong>Open full metrics details</strong>.
+        </p>
+        {rows.length === 0 ? (
+          <span className="muted">No headline metrics for {STAGE_LABEL[stage]} yet</span>
         ) : (
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))", gap: "0.75rem" }}>
-            {entries.map(([k, v]) => {
-              const short = k.replace(/^mean_/, "");
-              const count = agg.coverage?.[stage]?.[short];
-              const base = baseline?.[stage]?.[k];
-              const delta = typeof base === "number" ? v - base : null;
-              const paired = comparison?.stages?.[stage]?.[short];
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fill, minmax(165px, 1fr))",
+              gap: "0.7rem",
+            }}
+          >
+            {rows.map(({ def, value, coverage, skipReason }) => {
+              const base = baseline?.[stage]?.[`mean_${def.key}`];
+              const delta = typeof base === "number" && typeof value === "number" ? value - base : null;
+              const paired = comparison?.stages?.[stage]?.[def.key];
               return (
-              <div
-                key={k}
-                style={{
-                  background: "var(--surface-2, rgba(255,255,255,0.04))",
-                  border: "1px solid var(--border)",
-                  borderRadius: 8,
-                  padding: "0.6rem 0.9rem",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "0.2rem",
-                }}
-              >
-                <span className="muted" style={{ fontSize: "0.75rem" }}>
-                  {short}
-                  {count !== undefined ? ` · ${count} rows` : ""}
-                </span>
-                <span className="mono" style={{ fontSize: "1.1rem", fontWeight: 700 }}>{formatMetric(v)}</span>
-                {typeof stageMetrics?.[`ci95_low_${short}`] === "number" &&
-                  typeof stageMetrics?.[`ci95_high_${short}`] === "number" && (
-                    <span className="mono muted" style={{ fontSize: "0.7rem" }}>
-                      95% CI {formatMetric(stageMetrics[`ci95_low_${short}`])}–
-                      {formatMetric(stageMetrics[`ci95_high_${short}`])}
-                    </span>
-                  )}
-                {delta !== null && (
-                  <span
-                    className="mono"
-                    style={{
-                      fontSize: "0.72rem",
-                      color: delta >= 0 ? "var(--success, #10b981)" : "var(--danger, #ef4444)",
-                    }}
-                  >
-                    Δ {delta >= 0 ? "+" : ""}
-                    {delta.toFixed(3)}
-                  </span>
-                )}
-                {paired && (
-                  <span
-                    className="mono muted"
-                    style={{ fontSize: "0.68rem", lineHeight: 1.4 }}
-                    title="Candidate minus baseline over matched rows; paired bootstrap 95% CI and sign-flip p-value"
-                  >
-                    paired n={paired.n} · CI [{paired.ci95_low.toFixed(3)},{" "}
-                    {paired.ci95_high.toFixed(3)}] · p={paired.p_value.toFixed(3)}
-                  </span>
-                )}
-                <div style={{
-                  height: 4,
-                  borderRadius: 2,
-                  background: "var(--border)",
-                  marginTop: 2,
-                  overflow: "hidden",
-                }}>
-                  <div style={{
-                    height: "100%",
-                    // Support signed metrics (e.g. kendall_tau, mrr_delta) without clipping to junk
-                    width: `${Math.min(100, Math.abs(v) <= 1 ? Math.abs(v) * 100 : Math.min(100, Math.abs(v)))}%`,
-                    background: (v >= 0.85 || (v < 0 && v > -0.15)) ? "#10b981" : Math.abs(v) >= 0.65 ? "#3b82f6" : "#ef4444",
-                    borderRadius: 2,
-                  }} />
-                </div>
-              </div>
+                <MetricValueCard
+                  key={def.key}
+                  label={def.label}
+                  metricKey={def.key}
+                  value={value}
+                  covered={coverage}
+                  total={agg.item_count}
+                  skipReason={skipReason}
+                  description={def.description}
+                  delta={delta}
+                  paired={paired}
+                />
               );
             })}
           </div>
         )}
-        {Object.keys(skips).length > 0 && (
-          <p className="muted" style={{ fontSize: "0.75rem", margin: "0.6rem 0 0" }}>
-            Not scored: {Object.entries(skips).map(([key, reason]) => `${key} (${reason})`).join(", ")}
+        {skippedOther.length > 0 && (
+          <p className="muted" style={{ fontSize: "0.72rem", margin: "0.6rem 0 0" }}>
+            {skippedOther.length} additional diagnostic/strategy field{skippedOther.length === 1 ? "" : "s"} not scored
+            (see <strong>Open full metrics details</strong> for reasons).
           </p>
         )}
       </div>
@@ -416,128 +379,117 @@ function OverallKpis({
   );
 }
 
-function RubricTable({ items, status }: { items: EvalRunItemRow[], status?: string }) {
-  const [rubricCategory, setRubricCategory] = useState("all");
+function ProfileComparison({ agg }: { agg: Agg }) {
+  const scopes = Object.entries(agg.scopes || {});
+  const [stage, setStage] = useState<EvalStage>("retrieval");
+  if (!scopes.length) return null;
 
-  const categories = useMemo(() => {
-    const cats = Array.from(new Set(items.map(i => i.category || "Uncategorized")));
-    return ["all", ...cats.sort()];
-  }, [items]);
-
-  const filtered = rubricCategory === "all"
-    ? items
-    : items.filter(i => (i.category || "Uncategorized") === rubricCategory);
-
-  const dist = useMemo(() => {
-    const buckets = {
-      retrieval: { excellent: 0, good: 0, poor: 0, total: 0 },
-      reranker: { excellent: 0, good: 0, poor: 0, total: 0 },
-      generation: { excellent: 0, good: 0, poor: 0, total: 0 },
-    };
-
-    filtered.forEach((item) => {
-      // Retrieval Score
-      if (item.retrieval_metrics) {
-        const rm = item.retrieval_metrics;
-        const rVals = [rm.precision, rm.recall, rm.mrr, rm.hit].filter((v): v is number => typeof v === "number");
-        if (rVals.length > 0) {
-          const score = rVals.reduce((a, b) => a + b, 0) / rVals.length;
-          buckets.retrieval.total++;
-          if (score >= 0.85) buckets.retrieval.excellent++;
-          else if (score >= 0.65) buckets.retrieval.good++;
-          else buckets.retrieval.poor++;
-        }
-      }
-
-      // Reranker Score (using ndcg primarily as MRR delta is unbounded)
-      if (item.rerank_metrics?.ndcg !== undefined) {
-        const score = item.rerank_metrics.ndcg;
-        buckets.reranker.total++;
-        if (score >= 0.85) buckets.reranker.excellent++;
-        else if (score >= 0.65) buckets.reranker.good++;
-        else buckets.reranker.poor++;
-      }
-
-      // Generation Score
-      if (item.generation_metrics) {
-        const gm = item.generation_metrics;
-        const gVals = [gm.faithfulness, gm.answer_correctness ?? gm.accuracy, gm.answer_relevancy].filter(
-          (v): v is number => typeof v === "number",
-        );
-        if (gVals.length > 0) {
-          const score = gVals.reduce((a, b) => a + b, 0) / gVals.length;
-          buckets.generation.total++;
-          if (score >= 0.85) buckets.generation.excellent++;
-          else if (score >= 0.65) buckets.generation.good++;
-          else buckets.generation.poor++;
-        }
-      }
-    });
-    return buckets;
-  }, [filtered]);
-
-  const p = (qty: number, total: number) => {
-    if (total === 0) return "—";
-    return `${Math.round((qty / total) * 100)}%`;
-  };
-
-  if (items.length === 0) {
-    return <p className="muted" style={{ padding: "1rem" }}>{status === "completed" ? "No valid metrics found." : "Run is not complete yet."}</p>;
+  const perScope = scopes.map(([name, block]) => ({
+    name,
+    itemCount: block.item_count ?? agg.item_count,
+    rows: new Map(
+      headlineMetrics(
+        stage,
+        block[stage] as MetricBag | undefined,
+        block.coverage?.[stage],
+        block.item_count,
+      ).map((row) => [row.def.key, row]),
+    ),
+  }));
+  const definitions = new Map<string, MetricDef>();
+  for (const scope of perScope) {
+    for (const row of scope.rows.values()) {
+      if (!definitions.has(row.def.key)) definitions.set(row.def.key, row.def);
+    }
   }
+  const ordered = [...definitions.values()];
 
   return (
-    <>
-      <div style={{ padding: "0.75rem 1rem", display: "flex", alignItems: "center", gap: "0.75rem" }}>
-        <label className="muted" style={{ fontSize: "0.85rem" }}>Filter by category:</label>
-        <select
-          className="input"
-          style={{ width: "auto", minWidth: 180 }}
-          value={rubricCategory}
-          onChange={(e) => setRubricCategory(e.target.value)}
-        >
-          {categories.map(c => (
-            <option key={c} value={c}>{c === "all" ? "All Categories" : c}</option>
+    <div className="panel" style={{ marginBottom: "1rem" }}>
+      <div className="panel-header" style={{ flexWrap: "wrap", gap: "0.5rem" }}>
+        <h3 className="panel-title">Metrics by benchmark profile</h3>
+        <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
+          {STAGE_ORDER.map((key) => (
+            <button
+              key={key}
+              type="button"
+              className={`btn btn-sm ${stage === key ? "btn-primary" : "btn-ghost"}`}
+              onClick={() => setStage(key)}
+            >
+              {STAGE_LABEL[key]}
+            </button>
           ))}
-        </select>
-        <span className="muted" style={{ fontSize: "0.8rem" }}>
-          {filtered.length} of {items.length} items
-        </span>
+        </div>
       </div>
-      <table className="repo-table" style={{ width: "100%" }}>
-        <thead>
-          <tr>
-            <th>Stage</th>
-            <th style={{ color: "var(--success, #10b981)" }}>Excellent (≥ 85%)</th>
-            <th style={{ color: "var(--accent, #3b82f6)" }}>Good (65% - 84%)</th>
-            <th style={{ color: "var(--error, #ef4444)" }}>Poor (&lt; 65%)</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>Retrieval</strong></td>
-            <td className="mono">{p(dist.retrieval.excellent, dist.retrieval.total)}</td>
-            <td className="mono">{p(dist.retrieval.good, dist.retrieval.total)}</td>
-            <td className="mono">{p(dist.retrieval.poor, dist.retrieval.total)}</td>
-          </tr>
-          <tr>
-            <td><strong>Reranking</strong></td>
-            <td className="mono">{p(dist.reranker.excellent, dist.reranker.total)}</td>
-            <td className="mono">{p(dist.reranker.good, dist.reranker.total)}</td>
-            <td className="mono">{p(dist.reranker.poor, dist.reranker.total)}</td>
-          </tr>
-          <tr>
-            <td><strong>Generation</strong></td>
-            <td className="mono">{p(dist.generation.excellent, dist.generation.total)}</td>
-            <td className="mono">{p(dist.generation.good, dist.generation.total)}</td>
-            <td className="mono">{p(dist.generation.poor, dist.generation.total)}</td>
-          </tr>
-        </tbody>
-      </table>
-    </>
+      <div style={{ padding: "0.75rem 1rem" }}>
+        {ordered.length === 0 ? (
+          <span className="muted">No profile metrics for {STAGE_LABEL[stage]} yet.</span>
+        ) : (
+          <div className="repo-table-wrap">
+            <table className="repo-table" style={{ width: "100%" }}>
+              <thead>
+                <tr>
+                  <th>Metric</th>
+                  {perScope.map((scope) => (
+                    <th key={scope.name}>
+                      {scope.name === "core"
+                        ? "Core profile"
+                        : scope.name === "strategy"
+                          ? "Strategy profile"
+                          : scope.name}
+                      {scope.itemCount !== undefined ? ` · ${scope.itemCount} rows` : ""}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {ordered.map((def) => (
+                  <tr key={def.key}>
+                    <td title={def.description}>
+                      <div style={{ fontSize: "0.8rem" }}>{def.label}</div>
+                      <div style={{ fontSize: "0.64rem", color: "var(--muted, #94a3b8)", fontFamily: "monospace" }}>
+                        {def.key}
+                      </div>
+                    </td>
+                    {perScope.map((scope) => {
+                      const row = scope.rows.get(def.key);
+                      if (!row) {
+                        return (
+                          <td key={scope.name} className="muted" style={{ fontSize: "0.78rem" }}>
+                            —
+                          </td>
+                        );
+                      }
+                      return (
+                        <td key={scope.name} style={{ verticalAlign: "top" }}>
+                          <div
+                            className="mono"
+                            style={{
+                              fontSize: "0.82rem",
+                              color: row.value === undefined ? "var(--warning, #f59e0b)" : undefined,
+                            }}
+                          >
+                            {row.value === undefined ? "Not scored" : formatMetricValue(def.key, row.value)}
+                          </div>
+                          <div style={{ fontSize: "0.65rem", color: "var(--muted, #94a3b8)" }}>
+                            {row.skipReason
+                              ? skipReasonLabel(row.skipReason)
+                              : `${row.coverage ?? "—"}/${scope.itemCount ?? "?"} rows`}
+                          </div>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 
-/** The stores a pipeline reads: one name per destination, or null when it has none. */
 interface PipelineStores {
   collection: string | null;
   embedding: string | null;
@@ -590,7 +542,7 @@ function pipelineStores(pipeline: PipelineRecord | null): PipelineStores {
 /** The retrieval label that matches a knowledge-product strategy. */
 function retrievalModeForPipeline(pipeline: PipelineRecord, stores: PipelineStores): string {
   if (pipeline.rag_strategy === "lexical") return "sparse";
-  if (["hybrid", "self_rag", "corrective"].includes(pipeline.rag_strategy)) {
+  if (["hybrid", "self_rag", "corrective", "adaptive"].includes(pipeline.rag_strategy)) {
     if (stores.collection && stores.opensearch) return "hybrid";
     if (stores.opensearch) return "sparse";
     return "dense";
@@ -744,7 +696,8 @@ export default function GoldenEvaluationsPage() {
   const [rerankOverride, setRerankOverride] = useState("");
   const [topKOverride, setTopKOverride] = useState("");
   const [promptTemplateOverride, setPromptTemplateOverride] = useState("");
-  const [deepJudge, setDeepJudge] = useState(false);
+  const [evaluationTier, setEvaluationTier] = useState<"standard" | "fast" | "deep">("standard");
+  const [rowConcurrency, setRowConcurrency] = useState(4);
   const [comparison, setComparison] = useState<RunComparisonResponse | null>(null);
 
   const navigate = useNavigate();
@@ -756,7 +709,6 @@ export default function GoldenEvaluationsPage() {
     const d = selectedRun?.diagnosis as RunDiagnosis | undefined;
     return d && "stage_counts" in d ? d : null;
   }, [selectedRun]);
-  const [runItems, setRunItems] = useState<EvalRunItemRow[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // How many rows of the evaluation set to run, and whether the built-in set is being fetched.
@@ -939,7 +891,7 @@ export default function GoldenEvaluationsPage() {
   const blockMessage = strategyBlocked
     ? strategy === VISION_STRATEGY
       ? VISION_BLOCK_MESSAGE
-      : `This page cannot evaluate the '${strategy}' strategy. Pick a vector, keyword, hybrid, self-reflective or corrective pipeline.`
+      : `This page cannot evaluate the '${strategy}' strategy. Pick a vector, keyword, hybrid, self-reflective, corrective or adaptive pipeline.`
     : datasetBlocked
       ? MEMORY_BLOCK_MESSAGE
       : selectedPipeline && !selectedCoreProfile
@@ -1147,7 +1099,6 @@ export default function GoldenEvaluationsPage() {
   // regardless of which dataset/profile/kind the run used.
   useEffect(() => {
     setSelectedRun(null);
-    setRunItems([]);
     setBaselineId("");
     setBaselineAgg(null);
     setComparison(null);
@@ -1198,8 +1149,6 @@ export default function GoldenEvaluationsPage() {
         const updated = await getEvaluationRun(activeRunId);
         setSelectedRun(updated);
         if (activePipelineSlug) await loadRuns(activePipelineSlug, page);
-        const items = await listEvaluationRunItems(updated.run_id);
-        setRunItems(items);
       } catch {
         /* ignore transient poll errors */
       }
@@ -1268,7 +1217,9 @@ export default function GoldenEvaluationsPage() {
           sampleSeed.trim() === "" || !Number.isFinite(Number(sampleSeed))
             ? null
             : Math.trunc(Number(sampleSeed)),
-        deep_judge_metrics: deepJudge,
+        evaluation_tier: evaluationTier,
+        deep_judge_metrics: evaluationTier === "deep",
+        row_concurrency: rowConcurrency,
         // Empty means the service default judge.
         judge_model: judgeModel || null,
         // One run scores the strategy profile and the Core profile together.
@@ -1280,7 +1231,6 @@ export default function GoldenEvaluationsPage() {
       });
       const run = await getEvaluationRun(created.run_id);
       setSelectedRun(run);
-      setRunItems([]);
       setPage(0);
       await loadRuns(selectedPipeline.slug, 0);
     } catch (err) {
@@ -1307,18 +1257,15 @@ export default function GoldenEvaluationsPage() {
 
   async function onSelectRun(run: EvalRunResponse) {
     setSelectedRun(run);
-    setRunItems([]);
     setBaselineId("");
     setBaselineAgg(null);
     setComparison(null);
     if (run.status === "completed") {
       try {
-        const items = await listEvaluationRunItems(run.run_id);
-        setRunItems(items);
         const fresh = await getEvaluationRun(run.run_id);
         setSelectedRun(fresh);
       } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to load run items");
+        setError(err instanceof Error ? err.message : "Failed to load run details");
       }
     }
   }
@@ -1326,7 +1273,6 @@ export default function GoldenEvaluationsPage() {
   const agg = (selectedRun?.aggregate_metrics || {}) as Agg;
 
   const categoryEntries = Object.entries(agg.categories || {});
-  const scopeEntries = Object.entries(agg.scopes || {});
   const selectableBaselines = selectedRun
     ? runs.filter(
         (run) =>
@@ -1563,9 +1509,9 @@ export default function GoldenEvaluationsPage() {
             {selectedCoreProfile && selectedProfile && (
               <p className="muted" style={{ margin: 0, fontSize: "0.78rem", lineHeight: 1.5 }}>
                 <strong>Paired run:</strong> Core: {selectedCoreProfile.name} (
-                {selectedCoreDatasetCount || "—"} rows) + Strategy: {selectedProfile.name} (
-                {selectedDatasetCount || "—"} rows). One click evaluates both profiles with the
-                same run configuration.
+                {selectedCoreDatasetCount || "—"} available) + Strategy: {selectedProfile.name} (
+                {selectedDatasetCount || "—"} available). One click evaluates both profiles with
+                the same run configuration.
               </p>
             )}
 
@@ -1748,14 +1694,36 @@ export default function GoldenEvaluationsPage() {
                 to compare RAG strategies fairly.
               </p>
             </details>
-            <label className="muted" style={{ display: "flex", gap: "0.5rem", alignItems: "center", fontSize: "0.8rem" }}>
-              <input
-                type="checkbox"
-                checked={deepJudge}
-                onChange={(e) => setDeepJudge(e.target.checked)}
-              />
-              Deep judge metrics (context utilization, noise sensitivity)
-            </label>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "0.75rem", maxWidth: 640 }}>
+              <label className="muted" style={{ display: "grid", gap: "0.25rem" }}>
+                Evaluation tier
+                <select
+                  className="input"
+                  value={evaluationTier}
+                  onChange={(e) =>
+                    setEvaluationTier(e.target.value as "standard" | "fast" | "deep")
+                  }
+                >
+                  <option value="standard">Standard — core metrics</option>
+                  <option value="fast">Fast — no LLM judge</option>
+                  <option value="deep">Deep audit — extra judges</option>
+                </select>
+              </label>
+              <label className="muted" style={{ display: "grid", gap: "0.25rem" }}>
+                Parallel rows
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={rowConcurrency}
+                  onChange={(e) =>
+                    setRowConcurrency(Math.min(16, Math.max(1, Number(e.target.value) || 1)))
+                  }
+                  style={{ width: 110 }}
+                />
+              </label>
+            </div>
             <p className="muted" style={{ fontSize: "0.75rem", margin: 0 }}>
               {effectiveRows} row{effectiveRows === 1 ? "" : "s"} from Core and {effectiveRows}{" "}
               from the strategy profile ({effectiveRows * 2} total), chosen at random. A fixed
@@ -1766,8 +1734,12 @@ export default function GoldenEvaluationsPage() {
                 : ""}
             </p>
             <p className="muted" style={{ fontSize: "0.75rem", margin: 0 }}>
-              Deep judge metrics add context utilization and noise sensitivity to the generation
-              scores. Leave them off for routine runs; each row issues several extra judge calls.
+              <strong>Standard</strong> runs the complete core metric suite (retrieval, reranking,
+              lexical context metrics, RAG triad, faithfulness, correctness, strategy and custom
+              checks). <strong>Fast</strong> runs deterministic and lexical checks only and records
+              every skipped LLM metric as <code>tier_fast</code>. <strong>Deep audit</strong> adds
+              context entity recall, context utilization and noise sensitivity. Parallel rows
+              control throughput; lower it for a rate-limited judge endpoint.
             </p>
             {/* The backend resolves the pipeline's own settings from pipeline_slug. The
                 fair-comparison overrides above are the only retrieval settings this page can
@@ -1956,7 +1928,15 @@ export default function GoldenEvaluationsPage() {
           {/* The triad leads. It is the part that names a stage, so everything below it
               is the evidence for that reading rather than the headline. */}
           <div style={{ marginBottom: "1rem" }}>
-            <TriadPanel triad={runDiagnosis?.triad ?? {}} diagnosis={runDiagnosis} />
+            <TriadPanel
+              triad={runDiagnosis?.triad ?? {}}
+              diagnosis={runDiagnosis}
+              unscoredMessage={
+                selectedRun.config?.evaluation_tier === "fast"
+                  ? "Fast tier skips LLM triad judges. Use Standard for complete core scoring or Deep audit for additional diagnostics."
+                  : undefined
+              }
+            />
           </div>
 
           <div
@@ -1973,11 +1953,11 @@ export default function GoldenEvaluationsPage() {
               className="btn btn-primary btn-sm"
               onClick={() => navigate(`/golden-evaluations/runs/${selectedRun.run_id}`)}
             >
-              Open full run details
+              Open full metrics details
             </button>
             <span className="muted" style={{ fontSize: "0.78rem" }}>
-              Per-question triad, the passages the model actually read, and the stage each row
-              points at.
+              Complete metric table with coverage, skips, confidence intervals and diagnostics,
+              plus per-question answers, passages and stage diagnosis.
             </span>
           </div>
 
@@ -2006,63 +1986,7 @@ export default function GoldenEvaluationsPage() {
               )}
               <OverallKpis agg={agg} baseline={baselineAgg} comparison={comparison} />
 
-              {scopeEntries.length > 0 && (
-                <div className="panel" style={{ marginBottom: "1rem" }}>
-                  <div className="panel-header">
-                    <h3 className="panel-title">Metrics by benchmark profile</h3>
-                    <span className="muted" style={{ fontSize: "0.8rem" }}>
-                      {scopeEntries.length} profiles in this paired run
-                    </span>
-                  </div>
-                  <div style={{ padding: "0.75rem 1rem", display: "grid", gap: "1.25rem" }}>
-                    {scopeEntries.map(([scope, scopeMetrics]) => (
-                      <div key={scope}>
-                        <div
-                          style={{
-                            fontSize: "0.85rem",
-                            fontWeight: 600,
-                            marginBottom: "0.5rem",
-                            display: "flex",
-                            gap: "0.5rem",
-                            alignItems: "center",
-                          }}
-                        >
-                          <span
-                            style={{
-                              background: "var(--surface-2, rgba(255,255,255,0.06))",
-                              border: "1px solid var(--border)",
-                              borderRadius: 4,
-                              padding: "0.1rem 0.5rem",
-                              fontSize: "0.75rem",
-                              fontFamily: "monospace",
-                            }}
-                          >
-                            {scope === "core"
-                              ? "Core profile"
-                              : scope === "strategy"
-                                ? "Strategy profile"
-                                : scope}
-                          </span>
-                          <span className="muted" style={{ fontSize: "0.75rem" }}>
-                            {scopeMetrics.item_count ?? 0} items
-                          </span>
-                        </div>
-                        <div style={{ display: "flex", gap: "1rem", flexWrap: "wrap" }}>
-                          {scopeMetrics.retrieval && Object.keys(scopeMetrics.retrieval).length > 0 && (
-                            <StageKpis title="Retrieval" metrics={scopeMetrics.retrieval} />
-                          )}
-                          {scopeMetrics.reranker && Object.keys(scopeMetrics.reranker).length > 0 && (
-                            <StageKpis title="Reranker" metrics={scopeMetrics.reranker} />
-                          )}
-                          {scopeMetrics.generation && Object.keys(scopeMetrics.generation).length > 0 && (
-                            <StageKpis title="Generation" metrics={scopeMetrics.generation} />
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+              <ProfileComparison agg={agg} />
 
               {/* ── Per-Category KPIs ───────────────────────────────────── */}
               {categoryEntries.length > 0 && (
@@ -2091,13 +2015,31 @@ export default function GoldenEvaluationsPage() {
                         </div>
                         <div style={{ display: "flex", gap: "1rem", flexWrap: "wrap" }}>
                           {(catMetrics.retrieval && Object.keys(catMetrics.retrieval).length > 0) && (
-                            <StageKpis title="Retrieval" metrics={catMetrics.retrieval} />
+                            <StageKpis
+                              title="Retrieval"
+                              stage="retrieval"
+                              metrics={catMetrics.retrieval}
+                              coverage={catMetrics.coverage?.retrieval}
+                              itemCount={catMetrics.item_count}
+                            />
                           )}
                           {(catMetrics.reranker && Object.keys(catMetrics.reranker).length > 0) && (
-                            <StageKpis title="Reranker" metrics={catMetrics.reranker} />
+                            <StageKpis
+                              title="Reranker"
+                              stage="reranker"
+                              metrics={catMetrics.reranker}
+                              coverage={catMetrics.coverage?.reranker}
+                              itemCount={catMetrics.item_count}
+                            />
                           )}
                           {(catMetrics.generation && Object.keys(catMetrics.generation).length > 0) && (
-                            <StageKpis title="Generation" metrics={catMetrics.generation} />
+                            <StageKpis
+                              title="Generation"
+                              stage="generation"
+                              metrics={catMetrics.generation}
+                              coverage={catMetrics.coverage?.generation}
+                              itemCount={catMetrics.item_count}
+                            />
                           )}
                         </div>
                       </div>
@@ -2106,13 +2048,6 @@ export default function GoldenEvaluationsPage() {
                 </div>
               )}
 
-              {/* ── Rubric Table ─────────────────────────────────────────── */}
-              <div className="panel" style={{ marginBottom: "1rem" }}>
-                <div className="panel-header">
-                  <h3 className="panel-title">Evaluation Rubric</h3>
-                </div>
-                <RubricTable items={runItems} status={selectedRun.status} />
-              </div>
         </>
       )
       }

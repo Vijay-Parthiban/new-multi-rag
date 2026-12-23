@@ -22,6 +22,7 @@ from rag_api.routes import (
     uploaded_datasets,
     evaluate,
     generate,
+    guard_libraries,
     guardrails,
     guardrails_evaluate,
     health,
@@ -99,6 +100,7 @@ def create_app() -> FastAPI:
     app.include_router(prompts.router)
     app.include_router(prompt_libraries.router)
     app.include_router(prompt_templates.router)
+    app.include_router(guard_libraries.router)
     app.include_router(guardrails.router)
     app.include_router(guardrails_evaluate.router)
     app.include_router(knowledge.router)

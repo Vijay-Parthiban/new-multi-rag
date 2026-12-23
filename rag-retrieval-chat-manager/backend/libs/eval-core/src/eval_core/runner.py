@@ -139,6 +139,27 @@ def _skip_reasons(
     return skipped
 
 
+def _tier_skip_reasons(
+    *,
+    judge_enabled: bool,
+    retrieval: list[str],
+    generation: list[str],
+    generation_context: list[str] | tuple[str, ...],
+    triad: list[str],
+    conversation: list[str],
+) -> dict[str, str]:
+    """Judge-backed metrics skipped by the fast evaluation tier.
+
+    Deterministic retrieval/rerank metrics, non-LLM context metrics, custom checks and
+    strategy metrics still run in the fast tier; only LLM-judge families are marked as
+    intentionally excluded, with a reason the aggregate can report.
+    """
+    if judge_enabled:
+        return {}
+    keys = [*retrieval, *generation, *generation_context, *triad, *conversation]
+    return {key: "tier_fast" for key in keys if key}
+
+
 @dataclass
 class GoldenItem:
     question: str
@@ -175,9 +196,16 @@ class EvalItemResult:
 
 
 class GoldenItemEvaluator:
-    def __init__(self, settings: Settings, pipeline: RAGPipeline | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        pipeline: RAGPipeline | None = None,
+        *,
+        evaluation_tier: str = "standard",
+    ) -> None:
         self._settings = settings
         self._pipeline = pipeline or RAGPipeline(settings)
+        self._evaluation_tier = (evaluation_tier or "standard").lower()
 
     def evaluate_item(
         self,
@@ -336,6 +364,19 @@ class GoldenItemEvaluator:
             generation_context=context_generation_names,
             refusal=(item.metadata.get("expected_behavior") == "refuse_or_abstain"),
         )
+        # Tier exclusions are recorded, not silently erased. Static input skips win
+        # because those metrics were never applicable to the row in the first place.
+        skipped = {
+            **_tier_skip_reasons(
+                judge_enabled=self._evaluation_tier != "fast",
+                retrieval=list(llm_context_metrics),
+                generation=list(reference_generation_names),
+                generation_context=list(context_generation_names),
+                triad=list(TRIAD_METRICS),
+                conversation=list(conversation_metric_names),
+            ),
+            **skipped,
+        }
 
         # A multi-turn turn was rewritten into this standalone question. Scoring the raw
         # follow-up alone makes the judge read "What about her education?" with no referent

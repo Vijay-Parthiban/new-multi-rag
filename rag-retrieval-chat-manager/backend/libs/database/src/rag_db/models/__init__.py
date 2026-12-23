@@ -7,6 +7,7 @@ from rag_db.models.evaluation import (
     GoldenDataset,
     GoldenDatasetItem,
 )
+from rag_db.models.guard_library import GuardLibrary, GuardLibraryVersion
 from rag_db.models.guardrails import (
     GuardrailsConfig,
     GuardrailsTrace,
@@ -32,6 +33,8 @@ __all__ = [
     "GoldenDatasetItem",
     "EvaluationRun",
     "EvaluationRunItem",
+    "GuardLibrary",
+    "GuardLibraryVersion",
     "GuardrailsConfig",
     "GuardrailsTrace",
     "GuardrailsGoldenDataset",

@@ -235,6 +235,14 @@ export interface PipelineKnowledgeProduct {
  * Unset means the service default applies. The Chat page sends these to try a
  * value without saving it; the Pipelines page saves them on the pipeline.
  */
+export interface StrategyConfig {
+  relevance_threshold?: number | null;
+  self_rag_max_revisions?: number | null;
+  adaptive_max_retrieval_rounds?: number | null;
+  adaptive_allow_direct_answer?: boolean | null;
+  adaptive_router_model?: string | null;
+}
+
 export interface ModelSettings {
   temperature?: number | null;
   top_p?: number | null;
@@ -338,6 +346,7 @@ export interface PipelineRecord {
   rerank_model: string | null;
   /** Sampling settings saved on the pipeline. Null means service defaults. */
   model_settings: ModelSettings | null;
+  strategy_config: StrategyConfig | null;
   prompt_template_id: string | null;
   guardrails_config_id: string | null;
   /** True when the strategy names a knowledge-product store. */
@@ -376,6 +385,7 @@ export interface CreatePipelineRequest {
   /** A LiteLLM rerank model, or null for the deployment's. */
   rerank_model?: string | null;
   model_settings?: ModelSettings | null;
+  strategy_config?: StrategyConfig | null;
 }
 
 export interface PipelinePatchRequest {
@@ -399,6 +409,7 @@ export interface PipelinePatchRequest {
   /** Null clears the pinned model, so the deployment's applies again. */
   rerank_model?: string | null;
   model_settings?: ModelSettings | null;
+  strategy_config?: StrategyConfig | null;
 }
 
 /**
@@ -438,6 +449,11 @@ export const RAG_STRATEGY_LABELS: Record<
   corrective: {
     label: "Corrective",
     description: "Grades each passage and answers only from the relevant ones, or says the sources do not cover it",
+    kind: "pattern",
+  },
+  adaptive: {
+    label: "Adaptive RAG",
+    description: "Routes each question to a direct answer, single-step retrieval or multi-step retrieval",
     kind: "pattern",
   },
   image_vision: {
@@ -493,7 +509,7 @@ export function strategiesForDestinations(
   // The reasoning patterns wrap whichever store the product has, so any enabled
   // retrieval destination is enough. Order matches the backend's, which returns
   // the retrieval modes first and the patterns after.
-  if (enabled.size > 0) strategies.push("self_rag", "corrective");
+  if (enabled.size > 0) strategies.push("self_rag", "corrective", "adaptive");
   return strategies;
 }
 
@@ -1824,10 +1840,14 @@ export async function createEvaluationRun(
     pg_schema?: string | null;
     pg_table?: string | null;
     k_values?: number[];
-    /** Evaluate a random sample of this many rows instead of the whole set. */
-    sample_size?: number | null;
-    /** Makes a sample reproducible. Omit for a fresh sample on every run. */
-    seed?: number | null;
+  /** Evaluate a random sample of this many rows instead of the whole set. */
+  sample_size?: number | null;
+  /** Makes a sample reproducible. Omit for a fresh sample on every run. */
+  seed?: number | null;
+  /** Evaluation funnel tier: fast (deterministic), standard (complete core), deep audit. */
+  evaluation_tier?: "fast" | "standard" | "deep";
+  /** Rows scored concurrently; absent uses the worker default. */
+  row_concurrency?: number | null;
     rag_mode?: string;
     self_corrective_max_loops?: number;
     router_enabled?: boolean;
@@ -2237,9 +2257,14 @@ export function sessionMemoryFor(
   };
 }
 
-export async function getLiteLLMModels(modelKind: string): Promise<{ id: string; label: string }[]> {
+export async function getLiteLLMModels(
+  modelKind: string,
+  refresh = false,
+): Promise<{ id: string; label: string }[]> {
+  const params = new URLSearchParams({ model_kind: modelKind });
+  if (refresh) params.set("refresh", "true");
   const res = await apiFetch<{ models: ({ id: string; label?: string } | string)[] }>(
-    `/api/knowledge-products/config/litellm-models?model_kind=${encodeURIComponent(modelKind)}`,
+    `/api/knowledge-products/config/litellm-models?${params.toString()}`,
   );
   return (res.models ?? []).map((m) =>
     typeof m === "string" ? { id: m, label: m } : { id: m.id, label: m.label ?? m.id },
@@ -2312,6 +2337,8 @@ export interface GuardrailsConfig {
   id: string;
   name: string;
   description: string | null;
+  knowledge_product_id?: string | null;
+  slug?: string | null;
   guards: string[];
   settings?: GuardrailsSettings;
   mode: string;
@@ -2372,9 +2399,15 @@ export async function createGuardrailsConfig(body: {
   });
 }
 
-export async function listGuardrailsConfigs(activeOnly = false): Promise<{ count: number; items: GuardrailsConfig[] }> {
-  const qs = activeOnly ? "?active_only=true" : "";
-  return ragFetch<{ count: number; items: GuardrailsConfig[] }>(`/guardrails/configs${qs}`);
+export async function listGuardrailsConfigs(
+  activeOnly = false,
+  knowledgeProductId?: string,
+): Promise<{ count: number; items: GuardrailsConfig[] }> {
+  const params = new URLSearchParams();
+  if (activeOnly) params.set("active_only", "true");
+  if (knowledgeProductId) params.set("knowledge_product_id", knowledgeProductId);
+  const qs = params.toString();
+  return ragFetch<{ count: number; items: GuardrailsConfig[] }>(`/guardrails/configs${qs ? `?${qs}` : ""}`);
 }
 
 export async function updateGuardrailsConfig(
@@ -2397,6 +2430,204 @@ export async function updateGuardrailsConfig(
 
 export async function deleteGuardrailsConfig(configId: string): Promise<void> {
   await ragFetch(`/guardrails/configs/${configId}`, { method: "DELETE" });
+}
+
+// --- Guard config libraries ------------------------------------------------
+
+export interface GuardLibrary {
+  id: string;
+  knowledge_product_id: string;
+  knowledge_product_name: string | null;
+  version_count: number;
+  active_version_id: string | null;
+  active_version_no: number | null;
+  active_config_count: number;
+  head_version_id: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface GuardLibraryVersion {
+  id: string;
+  library_id: string;
+  version_no: number;
+  commit_sha: string;
+  tag: string;
+  message: string;
+  author: string;
+  config_count: number;
+  change_summary: Record<string, unknown>;
+  is_active: boolean;
+  created_at: string | null;
+}
+
+export interface GuardLibraryDetail {
+  library: GuardLibrary;
+  versions: GuardLibraryVersion[];
+  head_version_id: string | null;
+}
+
+export interface GuardConfigSnapshot {
+  id: string;
+  name: string;
+  slug: string | null;
+  description: string | null;
+  guards: string[];
+  settings?: GuardrailsSettings;
+  mode: string;
+  is_active: boolean;
+  knowledge_product_id?: string | null;
+}
+
+export interface GuardVersionDetail {
+  version: GuardLibraryVersion;
+  configs: GuardConfigSnapshot[];
+}
+
+export interface GuardMutationResult {
+  version: GuardLibraryVersion;
+  config?: GuardConfigSnapshot | null;
+  deleted_config_id?: string | null;
+}
+
+export interface GuardConfigDiff {
+  config_id: string | null;
+  slug: string | null;
+  change: "added" | "removed" | "changed";
+  name: string;
+  diff: string;
+}
+
+export interface GuardVersionDiff {
+  from_version: GuardLibraryVersion;
+  to_version: GuardLibraryVersion;
+  changes: GuardConfigDiff[];
+}
+
+export async function listGuardLibraries(knowledgeProductId?: string): Promise<GuardLibrary[]> {
+  const query = knowledgeProductId
+    ? `?knowledge_product_id=${encodeURIComponent(knowledgeProductId)}`
+    : "";
+  return ragFetch<GuardLibrary[]>(`/api/guard-libraries${query}`);
+}
+
+export async function createGuardLibrary(body: {
+  knowledge_product_id: string;
+  import_config_ids?: string[];
+}): Promise<GuardLibraryDetail> {
+  return ragFetch<GuardLibraryDetail>("/api/guard-libraries", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function getGuardLibrary(libraryId: string): Promise<GuardLibraryDetail> {
+  return ragFetch<GuardLibraryDetail>(`/api/guard-libraries/${libraryId}`);
+}
+
+export async function getGuardLibraryVersion(
+  libraryId: string,
+  versionId: string,
+): Promise<GuardVersionDetail> {
+  return ragFetch<GuardVersionDetail>(
+    `/api/guard-libraries/${libraryId}/versions/${versionId}`,
+  );
+}
+
+export async function createGuardLibraryVersion(
+  libraryId: string,
+  body: { base_version_id?: string; message: string },
+): Promise<GuardLibraryVersion> {
+  return ragFetch<GuardLibraryVersion>(`/api/guard-libraries/${libraryId}/versions`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function activateGuardLibraryVersion(
+  libraryId: string,
+  versionId: string,
+): Promise<GuardLibraryVersion> {
+  return ragFetch<GuardLibraryVersion>(
+    `/api/guard-libraries/${libraryId}/versions/${versionId}/activate`,
+    { method: "POST" },
+  );
+}
+
+export async function diffGuardLibraryVersions(
+  libraryId: string,
+  versionId: string,
+  againstVersionId: string,
+): Promise<GuardVersionDiff> {
+  const query = `against=${encodeURIComponent(againstVersionId)}`;
+  return ragFetch<GuardVersionDiff>(
+    `/api/guard-libraries/${libraryId}/versions/${versionId}/diff?${query}`,
+  );
+}
+
+export async function createGuardLibraryConfig(
+  libraryId: string,
+  versionId: string,
+  body: {
+    name: string;
+    description?: string | null;
+    guards: string[];
+    mode: string;
+    settings: GuardrailsSettings;
+    message: string;
+    expected_head: string;
+  },
+): Promise<GuardMutationResult> {
+  return ragFetch<GuardMutationResult>(
+    `/api/guard-libraries/${libraryId}/versions/${versionId}/configs`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function updateGuardLibraryConfig(
+  libraryId: string,
+  versionId: string,
+  configId: string,
+  body: {
+    name?: string;
+    description?: string | null;
+    guards?: string[];
+    mode?: string;
+    settings?: GuardrailsSettings;
+    message: string;
+    expected_head: string;
+  },
+): Promise<GuardMutationResult> {
+  return ragFetch<GuardMutationResult>(
+    `/api/guard-libraries/${libraryId}/versions/${versionId}/configs/${configId}`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function deleteGuardLibraryConfig(
+  libraryId: string,
+  versionId: string,
+  configId: string,
+  body: { message: string; expected_head: string },
+): Promise<GuardMutationResult> {
+  return ragFetch<GuardMutationResult>(
+    `/api/guard-libraries/${libraryId}/versions/${versionId}/configs/${configId}`,
+    {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
 }
 
 export async function listGuardrailsTraces(opts?: {

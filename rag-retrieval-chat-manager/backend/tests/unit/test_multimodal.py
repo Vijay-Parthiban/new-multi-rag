@@ -195,6 +195,49 @@ def test_generator_fuses_text_and_vision(mock_fuse, mock_text, mock_vision):
 
 @patch("generation_core.generator.VisionGenerator.generate", return_value="vision only")
 @patch("generation_core.generator.Generator._generate_text")
+def test_generator_streaming_uses_the_explicit_vision_model(mock_text, mock_vision):
+    """The streaming image path must not fall back to the deployment vision model."""
+    from generation_core.generator import Generator
+
+    settings = MagicMock()
+    settings.litellm_base_url = "http://localhost:4000"
+    settings.openai_api_key = "sk-test"
+    settings.chat_model = "text-model"
+    settings.vision_model = "deployment-vision"
+    settings.chat_max_tokens = 512
+    settings.chat_temperature = 0.2
+    settings.fusion_model = "fusion-model"
+
+    chunks = [
+        RerankedChunk(
+            id="i",
+            content="data:image/png;base64,abc",
+            source_type="web_scrape",
+            source_id="job",
+            source_locator="https://example.com/page",
+            chunk_index=0,
+            chunk_type="image",
+            retrieval_score=1.0,
+            rerank_score=0.9,
+        ),
+    ]
+
+    answer = list(
+        Generator(settings).generate_stream(
+            "question",
+            chunks,
+            model="text-model",
+            vision_model="pipeline-vision",
+        )
+    )
+
+    assert answer == ["vision only"]
+    mock_text.assert_not_called()
+    assert mock_vision.call_args.kwargs["model"] == "pipeline-vision"
+
+
+@patch("generation_core.generator.VisionGenerator.generate", return_value="vision only")
+@patch("generation_core.generator.Generator._generate_text")
 def test_generator_vision_only(mock_text, mock_vision):
     from generation_core.generator import Generator
 

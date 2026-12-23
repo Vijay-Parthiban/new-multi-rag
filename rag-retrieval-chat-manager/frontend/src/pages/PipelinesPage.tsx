@@ -60,6 +60,32 @@ const CHIP_STYLE = {
   whiteSpace: "nowrap" as const,
 };
 
+type StrategyConfigDraft = {
+  relevanceThreshold: number | null;
+  selfRagMaxRevisions: number;
+  adaptiveMaxRetrievalRounds: number;
+  adaptiveAllowDirectAnswer: boolean;
+  adaptiveRouterModel: string;
+};
+
+const EMPTY_STRATEGY_CONFIG: StrategyConfigDraft = {
+  relevanceThreshold: null,
+  selfRagMaxRevisions: 1,
+  adaptiveMaxRetrievalRounds: 2,
+  adaptiveAllowDirectAnswer: true,
+  adaptiveRouterModel: "",
+};
+
+function strategyConfigPayload(config: StrategyConfigDraft) {
+  return {
+    relevance_threshold: config.relevanceThreshold,
+    self_rag_max_revisions: config.selfRagMaxRevisions,
+    adaptive_max_retrieval_rounds: config.adaptiveMaxRetrievalRounds,
+    adaptive_allow_direct_answer: config.adaptiveAllowDirectAnswer,
+    adaptive_router_model: config.adaptiveRouterModel || null,
+  };
+}
+
 type Draft = {
   name: string;
   description: string;
@@ -74,6 +100,7 @@ type Draft = {
   /** Empty means the deployment's reranker model applies. */
   rerankModel: string;
   model_settings: ModelSettings;
+  strategyConfig: StrategyConfigDraft;
 };
 
 const EMPTY_DRAFT: Draft = {
@@ -94,6 +121,7 @@ const EMPTY_DRAFT: Draft = {
   rerankModel: "",
   // A new pipeline opens on the tuned values, not on empty boxes.
   model_settings: { ...DEFAULT_MODEL_SETTINGS },
+  strategyConfig: { ...EMPTY_STRATEGY_CONFIG },
 };
 
 function describeError(err: unknown): string {
@@ -278,6 +306,7 @@ function PipelineFields({
   rerankModels,
   visionModels,
   loadingProducts,
+  loadingModels,
   idPrefix,
   onNameRef,
   showErrors,
@@ -293,6 +322,7 @@ function PipelineFields({
   /** The models the proxy reports with mode `vision`, for the page-image strategy. */
   visionModels: { id: string; label: string }[];
   loadingProducts: boolean;
+  loadingModels: boolean;
   idPrefix: string;
   onNameRef?: (el: HTMLInputElement | null) => void;
   showErrors: boolean;
@@ -302,6 +332,27 @@ function PipelineFields({
   // The page-image strategy answers from the images, so its model list is the
   // vision-capable one and its reranker is the multimodal one.
   const isImageVision = draft.ragStrategy === "image_vision";
+  const isAdaptive = draft.ragStrategy === "adaptive";
+  const isSelfRag = draft.ragStrategy === "self_rag";
+  const isCorrective = draft.ragStrategy === "corrective";
+  const usesRelevanceThreshold = isSelfRag || isCorrective;
+  const strategyConfigHint =
+    draft.ragStrategy === "adaptive"
+      ? "Adaptive RAG routes each question to a direct answer, one retrieval pass, or iterative multi-step retrieval."
+      : draft.ragStrategy === "self_rag"
+        ? "Self-reflective RAG grades passages before generation, checks grounding, and can revise the answer."
+        : draft.ragStrategy === "corrective"
+          ? "Corrective RAG grades passages and answers only from the relevant ones, abstaining when none pass."
+          : draft.ragStrategy === "image_vision"
+            ? "Image Vision RAG reads page images with the multimodal chat model and reranker."
+            : draft.ragStrategy === "hybrid"
+              ? "Hybrid fuses Qdrant dense and OpenSearch BM25 rankings; both destinations must be enabled."
+              : draft.ragStrategy === "lexical"
+                ? "Keyword search reads OpenSearch BM25; the retrieval and reranking settings below apply."
+                : draft.ragStrategy === "vector"
+                  ? "Vector search reads Qdrant dense vectors; the retrieval and reranking settings below apply."
+                  : "";
+  const modelChoices = isImageVision ? visionModels : chatModels;
   const enabledTypes = enabledRetrievalDestinations(product?.destinations);
   const destinations = (product?.destinations ?? []).filter((d) => enabledTypes.has(d.destination_type));
 
@@ -492,17 +543,29 @@ function PipelineFields({
         className="input mono"
         value={draft.chatModel}
         required
+        disabled={loadingModels && modelChoices.length === 0}
         onChange={(e) => setDraft({ ...draft, chatModel: e.target.value })}
       >
         <option value="" disabled>
-          Select a model…
+          {loadingModels && modelChoices.length === 0
+            ? "Loading models from LiteLLM…"
+            : "Select a model…"}
         </option>
-        {(isImageVision ? visionModels : chatModels).map((m) => (
+        {modelChoices.map((m) => (
           <option key={m.id} value={m.id}>
             {m.label || m.id}
           </option>
         ))}
       </select>
+      {loadingModels && modelChoices.length > 0 && (
+        <p className="field-hint">Refreshing models from LiteLLM…</p>
+      )}
+      {!loadingModels && modelChoices.length === 0 && (
+        <p className="field-hint">
+          No {isImageVision ? "vision" : "chat"} models were reported by LiteLLM&apos;s{" "}
+          <code>/v1/model/info</code>.
+        </p>
+      )}
       {fieldError(chatModelError, draft.chatModel.length > 0)}
       {isImageVision ? (
         <p className="field-hint">
@@ -609,6 +672,172 @@ function PipelineFields({
         )}
       </fieldset>
 
+      {draft.ragStrategy && (
+        <fieldset style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
+          <legend className="field-label">Strategy configuration</legend>
+          <p className="field-hint" style={{ margin: "0 0 0.75rem" }}>
+            {strategyConfigHint}
+          </p>
+          {usesRelevanceThreshold && (
+            <div>
+              <label className="field-label" htmlFor={`${idPrefix}-relevance-threshold`}>
+                Relevance threshold
+              </label>
+              <input
+                id={`${idPrefix}-relevance-threshold`}
+                className="input"
+                type="number"
+                min={0}
+                max={1}
+                step={0.05}
+                placeholder="Service default (0.5)"
+                value={draft.strategyConfig.relevanceThreshold ?? ""}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    strategyConfig: {
+                      ...draft.strategyConfig,
+                      relevanceThreshold:
+                        e.target.value === "" ? null : Number(e.target.value),
+                    },
+                  })
+                }
+              />
+              <p className="field-hint">
+                Passages scoring below this are dropped before the answer is written. Leave blank
+                to use the deployment default.
+              </p>
+            </div>
+          )}
+          {isSelfRag && (
+            <div>
+              <label className="field-label" htmlFor={`${idPrefix}-self-rag-revisions`}>
+                Maximum grounding revisions
+              </label>
+              <input
+                id={`${idPrefix}-self-rag-revisions`}
+                className="input"
+                type="number"
+                min={1}
+                max={3}
+                required
+                value={draft.strategyConfig.selfRagMaxRevisions}
+                onChange={(e) =>
+                  setDraft({
+                    ...draft,
+                    strategyConfig: {
+                      ...draft.strategyConfig,
+                      selfRagMaxRevisions: parseInt(e.target.value) || 1,
+                    },
+                  })
+                }
+              />
+              <p className="field-hint">
+                How many times a self-reflective answer may be rewritten when the grounding check
+                returns UNGROUNDED.
+              </p>
+            </div>
+          )}
+          {isAdaptive && (
+            <>
+              <div>
+                <label className="field-label" htmlFor={`${idPrefix}-adaptive-router-model`}>
+                  Adaptive router model
+                </label>
+                <select
+                  id={`${idPrefix}-adaptive-router-model`}
+                  className="input mono"
+                  value={draft.strategyConfig.adaptiveRouterModel}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      strategyConfig: {
+                        ...draft.strategyConfig,
+                        adaptiveRouterModel: e.target.value,
+                      },
+                    })
+                  }
+                >
+                  <option value="">Same as chat model</option>
+                  {draft.strategyConfig.adaptiveRouterModel &&
+                    !chatModels.some(
+                      (m) => m.id === draft.strategyConfig.adaptiveRouterModel,
+                    ) && (
+                      <option value={draft.strategyConfig.adaptiveRouterModel}>
+                        {draft.strategyConfig.adaptiveRouterModel} (existing)
+                      </option>
+                    )}
+                  {chatModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label || m.id}
+                    </option>
+                  ))}
+                </select>
+                <p className="field-hint">
+                  Model that classifies query complexity before retrieval. Leave on the pipeline
+                  chat model unless you want a cheaper or faster router.
+                </p>
+              </div>
+              <div>
+                <label className="field-label" htmlFor={`${idPrefix}-adaptive-rounds`}>
+                  Maximum retrieval rounds
+                </label>
+                <input
+                  id={`${idPrefix}-adaptive-rounds`}
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={4}
+                  required
+                  value={draft.strategyConfig.adaptiveMaxRetrievalRounds}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      strategyConfig: {
+                        ...draft.strategyConfig,
+                        adaptiveMaxRetrievalRounds: parseInt(e.target.value) || 2,
+                      },
+                    })
+                  }
+                />
+                <p className="field-hint">
+                  First retrieval pass plus follow-up passes for multi-step queries. Set to 1 to
+                  disable iterative retrieval while keeping the route classifier.
+                </p>
+              </div>
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "0.5rem",
+                  marginTop: "0.75rem",
+                  fontSize: "0.85rem",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={draft.strategyConfig.adaptiveAllowDirectAnswer}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      strategyConfig: {
+                        ...draft.strategyConfig,
+                        adaptiveAllowDirectAnswer: e.target.checked,
+                      },
+                    })
+                  }
+                />
+                Allow direct answers for simple or conversational questions
+              </label>
+              <p className="field-hint">
+                When off, every question goes through retrieval. Direct answers skip retrieval and
+                return no sources.
+              </p>
+            </>
+          )}
+        </fieldset>
+      )}
+
       <fieldset style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
         <legend className="field-label">Model settings</legend>
         <p className="field-hint" style={{ margin: "0 0 0.75rem" }}>
@@ -662,6 +891,8 @@ export default function PipelinesPage() {
   /** Active prompt templates for the Knowledge Product in each open pipeline form. */
   const [createTemplates, setCreateTemplates] = useState<PromptTemplate[]>([]);
   const [editTemplates, setEditTemplates] = useState<PromptTemplate[]>([]);
+  const [createGuardrails, setCreateGuardrails] = useState<GuardrailsConfig[]>([]);
+  const [editGuardrails, setEditGuardrails] = useState<GuardrailsConfig[]>([]);
   const [guardrails, setGuardrails] = useState<GuardrailsConfig[]>([]);
   const [chatModels, setChatModels] = useState<{ id: string; label: string }[]>([]);
   /** The proxy's rerank models, for the pipeline's reranker picker. */
@@ -669,6 +900,7 @@ export default function PipelinesPage() {
   // The models the proxy reports with mode `vision`, for the page-image strategy.
   const [visionModels, setVisionModels] = useState<{ id: string; label: string }[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadingModels, setLoadingModels] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [showErrors, setShowErrors] = useState(false);
@@ -723,6 +955,26 @@ export default function PipelinesPage() {
     load();
   }, [load]);
 
+  const refreshModelCatalog = useCallback(async () => {
+    setLoadingModels(true);
+    try {
+      const [chat, rerank, vision] = await Promise.all([
+        getLiteLLMModels("chat", true),
+        getLiteLLMModels("rerank", true),
+        getLiteLLMModels("vision", true),
+      ]);
+      setChatModels(chat);
+      setRerankModels(rerank);
+      setVisionModels(vision);
+      return { chat, rerank, vision };
+    } catch (err) {
+      setFormError(describeError(err));
+      return null;
+    } finally {
+      setLoadingModels(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!showCreate || !draft.knowledgeProductId) {
       setCreateTemplates([]);
@@ -753,6 +1005,42 @@ export default function PipelinesPage() {
       })
       .catch(() => {
         if (alive) setEditTemplates([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [editing, editDraft.knowledgeProductId]);
+
+  useEffect(() => {
+    if (!showCreate || !draft.knowledgeProductId) {
+      setCreateGuardrails([]);
+      return;
+    }
+    let alive = true;
+    void listGuardrailsConfigs(false, draft.knowledgeProductId)
+      .then((res) => {
+        if (alive) setCreateGuardrails(res.items ?? []);
+      })
+      .catch(() => {
+        if (alive) setCreateGuardrails([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [showCreate, draft.knowledgeProductId]);
+
+  useEffect(() => {
+    if (!editing || !editDraft.knowledgeProductId) {
+      setEditGuardrails([]);
+      return;
+    }
+    let alive = true;
+    void listGuardrailsConfigs(false, editDraft.knowledgeProductId)
+      .then((res) => {
+        if (alive) setEditGuardrails(res.items ?? []);
+      })
+      .catch(() => {
+        if (alive) setEditGuardrails([]);
       });
     return () => {
       alive = false;
@@ -809,6 +1097,7 @@ export default function PipelinesPage() {
         prompt_template_id: draft.promptTemplateId || null,
         guardrails_config_id: draft.guardrailsConfigId || null,
         model_settings: draft.model_settings,
+        strategy_config: strategyConfigPayload(draft.strategyConfig),
         embedding_model: productEmbeddingModel(product),
       };
       await createPipeline(body);
@@ -830,6 +1119,14 @@ export default function PipelinesPage() {
     setShowErrors(false);
     setFormError(null);
     setShowCreate(true);
+    // Re-read /v1/model/info when the dialog opens, so models added in LiteLLM since
+    // the page mounted appear without a reload.
+    void refreshModelCatalog().then((catalog) => {
+      if (!catalog) return;
+      setDraft((prev) =>
+        prev.rerankModel ? prev : { ...prev, rerankModel: catalog.rerank[0]?.id ?? "" },
+      );
+    });
   }
 
   function openEdit(pipeline: PipelineRecord) {
@@ -855,11 +1152,21 @@ export default function PipelinesPage() {
         top_k: pipeline.model_settings?.top_k ?? DEFAULT_MODEL_SETTINGS.top_k,
         max_tokens: pipeline.model_settings?.max_tokens ?? DEFAULT_MODEL_SETTINGS.max_tokens,
       },
+      strategyConfig: {
+        relevanceThreshold: pipeline.strategy_config?.relevance_threshold ?? null,
+        selfRagMaxRevisions: pipeline.strategy_config?.self_rag_max_revisions ?? 1,
+        adaptiveMaxRetrievalRounds:
+          pipeline.strategy_config?.adaptive_max_retrieval_rounds ?? 2,
+        adaptiveAllowDirectAnswer:
+          pipeline.strategy_config?.adaptive_allow_direct_answer ?? true,
+        adaptiveRouterModel: pipeline.strategy_config?.adaptive_router_model ?? "",
+      },
     });
     setEditShowErrors(false);
     setFormError(null);
     setViewing(null);
     setEditing(pipeline);
+    void refreshModelCatalog();
   }
 
   function closeEdit() {
@@ -899,6 +1206,7 @@ export default function PipelinesPage() {
         prompt_template_id: editDraft.promptTemplateId || null,
         guardrails_config_id: editDraft.guardrailsConfigId || null,
         model_settings: editDraft.model_settings,
+        strategy_config: strategyConfigPayload(editDraft.strategyConfig),
       };
       await updatePipeline(editing.id, body);
       closeEdit();
@@ -1128,11 +1436,12 @@ export default function PipelinesPage() {
                 setDraft={setDraft}
                 products={eligibleProducts}
                 templates={createTemplates}
-                guardrails={guardrails}
+                guardrails={createGuardrails}
                 chatModels={chatModels}
                 rerankModels={rerankModels}
                 visionModels={visionModels}
                 loadingProducts={loading}
+                loadingModels={loadingModels}
                 idPrefix="create"
                 showErrors={showErrors}
                 onNameRef={(el) => {
@@ -1340,11 +1649,12 @@ export default function PipelinesPage() {
               setDraft={setEditDraft}
               products={eligibleProducts}
               templates={editTemplates}
-              guardrails={guardrails}
+              guardrails={editGuardrails}
               chatModels={chatModels}
               rerankModels={rerankModels}
               visionModels={visionModels}
               loadingProducts={loading}
+              loadingModels={loadingModels}
               idPrefix="edit"
               showErrors={editShowErrors}
               onNameRef={(el) => {

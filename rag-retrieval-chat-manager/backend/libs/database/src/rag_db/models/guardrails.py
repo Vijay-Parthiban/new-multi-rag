@@ -16,6 +16,8 @@ class GuardrailsConfig(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String, nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    knowledge_product_id: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+    slug: Mapped[str | None] = mapped_column(String(128), nullable=True)
     guards: Mapped[list] = mapped_column(JSONB, default=list)
     settings: Mapped[dict] = mapped_column(JSONB, default=dict)
     mode: Mapped[str] = mapped_column(String, default="both")

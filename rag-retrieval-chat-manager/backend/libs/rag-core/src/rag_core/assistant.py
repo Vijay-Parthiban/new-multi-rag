@@ -38,6 +38,10 @@ STRATEGY_LABELS: dict[str, tuple[str, str]] = {
         "Corrective",
         "Grades each passage and answers only from the relevant ones, or says the sources do not cover it",
     ),
+    KpStrategy.ADAPTIVE: (
+        "Adaptive",
+        "Routes each question to a direct answer, single-step retrieval or multi-step retrieval",
+    ),
     KpStrategy.IMAGE_VISION: (
         "Image Vision RAG",
         "Finds the page images this product indexed and answers from them with a vision model",

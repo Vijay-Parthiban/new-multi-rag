@@ -67,6 +67,7 @@ class KpStrategy(StrEnum):
     HYBRID = "hybrid"
     SELF_RAG = "self_rag"
     CORRECTIVE = "corrective"
+    ADAPTIVE = "adaptive"
     # Reads a text-with-images product: its vectors came from rendered pages, a
     # text question embedded with the multimodal model finds them, and a vision
     # model reads the pages the search returned.
@@ -74,8 +75,15 @@ class KpStrategy(StrEnum):
 
 
 # The generation patterns. Each needs a retrieval mode underneath, so a product
-# serves one only when it serves at least one retrieval mode.
-AGENTIC_STRATEGIES: tuple[str, ...] = (KpStrategy.SELF_RAG, KpStrategy.CORRECTIVE)
+# serves one only when it serves at least one retrieval mode. Adaptive adds a
+# query-complexity router in front of retrieval; it is not a passage grader.
+AGENTIC_STRATEGIES: tuple[str, ...] = (
+    KpStrategy.SELF_RAG,
+    KpStrategy.CORRECTIVE,
+    KpStrategy.ADAPTIVE,
+)
+# Only these two use the relevance grader before generation.
+GRADED_STRATEGIES: tuple[str, ...] = (KpStrategy.SELF_RAG, KpStrategy.CORRECTIVE)
 
 
 class KpDestination(StrEnum):

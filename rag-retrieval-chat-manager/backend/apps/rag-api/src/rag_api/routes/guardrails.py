@@ -10,8 +10,9 @@ import uuid
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
+from rag_db.repositories.guard_library_repository import GuardLibraryRepository
 from rag_db.repositories.guardrails_repository import GuardrailsRepository
 from rag_db.services.database import get_session_factory
 from rag_shared.config import Settings, get_settings
@@ -93,6 +94,8 @@ class ConfigResponse(BaseModel):
     id: uuid.UUID
     name: str
     description: str | None = None
+    knowledge_product_id: str | None = None
+    slug: str | None = None
     guards: list[str]
     settings: dict[str, Any] = Field(default_factory=dict)
     mode: str
@@ -300,12 +303,30 @@ def create_config(
 @router.get("/configs", response_model=ConfigListResponse)
 def list_configs(
     active_only: bool = False,
+    knowledge_product_id: str | None = Query(None),
     settings: Settings = Depends(get_settings),
 ) -> ConfigListResponse:
     session_factory = get_session_factory(settings)
     with session_factory() as db:
         repo = GuardrailsRepository(db)
-        configs = repo.list_configs(active_only=active_only)
+        if knowledge_product_id:
+            library_repo = GuardLibraryRepository(db)
+            library = library_repo.get_library_by_knowledge_product(knowledge_product_id)
+            if library is not None:
+                active = library_repo.get_active_version(library.id)
+                configs = (
+                    repo.list_configs(active_only=True, knowledge_product_id=knowledge_product_id)
+                    if active
+                    else []
+                )
+            else:
+                configs = [
+                    c
+                    for c in repo.list_configs(active_only=active_only)
+                    if c.knowledge_product_id is None
+                ]
+        else:
+            configs = repo.list_configs(active_only=active_only)
         items = [_config_to_response(c) for c in configs]
     return ConfigListResponse(count=len(items), items=items)
 
@@ -432,6 +453,8 @@ def _config_to_response(config) -> ConfigResponse:
         id=config.id,
         name=config.name,
         description=config.description,
+        knowledge_product_id=config.knowledge_product_id,
+        slug=config.slug,
         guards=guards,
         settings=_upgrade_settings(config.settings, guards),
         mode=config.mode,

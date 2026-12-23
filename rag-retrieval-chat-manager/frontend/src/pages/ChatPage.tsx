@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useRef } from "react";
+import { useLocation } from "react-router-dom";
 import {
     listPipelines,
     listChatSessions,
@@ -137,9 +138,45 @@ function seedModelSettings(saved?: ModelSettings | null): Required<ModelSettings
     return out;
 }
 
+const SELECTED_PIPELINE_KEY = "chat.selectedPipelineId";
+
+/** The retrieval mode the selected pipeline's strategy actually reads. */
+function retrievalModeForPipeline(pipeline: PipelineRecord | null): string {
+    if (!pipeline) return "hybrid";
+    if (pipeline.rag_strategy === "lexical" || pipeline.rag_strategy === "sparse") return "sparse";
+    if (
+        pipeline.rag_strategy === "vector" ||
+        pipeline.rag_strategy === "image_vision" ||
+        pipeline.rag_strategy === "naive"
+    ) {
+        return "dense";
+    }
+    if (["hybrid", "self_rag", "corrective", "adaptive"].includes(pipeline.rag_strategy)) {
+        const destinations = pipeline.knowledge_product?.destinations ?? [];
+        const vector = destinations.some(
+            (d) => d.enabled && d.destination_type === "vector_qdrant",
+        );
+        const lexical = destinations.some(
+            (d) => d.enabled && d.destination_type === "lexical_opensearch",
+        );
+        if (vector && lexical) return "hybrid";
+        if (lexical) return "sparse";
+        return "dense";
+    }
+    return "hybrid";
+}
+
 export default function ChatPage() {
+    const location = useLocation();
+    const isChatPage = location.pathname === "/chat";
     const [pipelines, setPipelines] = useState<PipelineRecord[]>([]);
     const [selectedPipeline, setSelectedPipeline] = useState<PipelineRecord | null>(null);
+    const [pipelinesLoading, setPipelinesLoading] = useState(false);
+    const [pipelinesError, setPipelinesError] = useState<string | null>(null);
+    const selectedPipelineIdRef = useRef<string | null>(null);
+    const pipelinesRequestRef = useRef(0);
+    const promptTemplatesRequestRef = useRef(0);
+    const messagesRequestRef = useRef(0);
 
     // Chat sessions
     const [sessions, setSessions] = useState<ChatSession[]>([]);
@@ -234,15 +271,23 @@ export default function ChatPage() {
 
     const messageEndRef = useRef<HTMLDivElement>(null);
 
-    // Load initial data
+    // Refresh every data source whenever this persistent page becomes active.
     useEffect(() => {
-        loadPipelines();
-        loadSessions();
-        loadStats();
-        loadDatasets();
-        loadGuardrailsConfigs();
-        loadPromptTemplates();
-    }, []);
+        if (!isChatPage) return;
+        void loadPipelines();
+        void loadSessions();
+        void loadStats();
+        void loadDatasets();
+        void loadGuardrailsConfigs();
+        void loadPromptTemplates();
+        if (activeSessionId && !chatLoading) {
+            void loadMessages(activeSessionId);
+        }
+    }, [isChatPage]);
+
+    useEffect(() => {
+        selectedPipelineIdRef.current = selectedPipeline?.id ?? null;
+    }, [selectedPipeline?.id]);
 
     useEffect(() => {
         if (!selectedPipeline) return;
@@ -257,6 +302,21 @@ export default function ChatPage() {
         selectedPipeline?.knowledge_product?.id,
     ]);
 
+    // Re-seed only when the selected pipeline or one of its saved settings
+    // changes; a plain revisit keeps any in-progress overrides.
+    const savedPipelineSignature = selectedPipeline
+        ? JSON.stringify({
+              id: selectedPipeline.id,
+              prompt_template_id: selectedPipeline.prompt_template_id,
+              guardrails_config_id: selectedPipeline.guardrails_config_id,
+              model_settings: selectedPipeline.model_settings,
+              retrieve_limit: selectedPipeline.retrieve_limit,
+              rerank_enabled: selectedPipeline.rerank_enabled,
+              rerank_top_k: selectedPipeline.rerank_top_k,
+              retrieval_mode: retrievalModeForPipeline(selectedPipeline),
+          })
+        : "";
+
     // Seed the working copies from the chosen pipeline, and again on Reset.
     useEffect(() => {
         if (!selectedPipeline) return;
@@ -266,10 +326,11 @@ export default function ChatPage() {
     // The pipeline's retrieval settings seed the panel too, so it opens on what the
     // assistant endpoint would use for this pipeline and Reset returns to them. A
     // record written before those columns existed reads as null, hence the fallbacks.
+    setRetrievalMode(retrievalModeForPipeline(selectedPipeline));
     setRetrieveLimit(selectedPipeline.retrieve_limit ?? 20);
     setRerankEnabled(selectedPipeline.rerank_enabled ?? true);
     setTopK(selectedPipeline.rerank_top_k ?? 5);
-  }, [selectedPipeline, resetNonce]);
+  }, [savedPipelineSignature, resetNonce]);
 
     // Scroll to bottom on new message
     useEffect(() => {
@@ -348,15 +409,64 @@ export default function ChatPage() {
     }, [sessionMenuId, messageMenuId]);
 
     const loadPipelines = async () => {
+        const requestId = ++pipelinesRequestRef.current;
+        setPipelinesLoading(true);
+        setPipelinesError(null);
         try {
             const list = await listPipelines();
+            if (requestId !== pipelinesRequestRef.current) return;
+            const savedId = localStorage.getItem(SELECTED_PIPELINE_KEY);
+            const preferredId = selectedPipelineIdRef.current ?? savedId;
+            const next =
+                (preferredId ? list.find((p) => p.id === preferredId) : undefined) ??
+                list[0] ??
+                null;
+            if (savedId && !list.some((p) => p.id === savedId)) {
+                localStorage.removeItem(SELECTED_PIPELINE_KEY);
+            }
+            const previousId = selectedPipelineIdRef.current;
             setPipelines(list);
-            if (list.length > 0) {
-                setSelectedPipeline(list[0]);
+            setSelectedPipeline(next);
+            selectedPipelineIdRef.current = next?.id ?? null;
+            // Keep an active conversation only when the same pipeline is still selected.
+            if (previousId && next?.id !== previousId) {
+                setActiveSessionId(null);
+                setMessages([]);
+                setMessageMetrics({});
+                setPollingMetrics({});
+                setComposerReady(false);
+                setSessionMenuId(null);
+                setMessageMenuId(null);
+                setAgentStatus(null);
+                setStreamingAnswer("");
             }
         } catch (err) {
+            if (requestId !== pipelinesRequestRef.current) return;
+            const message = err instanceof Error ? err.message : "Could not load pipelines";
+            setPipelinesError(message);
             console.error("Failed to load pipelines", err);
+        } finally {
+            if (requestId === pipelinesRequestRef.current) {
+                setPipelinesLoading(false);
+            }
         }
+    };
+
+    const selectPipeline = (pipeline: PipelineRecord) => {
+        if (pipeline.id === selectedPipelineIdRef.current) return;
+        selectedPipelineIdRef.current = pipeline.id;
+        localStorage.setItem(SELECTED_PIPELINE_KEY, pipeline.id);
+        setSelectedPipeline(pipeline);
+        // A conversation belongs to the pipeline that produced it.
+        setActiveSessionId(null);
+        setMessages([]);
+        setMessageMetrics({});
+        setPollingMetrics({});
+        setComposerReady(false);
+        setSessionMenuId(null);
+        setMessageMenuId(null);
+        setAgentStatus(null);
+        setStreamingAnswer("");
     };
 
     const loadSessions = async () => {
@@ -372,10 +482,13 @@ export default function ChatPage() {
     };
 
     const loadMessages = async (sid: string) => {
+        const requestId = ++messagesRequestRef.current;
         try {
             const msgs = await getChatSessionMessages(sid);
+            if (requestId !== messagesRequestRef.current) return;
             setMessages(msgs);
         } catch (err) {
+            if (requestId !== messagesRequestRef.current) return;
             console.error("Failed to load messages", err);
         }
     };
@@ -412,6 +525,7 @@ export default function ChatPage() {
     };
 
     const loadPromptTemplates = async (knowledgeProductId?: string | null) => {
+        const requestId = ++promptTemplatesRequestRef.current;
         try {
             const kpId =
                 knowledgeProductId === undefined
@@ -420,8 +534,10 @@ export default function ChatPage() {
                       null
                     : knowledgeProductId;
             const res = await listPromptTemplates(kpId ?? undefined);
+            if (requestId !== promptTemplatesRequestRef.current) return;
             setPromptTemplates(res.items || []);
         } catch (err) {
+            if (requestId !== promptTemplatesRequestRef.current) return;
             console.error("Failed to load prompt templates", err);
         }
     };
@@ -747,6 +863,7 @@ export default function ChatPage() {
     // the saved values while a changed count sat in the box. The fallbacks mirror the
     // seeding effect, for a record written before those columns existed.
     const retrievalOverridden =
+        retrievalMode !== retrievalModeForPipeline(selectedPipeline) ||
         retrieveLimit !== (selectedPipeline?.retrieve_limit ?? 20) ||
         rerankEnabled !== (selectedPipeline?.rerank_enabled ?? true) ||
         topK !== (selectedPipeline?.rerank_top_k ?? 5);
@@ -794,17 +911,29 @@ export default function ChatPage() {
                         <select
                             className="input"
                             value={selectedPipeline?.id || ""}
+                            disabled={pipelinesLoading && pipelines.length === 0}
+                            aria-busy={pipelinesLoading}
                             onChange={(e) => {
                                 const found = pipelines.find((p) => p.id === e.target.value);
-                                if (found) setSelectedPipeline(found);
+                                if (found) selectPipeline(found);
                             }}
                         >
+                            {pipelines.length === 0 && (
+                                <option value="">
+                                    {pipelinesLoading ? "Loading pipelines…" : "No pipelines available"}
+                                </option>
+                            )}
                             {pipelines.map((p) => (
                                 <option key={p.id} value={p.id}>
                                     {p.name} ({p.rag_strategy})
                                 </option>
                             ))}
                         </select>
+                        {pipelinesError && (
+                            <p className="field-hint" role="alert" style={{ color: "var(--danger)" }}>
+                                {pipelinesError}
+                            </p>
+                        )}
 
                         {selectedPipeline && (
                             <div className="chat-pipeline-info">
@@ -1220,9 +1349,9 @@ export default function ChatPage() {
                                             {/* Route badge */}
                                             {!isUser && m.trace?.route && (() => {
                                                 const routeLabels: Record<string, { icon: string; label: string; color: string }> = {
-                                                    // Only "normal" and "blocked" are reachable: the query
-                                                    // router and self-corrective RAG were never implemented.
                                                     normal: { icon: "🔍", label: "Normal RAG", color: "var(--success-subtle, rgba(34,197,94,.15))" },
+                                                    no_retrieval: { icon: "💬", label: "Direct answer", color: "var(--surface-2)" },
+                                                    multi_step: { icon: "🧭", label: "Multi-step retrieval", color: "var(--surface-2)" },
                                                     blocked: { icon: "🛡️", label: "Blocked", color: "var(--danger-subtle)" },
                                                 };
                                                 const r = routeLabels[m.trace.route] || { icon: "🔍", label: m.trace.route, color: "var(--surface-2)" };

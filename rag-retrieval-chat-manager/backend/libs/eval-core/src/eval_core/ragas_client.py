@@ -60,6 +60,25 @@ FAITHFULNESS_FALLBACK_PROMPT = (
     "A claim is a factual statement in the answer. It is supported when the "
     "contexts state it or directly entail it. Ignore filler and meta statements."
 )
+FACTUAL_CORRECTNESS_FALLBACK_PROMPT = (
+    "Compare a candidate answer with a reference answer. Return ONLY a JSON object with "
+    "keys tp (integer), fp (integer), fn (integer), and factual_correctness (number from "
+    "0 to 1). tp is the number of atomic factual claims in the answer supported by the "
+    "reference; fp is the number of atomic factual claims in the answer not supported by "
+    "the reference; fn is the number of atomic factual claims in the reference missing "
+    "from the answer. factual_correctness is F1 = 2*tp/(2*tp+fp+fn), or 1.0 when both "
+    "have no factual claims. Ignore filler, formatting and meta statements. No prose "
+    "outside the JSON object."
+)
+CONTEXT_RECALL_FALLBACK_PROMPT = (
+    "You grade how well retrieved contexts support a reference answer. Split the "
+    "reference answer into atomic factual claims. A claim is supported when one or more "
+    "retrieved contexts state it or directly entail it. Return ONLY a JSON object with "
+    "keys supported_claims (integer), total_claims (integer), and context_recall "
+    "(number from 0 to 1), where context_recall = supported_claims / total_claims, or "
+    "1.0 when there are no factual claims. Ignore filler and meta statements. No prose "
+    "outside the JSON object."
+)
 
 # One AsyncOpenAI client cannot be shared across event loops: httpx binds its pool to the
 # loop that opened the connection. Rows each run on their own loop (`asyncio.run` from
@@ -386,16 +405,26 @@ async def calculate_retrieval_ragas_async(
             )
         )
     if include_context_recall:
-        jobs.append(
-            (
-                "context_recall",
-                ContextRecall(llm=llm).ascore(
+        async def _context_recall_job():
+            try:
+                return await ContextRecall(llm=llm).ascore(
                     user_input=question,
                     reference=reference,
                     retrieved_contexts=contexts,
-                ),
-            )
-        )
+                )
+            except Exception as exc:  # noqa: BLE001 - compact fallback recovers judge failures
+                logger.warning(
+                    "ContextRecall judge failed (%s); using compact fallback", exc
+                )
+                return await _context_recall_fallback(
+                    settings,
+                    question=question,
+                    reference=reference,
+                    contexts=contexts,
+                    judge_model=judge_model,
+                )
+
+        jobs.append(("context_recall", _context_recall_job()))
     # One failing judge call must not lose the others: every task runs, and a failed one is
     # simply absent from the block.
     results = await asyncio.gather(
@@ -456,11 +485,9 @@ async def calculate_generation_ragas_async(
                     response=answer,
                     retrieved_contexts=contexts,
                 )
-            except Exception as exc:  # noqa: BLE001 - only a truncation fallback
-                if not _is_incomplete_output(exc):
-                    raise
+            except Exception as exc:  # noqa: BLE001 - compact fallback recovers judge failures
                 logger.warning(
-                    "Faithfulness judge output truncated; using compact fallback"
+                    "Faithfulness judge failed (%s); using compact fallback", exc
                 )
                 return await _faithfulness_fallback(
                     settings,
@@ -567,12 +594,26 @@ async def calculate_generation_ragas_async(
             setup_failures.update(
                 {"answer_correctness": reason, "semantic_similarity": reason}
             )
+
+        async def _factual_correctness_job():
+            try:
+                return await FactualCorrectness(llm=llm).ascore(
+                    response=answer, reference=reference
+                )
+            except Exception as exc:  # noqa: BLE001 - compact fallback recovers judge failures
+                logger.warning(
+                    "FactualCorrectness judge failed (%s); using compact fallback", exc
+                )
+                return await _factual_correctness_fallback(
+                    settings,
+                    answer=answer,
+                    reference=reference,
+                    judge_model=judge_model,
+                )
+
         jobs.extend(
             [
-                (
-                    "factual_correctness",
-                    FactualCorrectness(llm=llm).ascore(response=answer, reference=reference),
-                ),
+                ("factual_correctness", _factual_correctness_job()),
                 ("bleu", BleuScore().ascore(reference=reference, response=answer)),
                 (
                     "rouge",
@@ -610,7 +651,6 @@ async def calculate_generation_ragas_async(
     ac_error = failed_results.get("answer_correctness")
     if (
         ac_error is not None
-        and _is_incomplete_output(ac_error)
         and isinstance(output.get("factual_correctness"), (int, float))
         and isinstance(output.get("semantic_similarity"), (int, float))
     ):
@@ -621,7 +661,8 @@ async def calculate_generation_ragas_async(
         output["accuracy"] = combined
         resolved.add("answer_correctness")
         logger.warning(
-            "AnswerCorrectness judge output truncated; using factual/semantic fallback"
+            "AnswerCorrectness judge failed (%s); using factual/semantic fallback",
+            ac_error,
         )
     _merge_failures(output, jobs, results, ignore=resolved)
     if setup_failures:
@@ -831,10 +872,102 @@ def _parse_json_object(text: str) -> dict[str, Any]:
     return payload
 
 
-def _is_incomplete_output(exc: BaseException) -> bool:
-    return (
-        "incompleteoutput" in type(exc).__name__.lower()
-        or "max_tokens length limit" in str(exc).lower()
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else None
+
+
+async def _compact_judge_score(
+    settings: "Settings",
+    *,
+    metric_name: str,
+    system_prompt: str,
+    payload: dict[str, Any],
+    extract: Any,
+    judge_model: str | None = None,
+    attempts: int = 3,
+) -> float:
+    """Ask one compact JSON judge call, retrying transient empty or malformed responses."""
+    model = judge_model or settings.ragas_judge_model
+    last_error: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        # Use a fresh client for each fallback attempt. The row's shared judge client is
+        # also serving the other RAGAS metrics; when the primary Faithfulness or
+        # ContextRecall call fails, a clean connection gives the compact retry a reliable
+        # chance instead of inheriting whatever stalled the failed call.
+        client = _new_ragas_openai_client(settings)
+        try:
+            response = await client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {
+                        "role": "user",
+                        "content": json.dumps(payload, ensure_ascii=False),
+                    },
+                ],
+                max_tokens=JUDGE_MAX_TOKENS,
+                temperature=0.0,
+                extra_body={"reasoning_effort": "low"},
+            )
+            content = response.choices[0].message.content or ""
+            if not content.strip():
+                raise ValueError(f"{metric_name} compact fallback returned empty content")
+            numeric = _finite_number(extract(_parse_json_object(content)))
+            if numeric is None:
+                raise ValueError(
+                    f"{metric_name} compact fallback returned no numeric score"
+                )
+            return max(0.0, min(1.0, numeric))
+        except Exception as exc:  # noqa: BLE001 - retry a transient judge/parse failure
+            last_error = exc
+            logger.warning(
+                "%s compact fallback attempt %d/%d failed: %s",
+                metric_name,
+                attempt,
+                attempts,
+                exc,
+            )
+            if attempt < attempts:
+                await asyncio.sleep(min(5.0, float(attempt) * 2.0))
+        finally:
+            try:
+                await client.close()
+            except Exception:  # noqa: BLE001 - closing a failed client must not mask the score
+                pass
+    assert last_error is not None
+    raise last_error
+
+
+async def _factual_correctness_fallback(
+    settings: "Settings",
+    *,
+    answer: str,
+    reference: str,
+    judge_model: str | None = None,
+) -> float:
+    """Score factual correctness with a compact judge call after a failed RAGAS call."""
+    def extract(parsed: dict[str, Any]) -> float | None:
+        value = _finite_number(parsed.get("factual_correctness"))
+        if value is not None:
+            return value
+        tp = _finite_number(parsed.get("tp"))
+        fp = _finite_number(parsed.get("fp"))
+        fn = _finite_number(parsed.get("fn"))
+        if tp is None or fp is None or fn is None:
+            return None
+        denominator = 2.0 * tp + fp + fn
+        return 1.0 if denominator == 0 else (2.0 * tp) / denominator
+
+    return await _compact_judge_score(
+        settings,
+        metric_name="factual_correctness",
+        system_prompt=FACTUAL_CORRECTNESS_FALLBACK_PROMPT,
+        payload={"answer": answer, "reference": reference},
+        extract=extract,
+        judge_model=judge_model,
     )
 
 
@@ -846,40 +979,58 @@ async def _faithfulness_fallback(
     contexts: list[str],
     judge_model: str | None = None,
 ) -> float:
-    """Score faithfulness with one compact judge call after a truncated RAGAS call."""
-    client = build_ragas_openai_client(settings)
-    model = judge_model or settings.ragas_judge_model
-    payload = json.dumps(
-        {"question": question, "contexts": contexts, "answer": answer},
-        ensure_ascii=False,
+    """Score faithfulness with a compact judge call after a failed RAGAS call."""
+    def extract(parsed: dict[str, Any]) -> float | None:
+        value = _finite_number(parsed.get("faithfulness"))
+        if value is not None:
+            return value
+        supported = _finite_number(parsed.get("supported_claims"))
+        total = _finite_number(parsed.get("total_claims"))
+        if supported is None or total is None or total <= 0:
+            return None
+        return supported / total
+
+    return await _compact_judge_score(
+        settings,
+        metric_name="faithfulness",
+        system_prompt=FAITHFULNESS_FALLBACK_PROMPT,
+        payload={"question": question, "contexts": contexts, "answer": answer},
+        extract=extract,
+        judge_model=judge_model,
     )
-    response = await client.chat.completions.create(
-        model=model,
-        messages=[
-            {"role": "system", "content": FAITHFULNESS_FALLBACK_PROMPT},
-            {"role": "user", "content": payload},
-        ],
-        max_tokens=JUDGE_MAX_TOKENS,
-        temperature=0.0,
-        extra_body={"reasoning_effort": "low"},
+
+
+async def _context_recall_fallback(
+    settings: "Settings",
+    *,
+    question: str,
+    reference: str,
+    contexts: list[str],
+    judge_model: str | None = None,
+) -> float:
+    """Score context recall with a compact judge call after a failed RAGAS call."""
+    def extract(parsed: dict[str, Any]) -> float | None:
+        value = _finite_number(parsed.get("context_recall"))
+        if value is not None:
+            return value
+        supported = _finite_number(parsed.get("supported_claims"))
+        total = _finite_number(parsed.get("total_claims"))
+        if supported is None or total is None or total <= 0:
+            return None
+        return supported / total
+
+    return await _compact_judge_score(
+        settings,
+        metric_name="context_recall",
+        system_prompt=CONTEXT_RECALL_FALLBACK_PROMPT,
+        payload={
+            "question": question,
+            "reference": reference,
+            "contexts": contexts,
+        },
+        extract=extract,
+        judge_model=judge_model,
     )
-    parsed = _parse_json_object(response.choices[0].message.content or "")
-    value = parsed.get("faithfulness")
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        supported = parsed.get("supported_claims")
-        total = parsed.get("total_claims")
-        if (
-            isinstance(supported, (int, float))
-            and isinstance(total, (int, float))
-            and total > 0
-        ):
-            value = supported / total
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError("faithfulness fallback returned no numeric score")
-    numeric = float(value)
-    if not math.isfinite(numeric):
-        raise ValueError("faithfulness fallback returned a non-finite score")
-    return max(0.0, min(1.0, numeric))
 
 
 async def calculate_conversation_metrics_async(

@@ -6,8 +6,8 @@
 
 The page creates and inspects **pipeline records**. The page keeps the name Pipelines; the record is
 a pipeline. The record is an **assistant** when its `rag_strategy` is `vector`, `lexical`, `hybrid`,
-`self_rag`, `corrective` or `image_vision`. An assistant is exposed as a callable chat endpoint by
-the retrieval service.
+`self_rag`, `corrective`, `adaptive` or `image_vision`. An assistant is exposed as a callable chat
+endpoint by the retrieval service.
 
 An assistant holds five parts:
 
@@ -71,12 +71,18 @@ Fields (`PipelineFields` serves create and edit):
 | Reranker model | — | Only while reranking is on; `Service default` or a proxy reranker |
 | Rerank count | — | Only while reranking is on; 1–50, `rerank_top_k` |
 | Model settings | — | `temperature`, `top_p`, `max_tokens` (not `top_k`) |
+| Strategy configuration | — | Strategy-specific fields: `relevance_threshold` for self-reflective/corrective, `self_rag_max_revisions` for self-reflective, and Adaptive RAG router model, max retrieval rounds and direct-answer toggle |
 
 The strategy select is rebuilt from the selected product's destinations. Options are grouped under
 `Retrieval — chooses where to search` and `Reasoning — grades what it found`; the chosen strategy's
 description shows below the select. With no product chosen the list is empty and the placeholder
 reads `Choose a Knowledge Product first`. With the `image_vision` strategy the chat model field is
-labelled `Multimodal chat model` and lists `model_kind=vision`.
+labelled `Multimodal chat model` and lists `model_kind=vision`. Both selectors are populated from
+LiteLLM's `GET /v1/model/info` modes: `chat` and `completion` entries fill the chat selector, and
+`vision` entries fill the multimodal selector. Opening the create or edit dialog requests
+`refresh=true`, so models added in LiteLLM appear without reloading the page. The strategy
+configuration section changes with the selected strategy and saves its values as
+`strategy_config` on the pipeline.
 
 ## 3. API endpoints used
 
@@ -87,12 +93,13 @@ labelled `Multimodal chat model` and lists `model_kind=vision`.
 | `PATCH` | `/api/pipelines/{id}` | `8007` | `updatePipeline(id, body)` |
 | `DELETE` | `/api/pipelines/{id}` | `8007` | `deletePipeline(id)` |
 | `GET` | `/api/knowledge-products` | `8007` | `listKnowledgeProducts()` |
-| `GET` | `/api/knowledge-products/config/litellm-models?model_kind=chat\|rerank\|vision` | `8007` | `getLiteLLMModels(kind)` |
+| `GET` | `/api/knowledge-products/config/litellm-models?model_kind=chat\|rerank\|vision` (`&refresh=true` on dialog open) | `8007` | `getLiteLLMModels(kind, refresh)` |
 | `GET` | `/prompt-templates` | `8001` | `listPromptTemplates()` |
 | `GET` | `/guardrails/configs` | `8001` | `listGuardrailsConfigs()` |
 
 Seven lists load in parallel on mount; one failure shows in an `.alert-error` above the form and
-does not blank the page.
+does not blank the page. Opening create or edit refreshes the chat, rerank and vision lists from
+LiteLLM, bypassing the ingestion API's `/v1/model/info` cache.
 
 The endpoints the page displays are built by `assistantBaseUrl(slug)`, `assistantChatUrl(slug)` and
 `assistantSessionUrl(slug, "{session_id}")` in `api.ts`.
@@ -111,19 +118,25 @@ suffix.
 
 **Strategies.**
 
+The pipeline API accepts `strategy_config` on create and patch; the ingestion migration adds the
+`adaptive` enum value and the `pipelines.strategy_config` JSONB column.
+
 | Strategy | Store read, or step added | Destination needed |
 |---|---|---|
 | `vector` | Qdrant dense vectors | `vector_qdrant` |
 | `lexical` | OpenSearch BM25 | `lexical_opensearch` |
 | `hybrid` | Both, fused by reciprocal rank fusion (k = 60) | both |
-| `self_rag` | Grades passages, then checks the answer is grounded and rewrites once | any retrieval destination |
+| `self_rag` | Grades passages, checks the answer is grounded, and rewrites up to `self_rag_max_revisions` times (default 1) | any retrieval destination |
 | `corrective` | Grades passages and answers only from the relevant ones, or abstains | any retrieval destination |
+| `adaptive` | Classifies query complexity and routes to direct answer, single-step retrieval, or iterative multi-step retrieval (up to `adaptive_max_retrieval_rounds`, default 2) | any retrieval destination |
 | `image_vision` | Answers from the page images the fanout wrote | `vector_qdrant` |
 
 `cache_redisvl` serves no strategy; it caches answers. Store names come from the destination config
 (`collection_name`, `index_name`, `schema_name` + `table_name`) and are derived as
-`kp_<product-slug>_<id8>`. Both patterns drop passages below `relevance_threshold` (default 0.5)
-and abstain when nothing passes.
+`kp_<product-slug>_<id8>`. Self-reflective and corrective drop passages below the pipeline's
+`strategy_config.relevance_threshold` (falling back to the deployment default 0.5) and abstain when
+nothing passes. Adaptive RAG's direct-answer route skips retrieval and returns no sources; its
+multi-step route runs follow-up queries and merges unique chunks before the final rerank.
 
 **Endpoint reference** (all on `8001`, shared API key):
 

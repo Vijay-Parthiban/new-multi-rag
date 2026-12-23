@@ -39,15 +39,23 @@ STRATEGY_DESTINATION = {
 }
 # Ordered as the create form shows them. "hybrid" needs two stores, so it is
 # handled separately from the single-store strategies above.
-ASSISTANT_STRATEGIES = ("vector", "lexical", "hybrid", "self_rag", "corrective", "image_vision")
-# The reasoning patterns run on any retrieval mode, so they only need one store.
-ASSISTANT_PATTERN_STRATEGIES = ("self_rag", "corrective")
+ASSISTANT_STRATEGIES = (
+    "vector",
+    "lexical",
+    "hybrid",
+    "self_rag",
+    "corrective",
+    "adaptive",
+    "image_vision",
+)
+# The reasoning/adaptive patterns run on any retrieval mode, so they only need one store.
+ASSISTANT_PATTERN_STRATEGIES = ("self_rag", "corrective", "adaptive")
 HYBRID_DESTINATIONS = ("vector_qdrant", "lexical_opensearch")
 RETRIEVAL_DESTINATION_TYPES = tuple(STRATEGY_DESTINATION.values())
 
 _STRATEGY_LITERAL = Literal[
     "naive", "sparse", "hybrid", "multimodal", "metadata", "vector", "lexical",
-    "self_rag", "corrective", "image_vision",
+    "self_rag", "corrective", "adaptive", "image_vision",
 ]
 
 
@@ -87,6 +95,16 @@ class ModelSettings(BaseModel):
     max_tokens: int | None = Field(default=None, ge=1, le=32768)
 
 
+class StrategyConfig(BaseModel):
+    """Strategy-specific knobs saved on a pipeline."""
+
+    relevance_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    self_rag_max_revisions: int | None = Field(default=None, ge=1, le=3)
+    adaptive_max_retrieval_rounds: int | None = Field(default=None, ge=1, le=4)
+    adaptive_allow_direct_answer: bool | None = None
+    adaptive_router_model: str | None = Field(default=None, max_length=128)
+
+
 class PipelineCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     description: str = Field(min_length=8, max_length=512)
@@ -117,6 +135,7 @@ class PipelineCreateRequest(BaseModel):
     # Which reranker, or null for the retrieval manager's own model.
     rerank_model: str | None = Field(default=None, max_length=128)
     model_settings: ModelSettings | None = None
+    strategy_config: StrategyConfig | None = None
 
     @field_validator("directory_names")
     @classmethod
@@ -156,6 +175,7 @@ class PipelinePatchRequest(BaseModel):
     # Sending null clears any model this pipeline pinned, so the deployment's applies.
     rerank_model: str | None = Field(default=None, max_length=128)
     model_settings: ModelSettings | None = None
+    strategy_config: StrategyConfig | None = None
 
     @field_validator("directory_names")
     @classmethod
@@ -192,6 +212,7 @@ def _pipeline_to_dict(p: Pipeline) -> dict:
         "rerank_top_k": p.rerank_top_k,
         "rerank_model": p.rerank_model,
         "model_settings": p.model_settings or None,
+        "strategy_config": p.strategy_config or None,
         "prompt_template_id": str(p.prompt_template_id) if p.prompt_template_id else None,
         "guardrails_config_id": (
             str(p.guardrails_config_id) if p.guardrails_config_id else None
@@ -489,6 +510,11 @@ async def create_pipeline(body: PipelineCreateRequest, db: Annotated[AsyncSessio
         rerank_top_k=body.rerank_top_k,
         rerank_model=body.rerank_model,
         model_settings=(body.model_settings.model_dump() if body.model_settings else None),
+        strategy_config=(
+            body.strategy_config.model_dump(exclude_none=True)
+            if body.strategy_config
+            else None
+        ),
     )
     db.add(pipeline)
     await db.commit()
@@ -578,6 +604,8 @@ async def update_pipeline(
     # and omitting the key leaves them alone.
     if "model_settings" in sent:
         pipeline.model_settings = sent["model_settings"]
+    if "strategy_config" in sent:
+        pipeline.strategy_config = sent["strategy_config"]
 
     if body.directory_names is not None:
         pipeline.directory_names = body.directory_names

@@ -33,6 +33,21 @@ class ModelSettings(BaseModel):
     max_tokens: int | None = Field(default=None, ge=1, le=32768)
 
 
+class StrategyConfig(BaseModel):
+    """Strategy-specific knobs saved on a pipeline.
+
+    Retrieval settings remain separate. These values cover the reasoning and
+    adaptive patterns: the relevance threshold used by self_rag/corrective, the
+    revision budget for self_rag, and the Adaptive RAG router/round settings.
+    """
+
+    relevance_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    self_rag_max_revisions: int | None = Field(default=None, ge=1, le=3)
+    adaptive_max_retrieval_rounds: int | None = Field(default=None, ge=1, le=4)
+    adaptive_allow_direct_answer: bool | None = None
+    adaptive_router_model: str | None = Field(default=None, max_length=128)
+
+
 class PipelineConfig(BaseModel):
     retrieval_mode: SearchMode = SearchMode.HYBRID
     retrieve_limit: int = 20
@@ -58,6 +73,9 @@ class PipelineConfig(BaseModel):
     # defaults in Settings apply, which is how every pipeline behaved before
     # this field existed.
     model_settings: ModelSettings | None = None
+    # Strategy-specific settings (relevance threshold, self-reflection revisions,
+    # Adaptive RAG routing and retrieval rounds).
+    strategy_config: StrategyConfig | None = None
 
     def effective_top_k(self) -> int:
         """How many chunks reach the answering model.
@@ -106,8 +124,8 @@ class PipelineRequest(BaseModel):
     strategy: str | None = Field(
         default=None,
         description=(
-            "Optional knowledge-product strategy: vector, lexical or hybrid to pick "
-            "a store, or self_rag or corrective to grade what that store returns."
+        "Optional knowledge-product strategy: vector, lexical or hybrid to pick "
+        "a store, or self_rag, corrective or adaptive for a reasoning pattern."
         ),
     )
     stores: KpStores | None = Field(
@@ -116,6 +134,7 @@ class PipelineRequest(BaseModel):
     model_settings: ModelSettings | None = Field(
         default=None, description="Optional sampling settings that override the pipeline's."
     )
+    strategy_config: StrategyConfig | None = None
 
     def to_config(self) -> PipelineConfig:
         return PipelineConfig(
@@ -134,6 +153,7 @@ class PipelineRequest(BaseModel):
             strategy=self.strategy,
             stores=self.stores,
             model_settings=self.model_settings,
+            strategy_config=self.strategy_config,
         )
 
 

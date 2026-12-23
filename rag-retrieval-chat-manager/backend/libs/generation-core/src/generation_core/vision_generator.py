@@ -10,6 +10,19 @@ from rag_shared.types import RerankedChunk
 
 logger = logging.getLogger(__name__)
 
+# Reasoning vision models spend completion tokens on hidden reasoning before
+# emitting the visible answer. A low visible-answer budget can finish with
+# ``finish_reason == "length"`` and no content at all.
+_MIN_VISION_RETRY_TOKENS = 4096
+_MAX_VISION_TOKENS = 32768
+
+
+def _reasoning_tokens(response: Any) -> int:
+    usage = getattr(response, "usage", None)
+    details = getattr(usage, "completion_tokens_details", None)
+    value = getattr(details, "reasoning_tokens", None)
+    return value if isinstance(value, int) else 0
+
 
 class VisionGenerator:
     """Vision LLM via LiteLLM proxy. Uses image data URIs already stored on Qdrant chunks."""
@@ -64,16 +77,56 @@ class VisionGenerator:
         if image_count == 0:
             return NO_SOURCES_ANSWER
 
+        model_name = model or self._default_model
         response = self._client.chat.completions.create(
-            model=model or self._default_model,
+            model=model_name,
             messages=[{"role": "user", "content": content}],
             max_tokens=max_tokens,
             temperature=temperature,
         )
-        text = response.choices[0].message.content or ""
+        choice = response.choices[0]
+        finish_reason = getattr(choice, "finish_reason", None)
+        reasoning_tokens = _reasoning_tokens(response)
+        text = choice.message.content or ""
+
+        if (
+            finish_reason == "length"
+            and (not text.strip() or reasoning_tokens > 0)
+            and max_tokens < _MAX_VISION_TOKENS
+        ):
+            retry_tokens = min(max(max_tokens * 2, _MIN_VISION_RETRY_TOKENS), _MAX_VISION_TOKENS)
+            logger.warning(
+                "vision_completion_truncated model=%s finish_reason=%s max_tokens=%s "
+                "reasoning_tokens=%s retrying_with=%s",
+                model_name,
+                finish_reason,
+                max_tokens,
+                reasoning_tokens,
+                retry_tokens,
+            )
+            response = self._client.chat.completions.create(
+                model=model_name,
+                messages=[{"role": "user", "content": content}],
+                max_tokens=retry_tokens,
+                temperature=temperature,
+            )
+            choice = response.choices[0]
+            finish_reason = getattr(choice, "finish_reason", None)
+            reasoning_tokens = _reasoning_tokens(response)
+            text = choice.message.content or ""
+
+        if not text.strip():
+            logger.warning(
+                "vision_generate_empty model=%s finish_reason=%s max_tokens=%s reasoning_tokens=%s",
+                model_name,
+                finish_reason,
+                max_tokens,
+                reasoning_tokens,
+            )
         logger.info(
-            "vision_generate_completed model=%s images=%d",
-            model or self._default_model,
+            "vision_generate_completed model=%s images=%d finish_reason=%s",
+            model_name,
             len(chunks),
+            finish_reason,
         )
         return text

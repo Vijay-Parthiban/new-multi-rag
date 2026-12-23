@@ -43,6 +43,8 @@ match so both do not switch on. Requests go to `RAG_API_URL` (port `8001`).
 |  Coverage for Core and Strategy profiles            |  Memory: enabled · 86400 s TTL             |
 |                                                     |  chunking, retrieval, the three stores     |
 |                                                     |  Rows to test [ 3 ] (each profile)         |
+|                                                     |  Evaluation tier [ Standard — core metrics ] |
+|                                                     |  Parallel rows [ 4 ]                       |
 |                                                     |  LLM-as-a-judge [ Service default ]        |
 |                                                     |  [gate banner when one applies]            |
 |                                                     |  [Run evaluation on N Core + N strategy]  |
@@ -50,19 +52,22 @@ match so both do not switch on. Requests go to `RAG_API_URL` (port `8001`).
 | Runs — all runs for the selected pipeline (10 per page, server-side skip/limit)               |
 | Run | Status | Progress | Dataset | Created | Config                                           |
 +------------------------------------------------------------------------------------------------+
-| Overall KPIs: stage tabs Retrieval / Reranker / Generation, list or bar toggle                   |
-| Metrics by benchmark profile: Core and Strategy stage blocks                                    |
+| Overall KPIs: headline KPI scorecard with per-metric row coverage + stage tabs                 |
+|   Retrieval / Reranker / Generation, list or bar toggle, skipped metrics listed                |
+| Metrics by benchmark profile: Core vs Strategy comparison per stage (headline + coverage)      |
 | RAG TRIAD: context relevance, groundedness, answer relevance + reading sentence + stage chips    |
-| Metrics by Category: one row per question_type                                                  |
-| Evaluation Rubric: Excellent >= 85%, Good 65-84%, Poor < 65%                                     |
-| [Open full run details] -> /golden-evaluations/runs/<id>                                         |
+| [Open full metrics details] -> /golden-evaluations/runs/<id>                                    |
+|   Tabs: Metrics (all groups, scope/stage/search, diagnostics toggle) and Question rows         |
 +------------------------------------------------------------------------------------------------+
 ```
 
-The run detail page carries the run configuration and timing, the same triad panel, and one
-expandable row per question: its Core/Strategy scope badge, its three scores, its stage badge with the
-reason, the generated answer beside the expected answer, and both chunk lists (retrieved and
-reranked). A checkbox filters to the rows with a problem. The detail page polls every 5 s while the
+The run detail page carries the run configuration and timing, the same headline scorecard and triad
+panel, and two tabs. **Metrics** lists every metric grouped by stage with a scope filter
+(All/Strategy/Core), stage filter, search, and a diagnostics toggle that shows latency, CI,
+provenance and skip reasons; **Question rows** has one expandable row per question with its
+Core/Strategy scope badge, three triad scores, stage badge with reason, generated answer beside the
+expected answer, and both chunk lists (retrieved and reranked). A checkbox filters to the rows with
+a problem. The detail page polls every 5 s while the
 run is live; the list page polls every 2.5 s. Both stop on `completed` or `failed`. The Runs panel
 is scoped to the selected pipeline configuration, not to the selected dataset: it lists every run
 created with that `pipeline_slug` across its single-turn, multi-turn, Core and strategy datasets,
@@ -74,7 +79,7 @@ Two gates freeze the run button, each with an `alert alert-warn` that states the
 
 | Gate | Condition | Copy summary |
 |---|---|---|
-| Strategy | `rag_strategy` not in `vector`, `lexical`, `hybrid`, `self_rag`, `corrective` | Image Vision RAG cannot be evaluated offline; scoring reads text passages |
+| Strategy | `rag_strategy` not in `vector`, `lexical`, `hybrid`, `self_rag`, `corrective`, `adaptive` | Image Vision RAG cannot be evaluated offline; scoring reads text passages |
 | Memory | multi-turn dataset and the pipeline has no session memory | Enable a Redis destination on its Knowledge Product, or pick a single-turn dataset |
 
 The run panel's **Retrieval** line reads the selected pipeline's chunk count, rerank switch,
@@ -108,11 +113,15 @@ not apply guardrails; guardrail behavior lives in Guard Evaluation.
 | `GET` | `/evaluate/runs/{run_id}/compare?against={baseline_id}` | Paired per-metric comparison with the baseline run on the same dataset |
 
 `POST /evaluate/runs` body: `{dataset_id, config}`. The page sends `pipeline_slug`, `sample_size`,
-optional `seed`, `deep_judge_metrics`, `judge_model`, and only the optional explicit overrides the
-operator chose (`retrieve_limit`, `top_k`, `rerank_enabled`, `prompt_template_id`). The route
-resolves strategy, stores, retrieval settings, models, session memory and active prompt from the
-pipeline slug server-side. A blank seed draws a fresh random sample; a fixed seed reproduces the
-same rows for baseline comparisons.
+optional `seed`, `evaluation_tier` (`standard`, `fast`, or `deep`), `row_concurrency`,
+`deep_judge_metrics`, `judge_model`, and only the optional explicit overrides the operator chose
+(`retrieve_limit`, `top_k`, `rerank_enabled`, `prompt_template_id`). The route resolves strategy,
+stores, retrieval settings, models, session memory and active prompt from the pipeline slug
+server-side. A blank seed draws a fresh random sample; a fixed seed reproduces the same rows for
+baseline comparisons. `standard` runs the complete core metric suite, `fast` runs only
+deterministic and lexical checks and records each skipped LLM metric with reason `tier_fast`, and
+`deep` adds the heavy optional judge metrics (context entity recall, context utilization, noise
+sensitivity) on top of standard.
 
 ## 4. Backend behaviour
 
@@ -153,16 +162,20 @@ as well. Each sampled row carries its source dataset id and `benchmark_scope` (`
 `SessionMemory` for the run when a prefix is present and calls
 `evaluate_item(..., session_memory=...)` per row. Each row gets its own `PipelineConfig` copy with
 empty history, so multi-turn replay cannot leak a previous row's conversation into another row,
-and the run's pinned `ragas_enabled` and `deep_judge_metrics` values apply even if the worker's
-deployment setting changed. `items_total` is the sum of both profiles' sampled rows.
+and the run's pinned `ragas_enabled`, `evaluation_tier` and `deep_judge_metrics` values apply even if the
+worker's deployment setting changed. Rows are scored concurrently in a thread pool: the run's
+`row_concurrency` (default 4) controls how many rows are in flight at once, and each row's event
+loop owns its judge client. In `fast` tier the worker skips every LLM-judge metric and records the
+skip reason `tier_fast`, leaving retrieval, reranking, non-LLM context and lexical generation checks
+complete. `items_total` is the sum of both profiles' sampled rows.
 It aggregates each row into the overall metrics and into `aggregate_metrics.scopes[core|strategy]`,
 then marks the run `completed`. A per-item exception is stored on that item as `failed` and the
 loop continues; an unhandled error marks the run `failed`.
 
 **A row runs the real pipeline.** `evaluate_item` calls **`RAGPipeline.chat`**, the path a live turn
-takes. That is what makes `self_rag` and `corrective` measurable: their grading and revision live in
-the pipeline. A multi-turn row replays its user turns through the pipeline's own Redis memory, one
-`chat` call per turn, and clears the session in a `finally`.
+takes. That is what makes `self_rag`, `corrective` and `adaptive` measurable: their grading,
+revision and routing live in the pipeline. A multi-turn row replays its user turns through the
+pipeline's own Redis memory, one `chat` call per turn, and clears the session in a `finally`.
 
 | Strategy behaviour | Effect on a row |
 |---|---|
@@ -384,10 +397,11 @@ is chosen, and the optional sample seed makes the sampled row set reproducible f
 | Redis session keys | replay and append during a multi-turn run | cleared in `finally` |
 
 Run config defaults: `k_values` `[1, 3, 5, 10]`, `sample_size` null (1–500), `seed` null,
-`deep_judge_metrics` false, `rag_mode` `normal`, `self_corrective_max_loops` 3,
-`router_enabled` false. A paired run also stores `paired_dataset_id` (the Core dataset); both
-datasets are listed by `GET /evaluate/datasets/{id}/runs`. The route pins the selected pipeline's
-prompt template id, name, version, commit and rendered `system_prompt` into the stored config.
+`evaluation_tier` `standard`, `row_concurrency` 4, `deep_judge_metrics` false, `rag_mode` `normal`,
+`self_corrective_max_loops` 3, `router_enabled` false. A paired run also stores
+`paired_dataset_id` (the Core dataset); both datasets are listed by
+`GET /evaluate/datasets/{id}/runs`. The route pins the selected pipeline's prompt template id, name,
+version, commit and rendered `system_prompt` into the stored config.
 
 ## 7. Limits and notes
 
@@ -403,10 +417,15 @@ prompt template id, name, version, commit and rendered `system_prompt` into the 
 - Offline runs share the `eval` queue with per-message chat metrics on one worker; a backlog of
   `compute_chat_metrics` jobs delays them.
 - A worker started before a change to `eval_core` keeps the old code; restart it after such a change.
-- `eval_row_concurrency` defaults to **2**. Each row's event loop owns its own `AsyncOpenAI`
+- `eval_row_concurrency` defaults to **4**. Each row's event loop owns its own `AsyncOpenAI`
   judge client and closes it when the loop ends, so concurrent worker threads no longer share one
-  httpx pool across loops. A run-level `row_concurrency` still overrides it; lower the setting to
-  `1` for a proxy that cannot hold concurrent judge prompts.
+  httpx pool across loops. A run-level `row_concurrency` overrides it; lower it to `1` or `2` for a
+  rate-limited judge endpoint.
+- `evaluation_tier` is `standard` by default. `fast` skips all LLM-judge calls (triad, faithfulness,
+  answer correctness, factual correctness, context precision/recall, bleu/rouge/chrF) and marks them
+  `tier_fast`; use it for quick retrieval/regression checks. `deep` turns on the optional heavy
+  judge metrics on top of standard. `standard` and `deep` can still record `judge_error` or
+  `judge_timeout` skips per row, which the coverage column makes visible instead of hiding.
 - The worker's stdout pipe can stall a run: one worker blocked after writing the last log line of a
   row. Run the worker under a supervisor that drains output to a file (or `> worker.log 2>&1`), not a
   terminal that may stop reading.

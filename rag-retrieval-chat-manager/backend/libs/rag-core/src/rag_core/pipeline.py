@@ -6,10 +6,16 @@ from collections.abc import Callable, Iterator
 from generation_core import Generator
 from generation_core.prompt_builder import NO_SOURCES_ANSWER
 from rag_shared.config import Settings
-from rag_shared.types import AGENTIC_STRATEGIES, KpStrategy, RerankedChunk
+from rag_shared.types import GRADED_STRATEGIES, KpStrategy, RerankedChunk
 from reranker_core import Reranker, build_reranker
 from retrieval_core import Retriever
 
+from rag_core.adaptive import (
+    MULTI_STEP,
+    NO_RETRIEVAL,
+    classify_query,
+    followup_query,
+)
 from rag_core.reflection import answer_is_grounded, grade_relevance
 from rag_core.schemas import (
     ChatResult,
@@ -167,11 +173,20 @@ class RAGPipeline:
         mode, True when the grader produced a verdict, and False when the grader
         failed open and kept every passage.
         """
-        if cfg.strategy not in AGENTIC_STRATEGIES:
+        if cfg.strategy not in GRADED_STRATEGIES:
             return chunks, None
+        threshold = (
+            cfg.strategy_config.relevance_threshold
+            if cfg.strategy_config is not None
+            else None
+        )
         t0 = time.perf_counter()
         grading = grade_relevance(
-            self._settings, query=query, chunks=chunks, model=cfg.generation_model
+            self._settings,
+            query=query,
+            chunks=chunks,
+            model=cfg.generation_model,
+            threshold=threshold,
         )
         latency["grade"] = int((time.perf_counter() - t0) * 1000)
         # An empty list is the corrective pattern's whole point, so it becomes the
@@ -194,27 +209,143 @@ class RAGPipeline:
         """
         if cfg.strategy != KpStrategy.SELF_RAG:
             return answer, None, False
-        t0 = time.perf_counter()
-        grounded = answer_is_grounded(
-            self._settings, query=query, answer=answer, chunks=chunks, model=cfg.generation_model
-        )
-        latency["grounding"] = int((time.perf_counter() - t0) * 1000)
-        if grounded is not False:
-            return answer, grounded, False
+        max_revisions = (
+            cfg.strategy_config.self_rag_max_revisions
+            if cfg.strategy_config is not None
+            else None
+        ) or 1
+        verdict: bool | None = None
+        was_revised = False
+        for attempt in range(max(1, min(3, int(max_revisions)))):
+            t0 = time.perf_counter()
+            grounded = answer_is_grounded(
+                self._settings,
+                query=query,
+                answer=answer,
+                chunks=chunks,
+                model=cfg.generation_model,
+            )
+            latency["grounding"] = int((time.perf_counter() - t0) * 1000)
+            verdict = grounded
+            if grounded is not False:
+                return answer, grounded, was_revised
 
-        t0 = time.perf_counter()
-        revised = self._generator.generate(
-            query,
-            chunks,
-            model=cfg.generation_model,
-            vision_model=cfg.vision_model,
-            fusion_model=cfg.fusion_model,
-            system_prompt=_grounded_retry_prompt(cfg.system_prompt),
-            **cfg.sampling_kwargs(),
+            t0 = time.perf_counter()
+            revised = self._generator.generate(
+                query,
+                chunks,
+                model=cfg.generation_model,
+                vision_model=cfg.vision_model,
+                fusion_model=cfg.fusion_model,
+                system_prompt=_grounded_retry_prompt(cfg.system_prompt),
+                **cfg.sampling_kwargs(),
+            )
+            latency["revise"] = int((time.perf_counter() - t0) * 1000)
+            latency.update({f"revise_{k}": v for k, v in revised.latency_ms.items()})
+            answer = revised.answer or answer
+            was_revised = True
+        return answer, verdict, was_revised
+
+    def _adaptive_route(
+        self, query: str, cfg: PipelineConfig, latency: dict[str, int]
+    ) -> str:
+        config = cfg.strategy_config
+        model = (
+            (config.adaptive_router_model if config is not None else None)
+            or cfg.generation_model
         )
-        latency["revise"] = int((time.perf_counter() - t0) * 1000)
-        latency.update({f"revise_{k}": v for k, v in revised.latency_ms.items()})
-        return revised.answer or answer, False, True
+        allow_direct = (
+            True
+            if config is None or config.adaptive_allow_direct_answer is None
+            else bool(config.adaptive_allow_direct_answer)
+        )
+        t0 = time.perf_counter()
+        route = classify_query(
+            self._settings,
+            query=query,
+            model=model,
+            allow_direct_answer=allow_direct,
+        )
+        latency["adaptive_route"] = int((time.perf_counter() - t0) * 1000)
+        return route
+
+    def _adaptive_rounds(self, cfg: PipelineConfig) -> int:
+        configured = (
+            cfg.strategy_config.adaptive_max_retrieval_rounds
+            if cfg.strategy_config is not None
+            else None
+        )
+        return max(1, min(4, int(configured or 2)))
+
+    def _adaptive_collect(
+        self,
+        query: str,
+        cfg: PipelineConfig,
+        source_type: str | None,
+        source_id: str | None,
+        latency: dict[str, int],
+        chunk_filter: ChunkFilter | None,
+        rounds: int,
+    ) -> tuple[list, list, list]:
+        """Retrieve once, then add follow-up queries for Adaptive RAG's multi-step route."""
+        t0 = time.perf_counter()
+        retrieved = self.retrieve(
+            query,
+            config=cfg,
+            source_type=source_type,
+            source_id=source_id,
+        )
+        latency["retrieve"] = int((time.perf_counter() - t0) * 1000)
+        reranker = self.with_reranker(cfg.rerank_enabled, cfg.rerank_model)
+        t0 = time.perf_counter()
+        reranked = reranker.rerank(query, retrieved, cfg.effective_top_k())
+        latency["rerank"] = int((time.perf_counter() - t0) * 1000)
+        if chunk_filter is not None:
+            reranked = chunk_filter(reranked)
+
+        if rounds > 1 and reranked:
+            all_retrieved = list(retrieved)
+            seen_ids = {chunk.id for chunk in all_retrieved}
+            for round_no in range(2, rounds + 1):
+                t0 = time.perf_counter()
+                followup = followup_query(
+                    self._settings,
+                    query=query,
+                    chunks=reranked,
+                    model=cfg.generation_model,
+                )
+                latency[f"adaptive_query_{round_no}"] = int(
+                    (time.perf_counter() - t0) * 1000
+                )
+                if not followup or followup == query:
+                    break
+                t0 = time.perf_counter()
+                extra = self.retrieve(
+                    followup,
+                    config=cfg,
+                    source_type=source_type,
+                    source_id=source_id,
+                )
+                latency[f"retrieve_round_{round_no}"] = int(
+                    (time.perf_counter() - t0) * 1000
+                )
+                new_chunks = [chunk for chunk in extra if chunk.id not in seen_ids]
+                if not new_chunks:
+                    break
+                all_retrieved.extend(new_chunks)
+                seen_ids.update(chunk.id for chunk in new_chunks)
+                t0 = time.perf_counter()
+                reranked = reranker.rerank(
+                    query, [*reranked, *new_chunks], cfg.effective_top_k()
+                )
+                if chunk_filter is not None:
+                    reranked = chunk_filter(reranked)
+                latency[f"rerank_round_{round_no}"] = int(
+                    (time.perf_counter() - t0) * 1000
+                )
+            retrieved = all_retrieved
+
+        return retrieved, reranked, reranked
 
     def chat(
         self,
@@ -233,27 +364,68 @@ class RAGPipeline:
         query = self._effective_query(query, cfg)
         effective_query = query if query != original_query else None
 
-        t0 = time.perf_counter()
-        retrieved = self.retrieve(
-            query,
-            config=cfg,
-            source_type=source_type,
-            source_id=source_id,
+        adaptive_route: str | None = None
+        if cfg.strategy == KpStrategy.ADAPTIVE:
+            adaptive_route = self._adaptive_route(query, cfg, latency)
+            if adaptive_route == NO_RETRIEVAL:
+                t0 = time.perf_counter()
+                direct = self._generator.answer_direct(
+                    query,
+                    model=cfg.generation_model,
+                    history=_history_payload(cfg),
+                    **cfg.sampling_kwargs(),
+                )
+                latency.update(direct.latency_ms)
+                latency["generate"] = direct.latency_ms.get("generate_total", 0)
+                latency["total"] = int((time.perf_counter() - total_start) * 1000)
+                return ChatResult(
+                    answer=direct.answer,
+                    retrieved_chunks=[],
+                    reranked_chunks=[],
+                    latency_ms=latency,
+                    text_answer=direct.text_answer,
+                    vision_answer=direct.vision_answer,
+                    effective_query=effective_query,
+                    strategy=cfg.strategy,
+                    route=NO_RETRIEVAL,
+                )
+
+        adaptive_multi = (
+            adaptive_route == MULTI_STEP and self._adaptive_rounds(cfg) > 1
         )
-        latency["retrieve"] = int((time.perf_counter() - t0) * 1000)
+        if adaptive_multi:
+            retrieved, reranked, pre_grade = self._adaptive_collect(
+                query,
+                cfg,
+                source_type,
+                source_id,
+                latency,
+                chunk_filter,
+                self._adaptive_rounds(cfg),
+            )
+            graded, grader_scored = reranked, None
+        else:
+            t0 = time.perf_counter()
+            retrieved = self.retrieve(
+                query,
+                config=cfg,
+                source_type=source_type,
+                source_id=source_id,
+            )
+            latency["retrieve"] = int((time.perf_counter() - t0) * 1000)
 
-        reranker = self.with_reranker(cfg.rerank_enabled, cfg.rerank_model)
-        t0 = time.perf_counter()
-        reranked = reranker.rerank(query, retrieved, cfg.effective_top_k())
-        latency["rerank"] = int((time.perf_counter() - t0) * 1000)
+            reranker = self.with_reranker(cfg.rerank_enabled, cfg.rerank_model)
+            t0 = time.perf_counter()
+            reranked = reranker.rerank(query, retrieved, cfg.effective_top_k())
+            latency["rerank"] = int((time.perf_counter() - t0) * 1000)
 
-        if chunk_filter is not None:
-            # The retrieval-phase guardrails run here: after the rerank, before the model reads
-            # the passages, so the answer is built from the text the guardrails allow.
-            reranked = chunk_filter(reranked)
+            if chunk_filter is not None:
+                # The retrieval-phase guardrails run here: after the rerank, before the model reads
+                # the passages, so the answer is built from the text the guardrails allow.
+                reranked = chunk_filter(reranked)
 
-        pre_grade = reranked
-        graded, grader_scored = self._grade_passages(query, reranked, cfg, latency)
+            pre_grade = reranked
+            graded, grader_scored = self._grade_passages(query, reranked, cfg, latency)
         if graded is None:
             latency["total"] = int((time.perf_counter() - total_start) * 1000)
             return ChatResult(
@@ -300,7 +472,7 @@ class RAGPipeline:
             effective_query=effective_query,
             strategy=cfg.strategy,
             pre_grade_chunks=pre_grade,
-            route="normal",
+            route=MULTI_STEP if adaptive_multi else "normal",
             grader_scored=grader_scored,
             grounding_verdict=grounding_verdict,
             revised=revised,
@@ -329,29 +501,77 @@ class RAGPipeline:
         stream_original_query = query
         query = self._effective_query(query, cfg)
 
+        adaptive_route: str | None = None
+        if cfg.strategy == KpStrategy.ADAPTIVE:
+            yield StreamEvent(type="status", message="Choosing the retrieval route")
+            adaptive_route = self._adaptive_route(query, cfg, latency)
+            if adaptive_route == NO_RETRIEVAL:
+                yield StreamEvent(type="status", message="Answering directly")
+                t0 = time.perf_counter()
+                direct = self._generator.answer_direct(
+                    query,
+                    model=cfg.generation_model,
+                    history=_history_payload(cfg),
+                    **cfg.sampling_kwargs(),
+                )
+                latency.update(direct.latency_ms)
+                latency["generate"] = direct.latency_ms.get("generate_total", 0)
+                latency["total"] = int((time.perf_counter() - total_start) * 1000)
+                yield StreamEvent(type="token", content=direct.answer)
+                yield StreamEvent(
+                    type="done",
+                    metadata={
+                        "answer": direct.answer,
+                        "sources": [],
+                        "retrieved_chunks": [],
+                        "reranked_chunks": [],
+                        "pre_grade_chunks": [],
+                        "latency_ms": latency,
+                        "route": NO_RETRIEVAL,
+                        "grader_scored": None,
+                        "effective_query": query if query != stream_original_query else None,
+                    },
+                )
+                return
+
         yield StreamEvent(type="status", message="Retrieving context")
 
-        t0 = time.perf_counter()
-        retrieved = self.retrieve(
-            query,
-            config=cfg,
-            source_type=source_type,
-            source_id=source_id,
+        adaptive_multi = (
+            adaptive_route == MULTI_STEP and self._adaptive_rounds(cfg) > 1
         )
-        latency["retrieve"] = int((time.perf_counter() - t0) * 1000)
+        if adaptive_multi:
+            retrieved, reranked, pre_grade = self._adaptive_collect(
+                query,
+                cfg,
+                source_type,
+                source_id,
+                latency,
+                chunk_filter,
+                self._adaptive_rounds(cfg),
+            )
+            graded, grader_scored = reranked, None
+        else:
+            t0 = time.perf_counter()
+            retrieved = self.retrieve(
+                query,
+                config=cfg,
+                source_type=source_type,
+                source_id=source_id,
+            )
+            latency["retrieve"] = int((time.perf_counter() - t0) * 1000)
 
-        reranker = self.with_reranker(cfg.rerank_enabled, cfg.rerank_model)
-        t0 = time.perf_counter()
-        reranked = reranker.rerank(query, retrieved, cfg.effective_top_k())
-        latency["rerank"] = int((time.perf_counter() - t0) * 1000)
+            reranker = self.with_reranker(cfg.rerank_enabled, cfg.rerank_model)
+            t0 = time.perf_counter()
+            reranked = reranker.rerank(query, retrieved, cfg.effective_top_k())
+            latency["rerank"] = int((time.perf_counter() - t0) * 1000)
 
-        if chunk_filter is not None:
-            # The retrieval-phase guardrails run here: after the rerank, before the model reads
-            # the passages, so the answer is built from the text the guardrails allow.
-            reranked = chunk_filter(reranked)
+            if chunk_filter is not None:
+                # The retrieval-phase guardrails run here: after the rerank, before the model reads
+                # the passages, so the answer is built from the text the guardrails allow.
+                reranked = chunk_filter(reranked)
 
-        pre_grade = reranked
-        graded, grader_scored = self._grade_passages(query, reranked, cfg, latency)
+            pre_grade = reranked
+            graded, grader_scored = self._grade_passages(query, reranked, cfg, latency)
         if graded is None:
             latency["total"] = int((time.perf_counter() - total_start) * 1000)
             yield StreamEvent(
@@ -404,6 +624,8 @@ class RAGPipeline:
                 query,
                 reranked,
                 model=cfg.generation_model,
+                vision_model=cfg.vision_model,
+                fusion_model=cfg.fusion_model,
                 system_prompt=cfg.system_prompt,
                 history=_history_payload(cfg),
                 **cfg.sampling_kwargs(),
@@ -431,7 +653,7 @@ class RAGPipeline:
                 "reranked_chunks": [chunk.model_dump() for chunk in reranked],
                 "pre_grade_chunks": [chunk.model_dump() for chunk in pre_grade],
                 "latency_ms": latency,
-                "route": "normal",
+                "route": MULTI_STEP if adaptive_multi else "normal",
                 "grader_scored": grader_scored,
                 "grounding_verdict": stream_grounding_verdict,
                 "revised": stream_revised,

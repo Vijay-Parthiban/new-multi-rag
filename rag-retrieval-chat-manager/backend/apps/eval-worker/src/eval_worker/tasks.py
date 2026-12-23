@@ -7,7 +7,7 @@ import uuid
 
 from eval_core.chat_metrics import compute_chat_pipeline_metrics, flatten_chat_metrics
 from eval_core.runner import GoldenItem, GoldenItemEvaluator
-from rag_core import DEFAULT_TTL_S, PipelineConfig, SessionMemory
+from rag_core import DEFAULT_TTL_S, PipelineConfig, SessionMemory, StrategyConfig
 from rag_db.repositories.chat_repository import ChatRepository
 from rag_db.repositories.evaluation_repository import EvaluationRepository
 from rag_db.services.database import get_session_factory
@@ -168,22 +168,42 @@ def run_evaluation(run_id: str) -> None:
         eval_repo.mark_run_running(run_uuid)
         db.commit()
 
-    # The run pins the judge switch when it is created. The worker may be restarted with a
-    # different deployment setting, so use the run's value for every row in this job.
+    # The run pins its evaluation tier when it is created. The worker may be restarted
+    # with different deployment settings, so derive the judge switches from the run:
+    # fast skips LLM judges, standard covers all core metrics, deep adds the optional
+    # context-entity and deep-judge calls.
+    evaluation_tier = str(config_data.get("evaluation_tier") or "standard").lower()
+    if evaluation_tier not in {"fast", "standard", "deep"}:
+        evaluation_tier = "standard"
     run_settings = settings.model_copy(
         update={
-            "ragas_enabled": bool(
-                config_data.get("ragas_enabled", getattr(settings, "ragas_enabled", True))
-            ),
-            "ragas_deep_judge_enabled": bool(
-                config_data.get(
-                    "deep_judge_metrics",
-                    getattr(settings, "ragas_deep_judge_enabled", False),
+            "ragas_enabled": (
+                False
+                if evaluation_tier == "fast"
+                else bool(
+                    config_data.get("ragas_enabled", getattr(settings, "ragas_enabled", True))
                 )
+            ),
+            "ragas_deep_judge_enabled": (
+                True
+                if evaluation_tier == "deep"
+                else False
+                if evaluation_tier == "fast"
+                else bool(
+                    config_data.get(
+                        "deep_judge_metrics",
+                        getattr(settings, "ragas_deep_judge_enabled", False),
+                    )
+                )
+            ),
+            "ragas_context_entity_recall_enabled": (
+                True
+                if evaluation_tier == "deep"
+                else False
             ),
         }
     )
-    evaluator = GoldenItemEvaluator(run_settings)
+    evaluator = GoldenItemEvaluator(run_settings, evaluation_tier=evaluation_tier)
 
     # An assistant pipeline reads its Knowledge Product's stores. The strategy and the store
     # names travel together: with a strategy the pipeline reads those stores, and without one
@@ -217,10 +237,15 @@ def run_evaluation(run_id: str) -> None:
         embedding_model=config_data.get("embedding_model"),
         sparse_embedding_model=config_data.get("sparse_embedding_model"),
         system_prompt=config_data.get("system_prompt"),
-        # The strategy picks the store the run reads and, for self_rag and corrective, the
-        # grading and revision the pipeline performs on what that store returned.
+        # The strategy picks the store the run reads and, for self_rag, corrective and
+        # adaptive, the grading/revision/routing configuration the pipeline performs.
         strategy=kp_strategy,
         stores=kp_stores,
+        strategy_config=(
+            StrategyConfig(**config_data["strategy_config"])
+            if isinstance(config_data.get("strategy_config"), dict)
+            else None
+        ),
     )
 
     # The pipeline's own session memory, resolved from the run config. Absent for a
@@ -389,7 +414,13 @@ def run_evaluation(run_id: str) -> None:
     concurrency = max(
         1, int(config_data.get("row_concurrency") or settings.eval_row_concurrency or 1)
     )
-    logger.info("Evaluation run=%s rows=%d concurrency=%d", run_uuid, total_items, concurrency)
+    logger.info(
+        "Evaluation run=%s tier=%s rows=%d concurrency=%d",
+        run_uuid,
+        evaluation_tier,
+        total_items,
+        concurrency,
+    )
     try:
         if concurrency <= 1:
             for index, item in enumerate(dataset_items, start=1):

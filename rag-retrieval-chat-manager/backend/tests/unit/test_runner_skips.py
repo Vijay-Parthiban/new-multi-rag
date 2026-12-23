@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from eval_core.runner import LLM_CONTEXT_METRICS, NONLLM_CONTEXT_METRICS, _skip_reasons
+from eval_core.runner import (
+    LLM_CONTEXT_METRICS,
+    NONLLM_CONTEXT_METRICS,
+    _skip_reasons,
+    _tier_skip_reasons,
+)
 
 RETRIEVAL = ["mrr"]
 RERANK = ["ndcg"]
@@ -75,3 +80,32 @@ def test_no_contexts_skips_context_dependent_generation_metrics():
     assert reasons["context_relevance"] == "no_contexts"
     assert reasons["response_groundedness"] == "no_contexts"
     assert "answer_correctness" not in reasons
+
+
+def test_fast_tier_records_judge_metrics_as_tier_skipped():
+    reasons = _tier_skip_reasons(
+        judge_enabled=False,
+        retrieval=["context_precision", "context_recall"],
+        generation=["answer_correctness", "bleu"],
+        generation_context=["faithfulness", "context_relevance"],
+        triad=["context_relevance", "answer_relevancy"],
+        conversation=["conversation_completeness"],
+    )
+
+    assert reasons["context_precision"] == "tier_fast"
+    assert reasons["answer_correctness"] == "tier_fast"
+    assert reasons["faithfulness"] == "tier_fast"
+    assert reasons["answer_relevancy"] == "tier_fast"
+    assert reasons["conversation_completeness"] == "tier_fast"
+    assert "nonllm_context_recall" not in reasons
+
+
+def test_fast_tier_keeps_deterministic_metrics_available():
+    assert _tier_skip_reasons(
+        judge_enabled=True,
+        retrieval=["context_precision"],
+        generation=["answer_correctness"],
+        generation_context=["faithfulness"],
+        triad=["answer_relevancy"],
+        conversation=[],
+    ) == {}

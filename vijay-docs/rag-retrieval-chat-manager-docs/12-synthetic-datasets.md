@@ -73,7 +73,7 @@ Each dataset kind carries one `KindConfig`:
 | `conversational_styling` | empty (or strategy preset) | `scenario_context`, `conversational_task`, `participant_roles` | Multi-turn style |
 
 **Strategy presets.** `GET /api/synthetic-datasets/strategy-presets` returns the `core`, `vector`,
-`lexical`, `hybrid`, `self_rag`, `corrective`, `image_vision` and `general` presets. A strategy
+`lexical`, `hybrid`, `self_rag`, `corrective`, `adaptive`, `image_vision` and `general` presets. A strategy
 profile prefills evolutions, styling and conversational styling from its pipeline's strategy. The
 API and worker merge the preset into any blank saved fields; explicit user settings win. The
 `self_rag` preset adds about 15% unanswerable rows and the `corrective` preset about 30%, keeping at

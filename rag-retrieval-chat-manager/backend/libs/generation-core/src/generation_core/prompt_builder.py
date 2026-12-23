@@ -17,6 +17,11 @@ RAG_SYSTEM_PROMPT = (
     "and state what information is missing.\n"
     "- When you use information from a passage, cite its source number."
 )
+DIRECT_SYSTEM_PROMPT = (
+    "You are a helpful assistant. Answer the user's question directly and concisely. "
+    "Do not claim to have searched the user's documents or cite sources that were "
+    "not provided."
+)
 
 FUSION_SYSTEM_PROMPT = (
     "You are a helpful assistant. Combine the partial answers into one coherent "
@@ -25,6 +30,19 @@ FUSION_SYSTEM_PROMPT = (
     "relevant information, say clearly that no relevant sources were found to "
     "answer the question."
 )
+
+
+def build_direct_prompt(
+    query: str,
+    *,
+    history: list[dict[str, str]] | None = None,
+) -> list[dict[str, str]]:
+    """Messages for Adaptive RAG's no-retrieval route."""
+    messages: list[dict[str, str]] = [{"role": "system", "content": DIRECT_SYSTEM_PROMPT}]
+    if history:
+        messages.extend({"role": turn["role"], "content": turn["content"]} for turn in history)
+    messages.append({"role": "user", "content": query})
+    return messages
 
 
 def build_rag_prompt(

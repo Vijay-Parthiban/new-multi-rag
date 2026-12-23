@@ -742,7 +742,10 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
 
         # ── Guardrails: output validation ────────────────────────
         answer = result.answer
+        effective_route = str(result.route or "normal")
         latency_ms = dict(result.latency_ms or {})
+        latency_ms["route"] = effective_route
+        set_span_attr(span, "route", effective_route)
         if _governed(body):
             blocked, guard, _, _, fixed = _run_guardrails(
                 settings=settings,
@@ -1019,6 +1022,8 @@ async def chat_stream(request: Request, body: ChatRequest):
                     return
 
                 answer = final_metadata["answer"]
+                effective_route = str(final_metadata.get("route") or effective_route)
+                set_span_attr(span, "route", effective_route)
                 retrieved_chunks = final_metadata.get("retrieved_chunks", [])
                 reranked_chunks = final_metadata.get("reranked_chunks", [])
                 latency_ms = dict(final_metadata.get("latency_ms") or {})

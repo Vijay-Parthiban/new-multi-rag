@@ -167,6 +167,35 @@ SELF_RAG = StrategyPreset(
     refusal_ratio=0.15,
 )
 
+ADAPTIVE = StrategyPreset(
+    key="adaptive",
+    label="Adaptive RAG",
+    description=(
+        "Routes easy questions directly, factual questions through one retrieval "
+        "pass, and multi-hop or comparative questions through iterative retrieval."
+    ),
+    capability="adaptive_routing",
+    evolutions=("multicontext", "comparative", "constrained", "concretizing"),
+    styling={
+        "task": (
+            "Write questions that vary in complexity, including factual lookups and "
+            "questions requiring evidence from more than one passage."
+        ),
+        "scenario": "A user asking a question whose retrieval needs vary with its complexity",
+        "input_format": "A natural-language question",
+        "expected_output_format": "A concise answer grounded in the relevant passages",
+    },
+    conversational_styling={
+        "scenario_context": "A user asking a mix of simple and multi-step follow-up questions",
+        "conversational_task": (
+            "Ask follow-ups ranging from simple lookups to questions that need evidence "
+            "from earlier turns and multiple passages"
+        ),
+        "participant_roles": "User and assistant",
+    },
+)
+
+
 CORRECTIVE = StrategyPreset(
     key="corrective",
     label="Corrective RAG",
@@ -231,11 +260,22 @@ _PRESETS: dict[str, StrategyPreset] = {
     "hybrid": HYBRID,
     "self_rag": SELF_RAG,
     "corrective": CORRECTIVE,
+    "adaptive": ADAPTIVE,
     "image_vision": IMAGE_VISION,
     "general": GENERAL,
 }
 
-PRESET_ORDER = ("core", "vector", "lexical", "hybrid", "self_rag", "corrective", "image_vision", "general")
+PRESET_ORDER = (
+    "core",
+    "vector",
+    "lexical",
+    "hybrid",
+    "self_rag",
+    "corrective",
+    "adaptive",
+    "image_vision",
+    "general",
+)
 
 
 def preset_for(strategy: str | None) -> StrategyPreset:

@@ -38,7 +38,7 @@ from rag_core.assistant import (
 from rag_core.session_memory import SessionMemory, SessionMemoryUnavailable
 from rag_db.repositories.prompt_repository import PromptRepository
 from rag_db.services.database import get_session_factory
-from rag_core.schemas import ModelSettings
+from rag_core.schemas import ModelSettings, StrategyConfig
 from rag_shared.config import Settings
 from rag_shared.tracing import TRACE_MODE_HEADER, normalize_trace_mode
 from rag_shared.types import KpStrategy, SearchMode
@@ -276,7 +276,12 @@ async def _build_chat_request(
     strategy = pipeline["rag_strategy"]
     if strategy == KpStrategy.LEXICAL:
         mode_from_strategy = SearchMode.SPARSE
-    elif strategy in (KpStrategy.HYBRID, KpStrategy.SELF_RAG, KpStrategy.CORRECTIVE):
+    elif strategy in (
+        KpStrategy.HYBRID,
+        KpStrategy.SELF_RAG,
+        KpStrategy.CORRECTIVE,
+        KpStrategy.ADAPTIVE,
+    ):
         if stores.qdrant_collection and stores.opensearch_index:
             mode_from_strategy = SearchMode.HYBRID
         elif stores.opensearch_index:
@@ -328,6 +333,7 @@ async def _build_chat_request(
         # Absent when this pipeline has no saved settings, which leaves the
         # service defaults in charge.
         model_settings=body.model_settings or _pipeline_model_settings(pipeline),
+        strategy_config=_pipeline_strategy_config(pipeline),
         strategy=pipeline["rag_strategy"],
         stores=stores,
         # Absent when the product has no enabled Redis destination, which is what
@@ -349,6 +355,19 @@ def _as_uuid(value: Any) -> uuid.UUID | None:
     try:
         return uuid.UUID(str(value))
     except ValueError:
+        return None
+
+
+def _pipeline_strategy_config(pipeline: dict[str, Any]) -> StrategyConfig | None:
+    raw = pipeline.get("strategy_config")
+    if not raw:
+        return None
+    try:
+        return StrategyConfig(**raw)
+    except Exception:  # noqa: BLE001 - bad saved data must not break a chat turn
+        logger.warning(
+            "ignoring malformed strategy_config slug=%s", pipeline.get("slug")
+        )
         return None
 
 
@@ -385,6 +404,7 @@ async def get_assistant(slug: str, request: Request) -> dict[str, Any]:
         "description": pipeline["description"],
         "chat_model": pipeline.get("chat_model") or settings.chat_model,
         "strategy": pipeline["rag_strategy"],
+        "strategy_config": _pipeline_strategy_config(pipeline),
         # The settings a turn takes when the request names none, which is the path an
         # integrator uses. A request may override any of them per turn.
         "retrieval": {
