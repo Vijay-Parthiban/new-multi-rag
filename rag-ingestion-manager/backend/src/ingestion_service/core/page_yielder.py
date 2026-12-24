@@ -78,6 +78,22 @@ def iter_file_pages(
         yield from _iter_json_pages(path)
         return
 
+    if suffix == ".xml" or mime in {"application/xml", "text/xml"}:
+        yield from _iter_xml_pages(path)
+        return
+
+    if suffix == ".sql":
+        yield FilePage(page_index=0, text=path.read_text(encoding="utf-8", errors="replace"))
+        return
+
+    if suffix in {".xlsx", ".xls"}:
+        yield from _iter_tabular_pages(path, "excel")
+        return
+
+    if suffix == ".parquet":
+        yield from _iter_tabular_pages(path, "parquet")
+        return
+
     if suffix in {".md", ".markdown", ".txt", ".log"} or mime.startswith("text/"):
         text = path.read_text(encoding="utf-8", errors="replace")
         yield FilePage(page_index=0, text=text, image_png=None)
@@ -157,6 +173,35 @@ def _iter_csv_pages(path: Path) -> Iterator[FilePage]:
         for row in reader:
             lines.append(", ".join(row))
     yield FilePage(page_index=0, text="\n".join(lines), image_png=None)
+
+
+def _iter_xml_pages(path: Path) -> Iterator[FilePage]:
+    import xml.etree.ElementTree as ET
+
+    root = ET.parse(path).getroot()
+    rows = []
+    for child in list(root):
+        values = dict(child.attrib)
+        for item in list(child):
+            values[item.tag] = (item.text or "").strip()
+        rows.append(values or {"text": (child.text or "").strip()})
+    if not rows:
+        rows = [{"text": (root.text or "").strip()}]
+    for index, row in enumerate(rows):
+        yield FilePage(page_index=index, text=json.dumps(row, ensure_ascii=False))
+
+
+def _iter_tabular_pages(path: Path, kind: str) -> Iterator[FilePage]:
+    import pandas as pd
+
+    if kind == "excel":
+        sheets = pd.read_excel(path, sheet_name=None)
+        for index, (name, frame) in enumerate(sheets.items()):
+            text = f"Sheet: {name}\n{frame.to_string(index=False)}"
+            yield FilePage(page_index=index, text=text)
+        return
+    frame = pd.read_parquet(path)
+    yield FilePage(page_index=0, text=frame.to_string(index=False))
 
 
 def _iter_json_pages(path: Path) -> Iterator[FilePage]:

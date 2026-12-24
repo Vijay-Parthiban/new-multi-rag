@@ -94,10 +94,10 @@ A plain `uv sync` installs the root project only and leaves every workspace memb
 
 | Project | Host command | Container | Head today |
 |---|---|---|---|
-| Ingestion | `uv run ingestion-db-migrate` | `migrate` service | `019_image_vision_strategy` |
-| Retrieval | `uv run rag-db-migrate` | `migrate` service | `017_golden_dataset_reference_contexts` |
+| Ingestion | `uv run ingestion-db-migrate` | `migrate` service | `021_structured_strategy` |
+| Retrieval | `uv run rag-db-migrate` | `migrate` service | `020_guard_libraries` |
 
-Both wrappers run `alembic upgrade head`. Retrieval needs `016` for `guardrails_eval_runs.mode` and `pipeline_slug`, and `017` for `golden_dataset_items.reference_contexts` (which backfills and splits the legacy `metadata.reference_context` mirror). Do not run a host migration and then start a stale container: the image does not contain the new revision and the stack refuses to start. A migration written after the last build needs `--build` for every service sharing the Dockerfile.
+Both wrappers run `alembic upgrade head`. Retrieval needs `016` for `guardrails_eval_runs.mode` and `pipeline_slug`, `017` for `golden_dataset_items.reference_contexts`, `018` for prompt libraries, `019` for Core/strategy dataset profiles and `020` for guard libraries. Ingestion `020`/`021` add the `adaptive`/`structured` strategy enums. Do not run a host migration and then start a stale container: the image does not contain the new revision and the stack refuses to start. A migration written after the last build needs `--build` for every service sharing the Dockerfile.
 
 ## 9. Settings matrix
 
@@ -140,9 +140,10 @@ Reads `backend/.env` then `backend/.env.local`. `.env` holds container hostnames
 | `sparse_embedding_model`, `default_retrieval_mode`, `retrieve_limit` | `Qdrant/bm25`, `hybrid`, `20` |
 | `reranker_enabled`, `reranker_model`, `rerank_top_k` | `True`, `nvidia-nemotron-3.5-rerank-8b` (live proxy alias; `.env.example` and `backend/.env` match), `5` |
 | `relevance_threshold` | `0.5` |
-| `chat_model`, `vision_model`, `fusion_model` | code defaults `cc-deepseek-v4-flash`, `groq-vision`, `llama-3.3-70b-versatile`; `backend/.env` uses `cc-deepseek-v4-flash`, `nemotron-vision-NVIDIA`, `Gpt-oss-120b`; a pipeline may override |
-| `chat_max_tokens`, `chat_temperature` | `1024`, `0.2` |
-| `ragas_judge_model`, `ragas_context_entity_recall_enabled`, `eval_row_concurrency` | `cc-deepseek-v4-flash` (`.env` matches), `False`, `1` (sequential; raise only after the proxy is shown to hold concurrent judge prompts) |
+| `chat_model`, `vision_model`, `fusion_model` | code defaults `og-hy4-flash`, `groq-vision`, `llama-3.3-70b-versatile`; the local `.env` uses `og-hy4-flash`, `nemotron-vision-NVIDIA`, `Gpt-oss-120b`; a pipeline may override |
+| `chat_max_tokens`, `chat_temperature` | `35000`, `0.2` |
+| `ragas_judge_model`, `ragas_context_entity_recall_enabled`, `eval_row_concurrency` | `og-hy4-flash`, `False`, `4` (per-row judge client; lower only when the proxy cannot hold concurrent judge prompts) |
+| `prompt_git_root` | `backend/data/prompt-repos` (bare Git repos shared by prompt and guard libraries) |
 | `ragas_enabled`, `chat_metrics_async`, `eval_worker_concurrency`, `eval_default_k` | `True`, `True`, `2`, `5` |
 | `minio_endpoint`, `minio_access_key`, `minio_secret_key`, `minio_use_ssl`, `dataset_fabric_bucket` | `localhost:9000`, `minioadmin`, `minioadmin`, `False`, `dataset-fabric` |
 | `api_host`, `api_port`, `api_key` | `0.0.0.0`, `8001`, `""` (auth off; `/health` public) |
@@ -200,7 +201,7 @@ Never write a dataset into a source bucket: the ingestion service lists a produc
 |---|---|---|
 | Ingestion worker | `file_manager:jobs`, `ingestion:pipeline:jobs`, `ingestion:sync:jobs`, `ingestion:webscrape:jobs` | One worker process per deployment; no hot reload; restart to pick up code |
 | Ingestion pathway worker | Pathway/knowledge pollers | Same |
-| Retrieval eval worker | `eval` | Exactly one. Several workers with different code versions produce inconsistent numbers. `--worker-class rq.worker.SimpleWorker` on Windows. Drain stdout to a file or supervisor (a stalled pipe can block a run); `eval_row_concurrency` defaults to 1; restart after `eval_core` changes. |
+| Retrieval eval worker | `eval` | Exactly one. Several workers with different code versions produce inconsistent numbers. `--worker-class rq.worker.SimpleWorker` on Windows. Drain stdout to a file or supervisor (a stalled pipe can block a run); `eval_row_concurrency` defaults to 4; restart after `eval_core` changes. |
 | Scraper worker | `crawl`, `scrape`, `scrape-page` | `SimpleWorker` on Windows; API and worker must share a working directory because `SCRAPE_DATA_DIR` is relative |
 
 Windows has no `os.fork()`. The default RQ worker dies on the first job; `SimpleWorker` is mandatory for both RQ workers.
@@ -266,7 +267,8 @@ The retrieval container probe `scripts/check_deps.py` reads the resolved `Settin
 |---|---|---|---|
 | Embedding model EOL | `Invalid model name`, or a Qdrant dimension error (`expected 384, got 2048`) when a fallback model is used | LiteLLM model list; fanout error | Set `EMBEDDING_MODEL` and `MULTIMODAL_EMBEDDING_MODEL` to `nvidia-embed-nemo3.5-1B-multimodal` (2048). Check any local `.env` override; a collection built with another size needs a new product or a rebuild. |
 | Retired rerank alias | Chat rerank fails with a proxy 4xx; offline run creation replaces a retired alias from `/v1/model/info` and stores `rerank_model_replaced`, failing only if the fallback is unreachable | `RERANKER_ENABLED`, `RERANKER_MODEL`, run config | Use the live default `nvidia-nemotron-3.5-rerank-8b` or disable rerank; inspect `rerank_model_replaced` on the run |
-| Proxy quota / judge failure | A wave of `500`/`503`; chat and metrics fail together; guard judge times out; judge metrics are skipped with `judge_timeout`/`judge_error` and counted in `judge_failures` / `judge_error_rate` | LiteLLM logs; metrics stay `pending`; Offline Evaluation KPI header shows judge failures | Wait for the quota to reset or switch chat/judge models; `eval_row_concurrency` is already 1 by default; keep the judge-free `nonllm_context_*` pair |
+| Proxy quota / judge failure | A wave of `500`/`503`; chat and metrics fail together; guard judge times out; judge metrics are skipped with `judge_timeout`/`judge_error` and counted in `judge_failures` / `judge_error_rate` | LiteLLM logs; metrics stay `pending`; Offline Evaluation KPI header shows judge failures | Wait for the quota to reset or switch chat/judge models; lower `eval_row_concurrency` (default 4) if concurrent judge calls overload the proxy; keep the judge-free `nonllm_context_*` pair |
+| Structured RAG query failure | Structured answer returns `I could not query the structured data...`; route `structured_error` | Chat trace latency `structured_*`; generated SQL is rejected or DB error | Check product schema tables/`_structured_tables`, confirm the chat model returned a read-only SELECT, and verify `relational_pgvector` synced the files |
 | Grafana exporter / token | Collector logs retry errors; dashboards/alerts are not updated on apply; app requests are unaffected | Collector log; `apply.py` output; failure alert rules | Fix `GRAFANA_OTLP_ENDPOINT`/`GRAFANA_AUTH_HEADER` in `otel/.env`; for apply use a Grafana service-account token, not a `glc_…` Cloud API key; confirm a Prometheus/Mimir datasource exists |
 | Dataset lacks gold passages | Coverage card warns "x of n rows have no reference contexts"; `nonllm_context_*` are absent with `no_reference_contexts` for those rows | `GET /evaluate/datasets/{id}/coverage`; run `skipped` | Re-import/generate rows with `reference_contexts`, or accept LLM-only context metrics; legacy `metadata.reference_context` was backfilled by migration 017 |
 | Ingestion timeout / unreachable | Assistant routes `503`; a scrape job exceeds 1800 s; an RQ job exceeds 3600 s | `INGESTION_SERVICE_URL`; `webscrape_job_timeout_seconds`; `rq_default_timeout` | Restore `:8007`; raise the timeout only with a reason; re-queue the job |
@@ -279,8 +281,8 @@ The retrieval container probe `scripts/check_deps.py` reads the resolved `Settin
 - [ ] Ports match the table: 8007, 8001, 5173, 5174, 8000, 18000, 4000, 5432, 6379, 6333, 9000/9001, 9200/9600, 4317/4318.
 - [ ] `scripts/dev.sh` exposes `deps`, `deps-stop`, `status`, `ingestion-api`, `ingestion-worker`, `ingestion-web`, `scraper-api`, `scraper-worker`, `retrieval-api`, `retrieval-worker`, `retrieval-web`.
 - [ ] Both `.env` files are read before `.env.local`; every default in §9 matches the two `Settings` classes.
-- [ ] Migration heads are `019_image_vision_strategy` and `017_golden_dataset_reference_contexts`.
+- [ ] Migration heads are `021_structured_strategy` and `020_guard_libraries`.
 - [ ] Source buckets are `source-<name>-<id8>`; dataset files go only to `dataset-fabric`.
-- [ ] Both RQ workers use `rq.worker.SimpleWorker` on Windows, drain stdout to a file, and only one `eval` worker runs; `eval_row_concurrency` defaults to 1.
+- [ ] Both RQ workers use `rq.worker.SimpleWorker` on Windows, drain stdout to a file, and only one `eval` worker runs; `eval_row_concurrency` defaults to 4.
 - [ ] Both retrieval processes initialize traces, metrics and logs; the collector has `traces`, `traces/grafana` (redacted), `traces/feedback`, `metrics` and `logs` pipelines; Phoenix, Langfuse and Grafana Cloud receive their signals with `test`/`prod` trace modes preserved.
 - [ ] `python otel/grafana/apply.py --dry-run` validates the three dashboards and rule group; applying uses a service-account token and discovered Prometheus/Mimir datasource.

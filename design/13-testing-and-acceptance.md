@@ -6,7 +6,7 @@ This document defines where tests live, how to run them, the current baseline, a
 
 | Project | Location | Kind |
 |---|---|---|
-| Retrieval backend | `backend/tests/unit/` | 49 files, pytest, no live services |
+| Retrieval backend | `backend/tests/unit/` | Unit files (including `test_structured.py`), pytest, no live services |
 | Retrieval backend | `backend/tests/integration/` | 3 files, 13 tests, skipped unless `DATABASE_URL` / `QDRANT_URL` is set |
 | Retrieval backend | `backend/scripts/e2e_*.py` | Live-stack scripts against 8001 / 8007 / 18000 / 6379 |
 | Ingestion backend | `backend/tests/` | 11 pytest files, no live services |
@@ -52,7 +52,7 @@ The five failures are pre-existing and unrelated to a normal change:
 
 The gate is **no new failure**: compare the set above with the run you just did. Do not "fix" these as part of an unrelated change.
 
-The unit suite now includes the coverage/reference-context work: `test_coverage_preview.py`, `test_dataset_schema_reference_contexts.py`, `test_nonllm_context.py`, `test_runner_skips.py`, `test_eval_statistics.py`, `test_model_catalog.py`, `test_judge_failures.py`, `test_genai.py`, `test_metrics.py` and `test_otel_logs.py` (plus updated `test_synthesis.py`/`test_dataset_fabric.py`/`test_synthetic_datasets.py`). The retrieval frontend typecheck (`npx tsc -b`) exits 0.
+The unit suite now includes the coverage/reference-context work: `test_coverage_preview.py`, `test_dataset_schema_reference_contexts.py`, `test_nonllm_context.py`, `test_runner_skips.py`, `test_eval_statistics.py`, `test_model_catalog.py`, `test_judge_failures.py`, `test_genai.py`, `test_metrics.py` and `test_otel_logs.py` (plus updated `test_synthesis.py`/`test_dataset_fabric.py`/`test_synthetic_datasets.py`). `test_structured.py` covers SQL extraction/rejection and relational-only strategy selection. The retrieval frontend typecheck (`npx tsc -b`) exits 0.
 
 ## 4. Ingestion suite
 
@@ -117,15 +117,15 @@ docker exec guardrails python /app/check_validate_api.py
 | 03 | Browse and Files | `curl -s http://127.0.0.1:8007/api/directories`; open `http://127.0.0.1:5174/browse` | Both folder families list; the file viewer renders a text file |
 | 04 | Sources | `curl -s http://127.0.0.1:8007/api/sources` | Source array; detail page shows bucket and connectors |
 | 05 | Upload | Open `http://127.0.0.1:5174/upload`; upload to an existing source bucket, then to a folder | Both targets succeed; the object appears in MinIO (9001) or in the folder list |
-| 06 | Pipelines | `curl -s http://127.0.0.1:8001/api/pipelines`; `curl -s http://127.0.0.1:8001/api/pipelines/options`; `curl -s http://127.0.0.1:8001/api/assistants/<slug>` | Pipeline array, strategy options, resolved assistant; a legacy strategy answers `422 NOT_AN_ASSISTANT` |
+| 06 | Pipelines | `curl -s http://127.0.0.1:8001/api/pipelines`; `curl -s http://127.0.0.1:8001/api/assistants/<slug>`; create one pipeline per strategy including `adaptive` and `structured` | Pipeline array and resolved assistant for all eight assistant strategies; `structured` requires `relational_pgvector`; a legacy strategy answers `422 NOT_AN_ASSISTANT` |
 | 07 | Chat | `curl -s -X POST http://127.0.0.1:8001/api/assistants/<slug>/chat -H 'Content-Type: application/json' -d '{"query":"What is this document about?"}'` | Non-empty `answer` and a non-empty source list; `/chat/stream` emits SSE `token` frames then `done` |
-| 08 | Prompts | `curl -s http://127.0.0.1:8001/prompt-templates`; `curl -s http://127.0.0.1:8001/prompts` | Both lists return; create/edit/delete round-trips |
+| 08 | Prompts | `curl -s http://127.0.0.1:8001/api/prompt-libraries`; `GET /api/prompt-libraries/<id>`; `GET /prompt-templates?knowledge_product_id=<kp>` | Library/version/template edits commit, activation materializes active templates, and Pipeline dropdown sees only active version |
 | 09 | Real Time Monitoring | `curl -s 'http://127.0.0.1:8001/chat/stats?limit=20'`; `curl -s http://127.0.0.1:8001/chat/messages/<message_id>/metrics` | Stats rows with latency and stage scores; a fresh turn is `pending`, then `completed` once the eval worker runs |
 | 10 | Dataset Validator | `curl -s http://127.0.0.1:8001/api/dataset-validator/profiles/<profile>/conversations`; `PUT /profiles/<profile>/pipeline` | Conversation list from the linked pipeline; appended rows appear on the active version |
 | 11 | Uploaded Datasets | `curl -s http://127.0.0.1:8001/api/uploaded-datasets/profiles` | Profiles with versions; uploading a CSV/JSON/JSONL creates a version; rows stored under `dataset-fabric` |
-| 12 | Synthetic Datasets | `curl -s http://127.0.0.1:8001/api/synthetic-datasets/profiles` | Profiles and versions; a generated kind is queued on `eval` and becomes `ready` |
-| 13 | Offline Evaluation | `curl -s http://127.0.0.1:8001/evaluate/datasets`; `GET /evaluate/datasets/<id>/coverage`; `POST /evaluate/runs` with `{"dataset_id":"<uuid>"}`; `GET /evaluate/runs/<run_id>`; `GET /evaluate/runs/<run_id>/items` | Coverage preview returns counts/predicted statuses/warnings; `queued` then `completed`; per-row scores incl. `nonllm_context_*` when reference contexts exist; undefined metrics absent with a `skipped` reason, never `0`; judge failures counted |
-| 14 | Guard Config | `curl -s http://127.0.0.1:8001/guardrails/guards`; `/guardrails/on-fail-options`; `/guardrails/configs` | Catalog, `on_fail` values, config list; a guard list with no item is rejected |
+| 12 | Synthetic Datasets | `curl -s http://127.0.0.1:8001/api/synthetic-datasets/profiles`; `GET /api/synthetic-datasets/strategy-presets` | Core and strategy profiles with versions; strategy profile snapshots pipeline strategy and prefills preset; generated kind queued then ready |
+| 13 | Offline Evaluation | `curl -s http://127.0.0.1:8001/evaluate/datasets`; `GET /evaluate/datasets/<id>/coverage`; `POST /evaluate/runs` with a dataset (optionally `paired_dataset_id`); `GET /evaluate/runs/<run_id>`; `GET /evaluate/runs/<run_id>/items` | Coverage preview returns counts/predicted statuses/warnings; paired Core+strategy rows carry `benchmark_scope`; run completes; per-row scores incl. `nonllm_context_*`; undefined metrics absent with a `skipped` reason; judge failures counted |
+| 14 | Guard Config | `curl -s http://127.0.0.1:8001/guardrails/guards`; `/guardrails/on-fail-options`; `GET/POST /api/guard-libraries`; `GET /guardrails/configs?knowledge_product_id=<kp>` | Catalog and on-fail values; guard library versions commit, active version materializes configs and filters the Pipeline dropdown; a guard list with no item is rejected |
 | 15 | Guard Traces | `curl -s http://127.0.0.1:8001/guardrails/traces`; `/guardrails/stats` | Traces for input/retrieval/output phases; a turn with no config reads `config_id: null` and `No config`, not `500` |
 | 16 | Guard Evaluation | `curl -s -X POST http://127.0.0.1:8001/guardrails-evaluate/datasets/seed`; `GET /guardrails-evaluate/datasets`; `POST /guardrails-evaluate/runs`; `GET /guardrails-evaluate/runs/<run_id>` | Seed imports `golden/guardrails-dataset.json` (14 rows); a run stores `mode` (`service` or `pipeline`; page Both issues two sequential runs), completes on the worker, and returns aggregate metrics |
 
@@ -137,7 +137,10 @@ docker exec guardrails python /app/check_validate_api.py
 | Reference-context scoring | A dataset row with two gold passages, one retrieved chunk matching one passage | `nonllm_context_recall ≈ 0.5`, `nonllm_context_precision ≈ 1.0`; runs with `ragas_enabled=false`; a row without gold passages skips with `no_reference_contexts` |
 | Coverage preview | `GET /evaluate/datasets/{id}/coverage` on a dataset with sources/contexts and on an uploaded CSV without sources | First: predicted `retrieval`/`context_nonllm` `full`; second: `none` with the no-sources warning; no run is blocked |
 | Judge failure accounting | Simulate a judge timeout/error in a unit test or run | The metric is absent and its name carries `judge_timeout`/`judge_error`; aggregate `judge_failures > 0` and `judge_error_rate` reflects it; other judge metrics still score |
-| Model-role resolution | Point `judge_model` or a pipeline `rerank_model` at a retired alias, then create a run | Run config stores the fallback `cc-deepseek-v4-flash` / `nvidia-nemotron-3.5-rerank-8b` and the replaced name in `*_model_replaced` |
+| Model-role resolution | Point `judge_model` or a pipeline `rerank_model` at a retired alias, then create a run | Run config stores the fallback `og-hy4-flash` / `nvidia-nemotron-3.5-rerank-8b` and the replaced name in `*_model_replaced` |
+| Structured RAG | Ingest `.sql`, `.csv`, `.xlsx`, `.parquet`, `.json`, `.xml` into a product with `relational_pgvector`; chat queries rows | Product schema contains tables plus `_structured_tables`; Structured RAG returns an answer with file citations; changed/deleted file drops old tables |
+| Adaptive RAG | Create and chat an `adaptive` pipeline | Direct/single/multi route selected by classifier; direct answer returns no sources; iterative route merges chunks |
+| Paired profile run | Create Core + strategy profiles, run with both selected | One run contains rows with both `benchmark_scope` values; changing profile/kind does not change pipeline-scoped run history |
 | Aggregate uncertainty | Run a dataset with 2+ scored rows | Each mean carries `stderr_*`, `ci95_low_*`, `ci95_high_*`; timing keys carry p50/p95; the KPI grid hides auxiliary keys and BLEU/ROUGE/chrF from the cards |
 | Offline custom metrics | `uv run python scripts/e2e_offline_eval_csv.py` | `behavior_match` and `keypoint_coverage` computed; per-category block returned |
 | Multi-turn dataset | Upload a JSONL row with `turns`; run it | Every user turn replays; the last answer is scored |
@@ -180,4 +183,4 @@ Several routes are gated by `api_key`; with the default empty key they are open.
 - [ ] The guard evaluation rows exercise both `service` and `pipeline` modes (page Both = two runs) and every aggregate metric named in §9.
 - [ ] Smoke commands name exact host ports; the frontends are opened on `127.0.0.1`.
 - [ ] Both frontends pass `npx tsc -b` and `npm run build`.
-- [ ] Migration heads are `019` / `017`; `GET /evaluate/datasets/{id}/coverage`, `reference_contexts` scoring and Grafana dry-run are in the acceptance matrix.
+- [ ] Migration heads are `021` / `020`; coverage/reference-context scoring, Grafana dry-run, Structured RAG, Adaptive RAG, paired profile runs and guard/prompt library versioning are in the acceptance matrix.

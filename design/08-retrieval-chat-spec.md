@@ -23,21 +23,30 @@ Database access is synchronous (`psycopg`). Redis carries the `eval` queue and p
 
 `routes/assistants.py::_resolve_assistant(request, slug)`:
 
-1. `GET {ingestion_service_url}/api/pipelines/by-slug/{slug}` with a 10 s timeout and `X-API-Key` when `api_key` is set.
-2. Transport error → `503 INGESTION_SERVICE_UNAVAILABLE`.
+1. `rag_shared.ingestion_client.get_ingestion_client(settings).get_pipeline_by_slug_async(slug)` sends `GET /api/pipelines/by-slug/{slug}` through a pooled, authenticated client, validates the payload as `shared_contracts.pipelines.PipelineRuntimeRead`, and caches it for `ingestion_cache_ttl_s` (default 5 s).
+2. Transport error → `503 INGESTION_SERVICE_UNAVAILABLE`; invalid payload → `502 INGESTION_SERVICE_ERROR`.
 3. 404 → `404 ASSISTANT_NOT_FOUND`; any other non-200 → that status with `INGESTION_SERVICE_ERROR`.
 4. `is_assistant` false → `422 NOT_AN_ASSISTANT`.
-5. `stores_for_product(product.destinations)` builds `KpStores` from destination configs: `collection_name`, `index_name`, `schema_name`, `table_name`.
+5. `stores_for_product(product.destinations, product.id)` builds `KpStores` from destination configs: `collection_name`, `index_name`, `schema_name`, `table_name`, plus the Knowledge Product id and Redis cache prefix/TTL.
 6. `resolve_strategy(strategy, stores)` raises `422 RAG_STRATEGY_UNAVAILABLE` with `missing_destinations`.
 7. `strategies_for_product` and `session_memory_for_product` fill `_strategies` and `_session_memory`.
+
+The resolved pipeline snapshot travels with the request into the trace and session-close paths, so a
+turn does not re-read the ingestion service to label its trace or find its session-memory prefix.
+`RAGPipeline.retrieve` caches non-image retrieval hits in Redis under
+`{cache_prefix}:ragcache:v1:{knowledge_product_id}:{sync_version}:{digest}`; the digest covers the
+query, retrieval settings and store names. `sync_knowledge_product` increments the product's
+`knowledge:sync:version` key whenever files are added, updated or deleted, making old entries
+unreachable without deleting them synchronously.
 
 A `text_images` product serves exactly `image_vision`; every other product serves the strategies its enabled destinations can support:
 
 | Enabled destinations | Strategies |
 |---|---|
-| `vector_qdrant` | `vector`, `self_rag`, `corrective` |
-| `lexical_opensearch` | `lexical`, `self_rag`, `corrective` |
-| both | `vector`, `lexical`, `hybrid`, `self_rag`, `corrective` |
+| `vector_qdrant` | `vector`, `self_rag`, `corrective`, `adaptive` |
+| `lexical_opensearch` | `lexical`, `self_rag`, `corrective`, `adaptive` |
+| both | `vector`, `lexical`, `hybrid`, `self_rag`, `corrective`, `adaptive` |
+| `relational_pgvector` | `structured` (plus text/pattern strategies when a text store is also enabled) |
 | `text_images` product | `image_vision` only |
 
 `cache_redisvl` serves no retrieval strategy; it enables session memory.
@@ -53,9 +62,11 @@ A `text_images` product serves exactly `image_vision`; every other product serve
 | `hybrid` | both, then reciprocal rank fusion | both |
 | `self_rag` | base mode retrieval, then passage grading, then one grounding review | any retrieval store |
 | `corrective` | base mode retrieval, then passage grading, abstain when none pass | any retrieval store |
+| `adaptive` | classify question complexity; route to direct answer, single-step retrieval or iterative multi-step retrieval | a text store (`vector_qdrant` or `lexical_opensearch`) |
 | `image_vision` | dense search with the image embedding model; answer from page images | `vector_qdrant` |
+| `structured` | inspect relational tables, generate read-only SQL, answer from returned rows | `relational_pgvector` |
 
-`_base_mode_for(stores)` chooses hybrid when both stores exist, else vector, else lexical, else raises. `AGENTIC_STRATEGIES` are `self_rag` and `corrective`; the pattern only needs chunks, so it runs on either base mode.
+`_base_mode_for(stores)` chooses hybrid when both stores exist, else vector, else lexical, else raises. `AGENTIC_STRATEGIES` are `self_rag`, `corrective` and `adaptive`; the pattern only needs chunks, so it runs on either base mode. Adaptive routing can answer directly without retrieval or perform iterative follow-up retrieval; the strategy configuration controls its router model, round count and direct-answer toggle.
 
 Dense search always uses `mode="dense"`; a fanout collection is written with `enable_sparse=False`, so no product collection has sparse vectors. A Qdrant 404 (collection not created yet) is treated as no hits. Lexical search treats a 404 or a timeout as no hits, so a cold index degrades rather than failing the turn.
 
@@ -69,6 +80,30 @@ Dense search always uses `mode="dense"`; a fanout collection is written with `en
 - Results are sorted descending and cut to `limit`.
 
 The hybrid path asks each store for the same `limit`, so neither ranking wins by being longer.
+
+### Structured RAG
+
+`structured` reads the product PostgreSQL schema named by the relational destination:
+
+1. `rag_core.structured.answer_structured` validates the schema identifier and reads
+   `<schema>._structured_tables` for the table→source-file map (falling back to base tables,
+   excluding `chunks` and `_structured_tables`). It lists columns/types and up to three sample rows
+   per table.
+2. It asks the pipeline chat model for exactly one SQL query (system prompt forbids DML/DDL,
+   multi-statements; `max_tokens=16384`). `_extract_sql` strips code fences, requires a single
+   `SELECT` or `WITH`, rejects forbidden write/DDL keywords and any internal semicolon.
+3. It executes the query on a read-only connection with `search_path` set to the product schema,
+   `statement_timeout=8000` and `fetchmany(100)`.
+4. The returned rows/columns become one `RerankedChunk` (`chunk_type="structured"`) carrying the
+   SQL, columns and up to 50 preview rows; the normal generator writes the answer from it. Source
+   locators are the source file keys of tables actually present in the SQL (fallback: all tables).
+5. Errors (no tables, unsafe SQL, execution failure) produce a structured error answer and a
+   `structured_error` route; the pipeline still persists the turn and metrics follow normal rules.
+
+Structured retrieval does not use Qdrant/OpenSearch, does not rerank, and works with a relational
+destination alone. Streaming emits `Inspecting structured tables` then `Generating answer` and
+streams the generated answer. The model is the pipeline's chat model; the generated SQL is
+executed only in the product schema.
 
 ## 4. Reranking
 
@@ -139,6 +174,11 @@ fusion calls are not separately wrapped by `llm_span`.
 `self_rag` cannot token-stream: the grounding check needs the finished draft. `stream_chat` writes the answer, reviews it, then emits one token event after the status `Checking the answer against the passages`. Other strategies emit `Retrieving context`, then `Generating answer`.
 
 ## 7. Guardrail integration in `chat.py`
+
+Guard configs are materialized from the Knowledge Product's active guard-library version
+(`guard_libraries`/`guard_library_versions`); activation replaces `guardrails_configs` rows for
+that product. `GET /guardrails/configs?knowledge_product_id=` returns active-version configs, and
+the Pipeline dropdown uses that filter.
 
 `_governed(body)` is true when the turn carries a `guardrails_config_id`, a resolved `system_prompt`, or a `prompt_template_id`. A pipeline with a prompt template is always governed, because the template is the `template_scope` policy.
 
@@ -255,7 +295,9 @@ The collector/SDK exports these to Grafana Cloud's Prometheus; Grafana's Prometh
 ## Recreate checklist
 
 - [ ] Resolve `slug` through `GET /api/pipelines/by-slug/{slug}`, build `KpStores`, and return the coded errors.
-- [ ] Implement `KpRetriever` with vector/lexical/hybrid/agentic/image_vision and RRF `k=60` over `1/(k+rank+1)`; build the reranker through LiteLLM `/v1/rerank`, omit `top_n` for NVIDIA models, and cut to `effective_top_k()`.
+- [ ] Implement `KpRetriever` with vector/lexical/hybrid/agentic(adaptive included)/image_vision plus Structured RAG schema-guided read-only SQL, and RRF `k=60` over `1/(k+rank+1)`; build the reranker through LiteLLM `/v1/rerank`, omit `top_n` for NVIDIA models, and cut to `effective_top_k()`.
+- [ ] Validate Structured SQL as one read-only SELECT/WITH, execute with read-only connection, 8 s timeout and 100-row cap, and cite the queried source tables.
+- [ ] Keep guard configs materialized from the active guard-library version; Pipeline dropdown reads only that active version.
 - [ ] Use `build_rag_prompt` with the template as the whole system message, numbered context, optional history and no placeholders.
 - [ ] Generate text, vision and fusion separately, key the latencies, and stream text only.
 - [ ] Run input/retrieval/output guardrails in that order; mask on `fix`, block on `noop`/`exception`, and persist one trace row per phase.

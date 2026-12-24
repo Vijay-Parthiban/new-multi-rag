@@ -13,7 +13,6 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
-from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -22,6 +21,11 @@ from rag_db.models.guard_library import GuardLibrary, GuardLibraryVersion
 from rag_db.repositories.guard_library_repository import GuardLibraryRepository
 from rag_db.repositories.guardrails_repository import GuardrailsRepository
 from rag_shared.config import Settings
+from rag_shared.ingestion_client import (
+    IngestionContractError,
+    IngestionHTTPError,
+    get_ingestion_client,
+)
 from rag_shared.guardrails_client import LEGACY_GUARD_IDS, upgrade_settings
 from rag_shared.prompt_git import (
     PromptGitError,
@@ -221,34 +225,28 @@ def _unique_slug(name: str, used: set[str]) -> str:
 
 
 def _fetch_knowledge_product(settings: Settings, knowledge_product_id: str) -> dict[str, Any]:
-    base = (settings.ingestion_service_url or "").rstrip("/")
-    headers = {"X-API-Key": settings.api_key} if settings.api_key else {}
-    url = f"{base}/api/knowledge-products/{quote(knowledge_product_id, safe='')}"
     try:
-        with httpx.Client(timeout=10.0) as client:
-            response = client.get(url, headers=headers)
-    except httpx.HTTPError as exc:
+        return get_ingestion_client(settings).get_knowledge_product_sync(knowledge_product_id)
+    except httpx.RequestError as exc:
         raise _error(
             503,
             "INGESTION_SERVICE_UNAVAILABLE",
             f"Cannot reach the ingestion service to resolve the Knowledge Product: {exc}",
         ) from exc
-    if response.status_code == 404:
+    except IngestionContractError as exc:
+        raise _error(502, "INGESTION_SERVICE_ERROR", str(exc)[:500]) from exc
+    except IngestionHTTPError as exc:
+        if exc.status_code == 404:
+            raise _error(
+                404,
+                "KNOWLEDGE_PRODUCT_NOT_FOUND",
+                f"Knowledge Product '{knowledge_product_id}' was not found.",
+            ) from exc
         raise _error(
-            404,
-            "KNOWLEDGE_PRODUCT_NOT_FOUND",
-            f"Knowledge Product '{knowledge_product_id}' was not found.",
-        )
-    if response.status_code != 200:
-        raise _error(
-            response.status_code if 400 <= response.status_code < 600 else 502,
+            exc.status_code if 400 <= exc.status_code < 600 else 502,
             "INGESTION_SERVICE_ERROR",
-            response.text[:500],
-        )
-    product = response.json()
-    if not isinstance(product, dict):
-        raise _error(502, "INGESTION_SERVICE_ERROR", "Invalid Knowledge Product response.")
-    return product
+            exc.text[:500],
+        ) from exc
 
 
 def _validate_config(

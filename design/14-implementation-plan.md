@@ -39,6 +39,7 @@ Status legend: **Done** (built and verified), **Partial** (built with a known li
 | Embedding batching (256) and dimension derivation | `platform_common/embeddings/dense.py` |
 | Four destinations, per-file isolation | `universal_fanout.py`, `knowledge_destination_schemas.py` |
 | Purge on change/delete | purge helpers |
+| Structured file loading into product tables and table purge (SQL, CSV, Excel, Parquet, JSON, XML) | `core/structured_loader.py`, migration `021`, `tests/unit/test_structured.py` |
 
 **Acceptance:** one file lands in all enabled stores; changing it purges the old records.
 **Status:** Done; embeddings now `nvidia-embed-nemo3.5-1B-multimodal` (2048).
@@ -49,7 +50,7 @@ Status legend: **Done** (built and verified), **Partial** (built with a known li
 |---|---|
 | Product CRUD, sources, destinations, files, inspectors | `routes/knowledge_products.py` |
 | Ingestion profiles with fingerprint and Apply Profile | `routes/ingestion_profiles.py` |
-| Pipeline records with slug, retrieval settings, chat model | `routes/pipelines.py` |
+| Pipeline records with slug, retrieval settings, chat model, `strategy_config` and adaptive/structured strategy enum values | `routes/pipelines.py`, migrations `020`/`021` |
 | Sync lock per product | `sync_knowledge_product` |
 
 **Acceptance:** Apply Profile after a model change purges and re-syncs; two products never share a
@@ -63,6 +64,7 @@ store.
 | Dense, sparse and hybrid retrieval with RRF | `libs/vector-core`, `libs/retrieval-core` |
 | Reranker adapter (optional) | `libs/reranker-core` |
 | Generation, streaming, vision, fusion | `libs/generation-core` |
+| Adaptive routing (`adaptive`) and Structured RAG read-only SQL (`structured`) | `libs/rag-core/src/rag_core/adaptive.py`, `libs/rag-core/src/rag_core/structured.py` |
 | `/search`, `/retrieve`, `/rerank`, `/generate` | `routes/*.py` |
 
 **Acceptance:** a query returns ranked passages; rerank off by default; a stream emits deltas.
@@ -86,7 +88,7 @@ survives a restart when Redis memory is enabled.
 
 | Task | Evidence file |
 |---|---|
-| Prompt library and templates | `routes/prompts.py`, `routes/prompt_templates.py` |
+| Prompt library and templates | `routes/prompt_libraries.py`, `routes/prompt_templates.py`, `prompt_git.py` |
 | Template as guardrail policy input | `template_guardrails` |
 
 **Acceptance:** a pipeline resolves its template; the template rail sees it.
@@ -109,7 +111,8 @@ survives a restart when Redis memory is enabled.
 | Task | Evidence file |
 |---|---|
 | Guardrails service catalog and `/validate` | `guardrails-service/server.py`, `config.py`, `nemo.py` |
-| Config CRUD (duplicate + shared judge dropdown), traces, stats | `routes/guardrails.py`, `GuardrailsConfigPage.tsx` |
+| Git-backed guard config libraries (versions, diff, active materialization) | `routes/guard_libraries.py`, `models/guard_library.py`, migration `020`, `GuardrailsConfigPage.tsx` |
+| Config CRUD (shared judge dropdown), traces, stats | `routes/guardrails.py`, `GuardrailsConfigPage.tsx` |
 | Config and Traces pages | `GuardrailsConfigPage`, `GuardrailsTracesPage` |
 | `on_fail` honoured by `check_blocked` | `rag_shared/guardrails_client.py` |
 
@@ -123,7 +126,7 @@ survives a restart when Redis memory is enabled.
 | Golden dataset schema (CSV/JSON/JSONL aliases, `turns`) | `eval_core/dataset_schema.py` |
 | Uploaded datasets: profiles, versions, storage | `routes/uploaded_datasets.py` |
 | Dataset validator: conversations, rows, output datasets | `routes/dataset_validator.py` |
-| Synthetic datasets: evolutions, single/multi, quality fields | `routes/synthetic_datasets.py`, `eval_core/synthesis.py` |
+| Synthetic datasets: evolutions, single/multi, quality fields, Core/strategy profiles and strategy presets | `routes/synthetic_datasets.py`, `eval_core/synthesis.py`, `eval_core/synthesis_strategy.py`, migration `019` |
 | Pages: uploaded, synthetic, validator | `pages/*` |
 
 **Acceptance:** each source produces a dataset the Offline Evaluation page can select; rows follow
@@ -139,7 +142,7 @@ the canonical schema with `reference_contexts`; files land in `dataset-fabric`.
 | Judge-free context metrics on `reference_contexts` | `eval_core/ragas_client.py` (`nonllm_context_*`), migration `017` |
 | Coverage preview API + UI card | `eval_core/coverage.py`, `GET /evaluate/datasets/{id}/coverage`, `GoldenEvaluationsPage.tsx` |
 | Aggregate with coverage, percentiles, standard error/95% CI, judge health | `repositories/evaluation_repository.py` |
-| Judge wave, concurrency default 1, timeouts | `eval_core/ragas_client.py`, `run_config` (`eval_row_concurrency=1`) |
+| Judge wave, concurrency default 4, timeouts | `eval_core/ragas_client.py`, `run_config` (`eval_row_concurrency=4`) |
 | Evaluation pages and run detail | `GoldenEvaluationsPage`, `EvalRunDetailPage` |
 
 **Acceptance:** a run reports retrieval, rerank, judge, judge-free context and latency blocks; undefined metrics are absent with reasons (including `no_reference_contexts`, `judge_timeout`, `judge_error`); the aggregate carries `stderr_*`/`ci95_*`, coverage and `judge_failures`/`judge_error_rate`; the coverage preview states per-family status before a run; a multi-turn row replays its turns; retired judge/rerank aliases are recorded when replaced.
@@ -175,11 +178,12 @@ skipped; a rail behind an earlier block is unverified.
 1. Multi-turn rows replay every user turn but score only the final answer; no conversation-level or per-turn metrics exist.
 2. `image_vision` cannot be scored offline (422 `STRATEGY_NOT_EVALUABLE` on the run route and page).
 3. Offline evaluation uses the pipeline's retrieval strategy, stores, models and session memory, but not its prompt template or guardrails config; those are measured only live or through Guard Evaluation. Run config also does not pin prompt/guard versions.
-4. GraphRAG, structured/SQL retrieval and adaptive query routing are not implemented; `router_enabled`, `rag_mode` and `self_corrective_max_loops` stay in `EvalRunConfig` but are inert (`PipelineConfig` has no such fields).
-5. Uploaded dataset re-upload inside a version and dataset/version deletion cascade evaluation runs; synthetic Regenerate is copy-on-write. Prompts, guard configs, pipelines and ingestion profiles have no version history.
+4. GraphRAG is still not implemented. Adaptive routing and Structured RAG are implemented (ingestion migrations `020`/`021`, `structured_loader.py`, `adaptive.py`, `structured.py`); structured synthetic profiles currently use the `general` preset rather than a specialized generator.
+5. Uploaded dataset re-upload inside a version and dataset/version deletion cascade evaluation runs; synthetic Regenerate is copy-on-write. Prompt and guard configs have Git-backed libraries (migrations `018`/`020`); pipelines and ingestion profiles still have no version history.
 6. Guardrails LLM rails depend on the shared proxy and fail open on provider failures; offline judge failures are recorded and counted (`judge_timeout`/`judge_error`, `judge_failures`, `judge_error_rate`), but the affected scores are still absent.
 7. `shared-contracts` is consumed by the retrieval Knowledge Product proxy and `scripts/e2e_kp_contract.py`, not imported by the ingestion backend; wire compatibility is verified by that manual contract script.
-8. `eval_row_concurrency` defaults to 1 until LiteLLM is shown to hold concurrent judge prompts; the eval worker's stdout must be drained to a file/supervisor, and the worker restarted after `eval_core` changes.
+8. `eval_row_concurrency` defaults to 4 with a per-row judge client; the eval worker's stdout must still be drained to a file/supervisor, and the worker restarted after `eval_core` changes.
+9. Structured `.sql` ingestion executes trusted scripts against the product schema; generated Structured RAG SQL is guarded to one read-only SELECT/WITH but its correctness still depends on the chat model and a retry/policy failover is outside this scope.
 
 ## Order to rebuild in a new environment
 
@@ -193,7 +197,8 @@ Each milestone ends with its acceptance check from this file and the matching se
 
 - [ ] Milestones completed in the order above.
 - [ ] Every acceptance check run, not assumed.
-- [ ] Migration heads: ingestion `019`, retrieval `017`.
-- [ ] One `eval` worker, output drained to a file/supervisor, `eval_row_concurrency=1`.
+- [ ] Migration heads: ingestion `021`, retrieval `020`.
+- [ ] One `eval` worker, output drained to a file/supervisor, `eval_row_concurrency=4`.
+- [ ] Structured RAG and Adaptive RAG acceptance checks pass; prompt/guard libraries activate and materialize their active version.
 - [ ] Coverage preview, reference-context non-LLM metrics, model-catalog resolution and copy-on-write regeneration are in place.
 - [ ] Known gaps listed and reproduced before they are "fixed".

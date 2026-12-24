@@ -8,7 +8,7 @@ This file specifies how the ingestion service turns source objects into the four
 | `api` | `apps/api/main.py` | REST surface and in-process source + Knowledge Product pollers |
 | `worker` | `apps/worker/main.py` | Redis queue consumers and APScheduler cron |
 | `pathway-worker` | `apps/pathway_worker/main.py` | Connector-sync queue consumer and 10 s source poll |
-| `migrate` | `alembic/versions` | Applies migrations; head `019` |
+| `migrate` | `alembic/versions` | Applies migrations; head `021` |
 
 Database access is async (`postgresql+asyncpg://`). The queue and locks use Redis. Object storage is MinIO; local storage under `storage/` holds `temp/`, `staging/`, `uploads/`, `local_sources/`.
 
@@ -21,7 +21,7 @@ Database access is async (`postgresql+asyncpg://`). The queue and locks use Redi
 | `minio_manual` | `source-<name>-<id8>` | Yes, `POST /api/sources/{id}/files` | No connector loop; uploads trigger product sync |
 | `local_filesystem` (legacy) | `local-<folder>` under `storage/local_sources/<folder>` | Yes through the same route | Copied into its `local-*` bucket by `sync_source_from_pathway` |
 
-The bucket name comes from `_make_bucket_name(source_id, name)`: lower-case, spaces and underscores to hyphens, prefix from `minio_bucket_prefix` (default `source`), first eight characters of the UUID. A connector row has `connector_type` in `google_drive`, `s3`, `azure_blob`; any other id is `422 INVALID_CONNECTOR`. The source row stores `config`, per-connector monitor modes and intervals, `enabled`, `status`, `total_files`, `total_size_bytes`.
+The bucket name comes from `_make_bucket_name(source_id, name)`: lower-case, spaces and underscores to hyphens, prefix from `minio_bucket_prefix` (default `source`), first eight characters of the UUID. A source whose bucket starts with `local-` or whose `config.source_type` is `local_filesystem` is treated as local, with uploads and fanout reading `storage/local_sources/<folder_name>`. A connector row has `connector_type` in `google_drive`, `s3`, `azure_blob`; any other id is `422 INVALID_CONNECTOR`. The source row stores `config`, per-connector monitor modes and intervals, `enabled`, `status`, `total_files`, `total_size_bytes`.
 
 The `dataset-fabric` bucket is deliberately outside the source set. No source may list it. Datasets written by the retrieval side live there under `datasets/<kp>/<profile>/v<version>/<kind>/<file>`; allowing a source to list it would chunk a question set into a Knowledge Product's stores. `design/README.md` records the exclusion as a non-negotiable, and the ledger has no row for it.
 
@@ -55,7 +55,12 @@ Two guards prevent a double fanout:
 1. `_SYNCING_PRODUCTS`, an in-process set; a second call returns `{"status":"skipped"}`.
 2. A Redis key `knowledge:sync:lock:{product_id}` set with `NX`, TTL 900 s (`SYNC_LOCK_TTL_SECONDS`), token compared and deleted on release by a Lua script. If Redis is unavailable, the lock is treated as acquired so ingestion continues.
 
-`sync_knowledge_product` marks the product `syncing`, runs `execute_universal_fanout_sync`, then sets it `idle`, updates `last_sync_at`, and clears destination errors. An exception sets `status = "error"` and `error_message`.
+`sync_knowledge_product` marks the product `syncing`, runs `execute_universal_fanout_sync`, then sets it `idle`, updates `last_sync_at`, and clears destination errors. When files were added, updated or deleted it increments the Redis key `knowledge:sync:version:{product_id}` so retrieval-side result-cache entries for the product become unreachable. An exception sets `status = "error"` and `error_message`.
+
+Writes to Qdrant payloads, OpenSearch documents and Redis cache records carry the shared
+`store_contract_version` (`shared_contracts.storage.STORE_CONTRACT_VERSION`). Column lists and
+field names for the stores are declared in the same module so writer and reader changes move
+together.
 
 ## 5. Change detection and the ledger
 `knowledge_product_files` is unique on `(product, source, file_key)`. Columns: `etag`, `size_bytes`, `content_hash`, `status`, `pages_indexed`, `destinations_synced` (JSON list), `error_message`, `last_synced_at`.
@@ -91,6 +96,25 @@ Rules:
 - `layout=True` (only for `section` / legacy `layout`) uses `page.get_text("blocks", sort=True)` and keeps only text blocks (`block_type == 0`), joined `\n\n`. That blank line is the layout boundary the structure-aware strategy splits on.
 - `render_pages=True` is the default and the `text_images` behaviour. A PDF page PyMuPDF cannot rasterise yields `image_png=None`, counts as `pages_without_image`, and falls back to text.
 - There is no OCR and no image/audio/video parser. A scanned PDF with no text layer contributes no searchable text.
+
+### Structured file loading
+
+When the product enables `relational_pgvector`, files with suffix `.csv`, `.xlsx`/`.xls`,
+`.parquet`, `.json`, `.xml` or `.sql` also go through `structured_loader.py`:
+
+- CSV/Parquet become one table; each Excel sheet becomes one or more tables; JSON object/list
+  payloads are flattened into records; XML child elements are flattened into columns; `.sql` is
+  executed as a script with `search_path` set to the product schema.
+- Table names and columns are sanitized to lower-case identifiers, deduplicated, and capped;
+  `chunks` and `_structured_tables` are reserved. `.xml` rows flatten attributes/children, and
+  repeated scalar keys are joined with commas.
+- `<schema>._structured_tables` records `table_name`, `file_key`, `source_id`, `format`,
+  `row_count`, `loaded_at`. Table loading runs only when the file is new/changed or the relational
+  destination is missing; the normal page/chunk/embedding fanout still runs.
+- Purge drops every table listed for that `(file_key, source_id)` with `CASCADE` and deletes its
+  metadata rows before the next load.
+- `.sql` files are trusted ingestion input; table creation/data statements use the product schema.
+  Dependencies: `pandas`, `openpyxl`, `pyarrow`.
 
 ## 7. Page-image mode
 `_page_image_records(pages, bucket, file_key)` writes every rendered page to `_pages/<file_key>/page-<page_index:05d>.png` (`page_image_object_key`) and builds one record per page with `modality="image"`, `record_type="page"`, and `image_ref = {page_index,bucket,key}`. Pages without a PNG go back through the text path.
@@ -151,7 +175,7 @@ Four writers and four purgers live in `universal_fanout.py`, keyed by `destinati
 |---|---|---|
 | `vector_qdrant` | Qdrant collection `kp_<slug>_<id8>` | `collection_name`, `hnsw_m` (16), `hnsw_ef_construct` (100) |
 | `lexical_opensearch` | OpenSearch index `kp_<slug>_<id8>` | `index_name`, `bm25_k1` (1.2), `bm25_b` (0.75), `sparse_model`, `number_of_shards` (1), `number_of_replicas` (0), `refresh_interval` (`1s`) |
-| `relational_pgvector` | Postgres schema `kp_<slug>_<id8>`, table `chunks` | `schema_name`, `table_name` (`chunks`), `store_embeddings` (true) |
+| `relational_pgvector` | Postgres schema `kp_<slug>_<id8>`, table `chunks` plus structured-file tables and `_structured_tables` | `schema_name`, `table_name` (`chunks`), `store_embeddings` (true) |
 | `cache_redisvl` | Redis prefix `kp:<slug>:<id8>` | `index_prefix`, `ttl_seconds` (86400), `similarity_threshold` (0.85), `parent_child_mapping` (true), `raptor_summaries` (false), `summary_model` |
 
 Connection values come from the environment, not the config; store names are namespaced per product by `apply_store_namespace`. `graph_neo4j` was removed by migration `010_knowledge_products`; no writer or purger remains.
@@ -167,7 +191,7 @@ Writer anchors:
 `execute_universal_fanout_sync` loops sources, then objects. Each file is wrapped in `try/except`; one failure publishes `file_failed` and does not stop the tick. Per file:
 
 1. Detect change and missing destinations; purge on change.
-2. Download bytes, write a temp file with the real suffix, extract pages.
+2. Download bytes, write a temp file with the real suffix; extract pages, then load structured tables when applicable.
 3. Apply modality and chunking (in `asyncio.to_thread` for the blocking paths).
 4. Embed once per tick, then run every missing destination concurrently with `asyncio.gather(..., return_exceptions=True)`.
 5. Merge successful destination types into `destinations_synced`; store the first error message; set `status`.
@@ -183,7 +207,7 @@ Each purger matches a file by `(source_id, file_key)`:
 |---|---|
 | Qdrant | filter `file_key` and `source_id`, delete points |
 | OpenSearch | `_delete_by_query` on `file_key.keyword` / `file_key` phrase and `source_id.keyword` |
-| Postgres | `DELETE FROM <schema>.<table> WHERE file_key = %s AND source_id = %s` |
+| Postgres | `DELETE FROM <schema>.<table> WHERE file_key = %s AND source_id = %s`, then `purge_structured_file` drops structured tables for that file/source |
 | Redis | `KEYS <prefix>:<source_id>:<file_key>*`, delete |
 
 A purge failure is logged, not raised. The fanout calls purgers in a thread because the clients are synchronous.
@@ -207,7 +231,7 @@ A profile is a snapshot. A product copies it on create and on Apply Profile; edi
 Response: `{status:"applied", profile_id, profile_name, added[], updated[], removed[], purged_files}`.
 
 ## 15. Pipeline records and assistant slugs
-A pipeline is an **assistant** when its `rag_strategy` is one of `vector`, `lexical`, `hybrid`, `self_rag`, `corrective`, `image_vision` (`ASSISTANT_STRATEGIES`). It owns no documents; it reads the Knowledge Product's stores.
+A pipeline is an **assistant** when its `rag_strategy` is one of `vector`, `lexical`, `hybrid`, `self_rag`, `corrective`, `adaptive`, `image_vision`, `structured` (`ASSISTANT_STRATEGIES`). It owns no documents; it reads the Knowledge Product's stores. `strategy_config` JSONB holds adaptive/self-reflective settings. `structured` requires `relational_pgvector`; `image_vision` requires `vector_qdrant`; adaptive/self-reflective patterns require Qdrant or OpenSearch.
 
 | Field | Meaning |
 |---|---|
@@ -232,6 +256,7 @@ A pipeline is an **assistant** when its `rag_strategy` is one of `vector`, `lexi
 - Chunking changes are invisible to ETag/size; re-index with Apply Profile.
 - `text_images` writes one record per page and does not chunk.
 - The `dataset-fabric` bucket must never be a source.
+- Structured `.sql` sources execute as trusted scripts; structured tables are only written when `relational_pgvector` is enabled. A table name collision is replaced on reload after the old tables are purged.
 
 ## Recreate checklist
 - [ ] Create `source-<name>-<id8>` buckets and keep `dataset-fabric` out of every source listing.
@@ -242,3 +267,5 @@ A pipeline is an **assistant** when its `rag_strategy` is one of `vector`, `lexi
 - [ ] Write and purge each of the four destinations with the config keys in §11 and per-file isolation.
 - [ ] Hash the fingerprint, purge on change, and re-register the poller on Apply Profile.
 - [ ] Derive a unique slug for assistant pipelines and serve `GET /api/pipelines/by-slug/{slug}`.
+- [ ] Load and purge structured formats in the product schema beside `chunks` with `_structured_tables` metadata.
+- [ ] Accept all eight assistant strategies and validate each strategy's required destination set.

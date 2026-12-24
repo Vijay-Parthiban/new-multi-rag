@@ -1,0 +1,32 @@
+[
+  {
+    "customer_id": 1,
+    "name": "Acme Corp",
+    "region": "North",
+    "segment": "Enterprise"
+  },
+  {
+    "customer_id": 2,
+    "name": "Bluebird Ltd",
+    "region": "South",
+    "segment": "SMB"
+  },
+  {
+    "customer_id": 3,
+    "name": "Cedar Works",
+    "region": "East",
+    "segment": "Midmarket"
+  },
+  {
+    "customer_id": 4,
+    "name": "Delta Retail",
+    "region": "West",
+    "segment": "Enterprise"
+  },
+  {
+    "customer_id": 5,
+    "name": "Evergreen Co",
+    "region": "North",
+    "segment": "SMB"
+  }
+]

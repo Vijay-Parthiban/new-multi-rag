@@ -8,10 +8,29 @@ from shared_contracts.knowledge import (
     KnowledgeProductUpdate,
     MonitorMode,
     SinkType,
+    TestConnectionRequest,
 )
-from shared_contracts.pipelines import PipelineConfigContract, RAGTraceContract
+from shared_contracts.pipelines import (
+    PipelineConfigContract,
+    PipelineDestinationConfig,
+    PipelineKnowledgeProduct,
+    PipelineRuntimeRead,
+    RAGTraceContract,
+)
 from shared_contracts.search import HybridRetrievalRequest, SearchHitContract
 from shared_contracts.sources import SourceRecordBase, SourceRecordCreate, SourceRecordRead
+from shared_contracts.storage import (
+    OPENSEARCH_DOC_FIELDS,
+    POSTGRES_CHUNK_READ_COLUMNS,
+    POSTGRES_CHUNK_WRITE_COLUMNS,
+    QDRANT_PAYLOAD_FIELDS,
+    QDRANT_PAYLOAD_REQUIRED,
+    STORE_CONTRACT_VERSION,
+    SYNC_VERSION_KEY_PREFIX,
+    STRUCTURED_META_COLUMNS,
+    STRUCTURED_META_TABLE,
+    sync_version_key,
+)
 
 __all__ = [
     "SinkType",
@@ -23,11 +42,25 @@ __all__ = [
     "KnowledgeProductCreate",
     "KnowledgeProductUpdate",
     "KnowledgeProductRead",
+    "TestConnectionRequest",
     "SourceRecordBase",
     "SourceRecordCreate",
     "SourceRecordRead",
     "SearchHitContract",
     "HybridRetrievalRequest",
     "PipelineConfigContract",
+    "PipelineDestinationConfig",
+    "PipelineKnowledgeProduct",
+    "PipelineRuntimeRead",
     "RAGTraceContract",
+    "OPENSEARCH_DOC_FIELDS",
+    "POSTGRES_CHUNK_READ_COLUMNS",
+    "POSTGRES_CHUNK_WRITE_COLUMNS",
+    "QDRANT_PAYLOAD_FIELDS",
+    "QDRANT_PAYLOAD_REQUIRED",
+    "STORE_CONTRACT_VERSION",
+    "SYNC_VERSION_KEY_PREFIX",
+    "STRUCTURED_META_COLUMNS",
+    "sync_version_key",
+    "STRUCTURED_META_TABLE",
 ]

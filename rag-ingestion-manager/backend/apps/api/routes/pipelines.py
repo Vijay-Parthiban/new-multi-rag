@@ -20,6 +20,7 @@ from src.shared.config.settings import get_settings
 from src.shared.db.models import DEFAULT_MODALITY_MODE, IndexModality, JobStatus, KnowledgeProduct, Pipeline, PipelineRun, PipelineSource, RagStrategy, IndexedFile
 from src.shared.db.session import get_db
 from src.shared.queue.client import enqueue_pipeline_run, enqueue_sync_run
+from shared_contracts.pipelines import PipelineRuntimeRead
 
 router = APIRouter(prefix="/api/pipelines", tags=["pipelines"])
 
@@ -33,6 +34,7 @@ STRATEGY_DESTINATION = {
     "vector": "vector_qdrant",
     "lexical": "lexical_opensearch",
     "relational": "relational_pgvector",
+    "structured": "relational_pgvector",
     # The page-image strategy reads the page vectors and nothing else: the other
     # stores hold the text those records no longer carry.
     "image_vision": "vector_qdrant",
@@ -47,6 +49,7 @@ ASSISTANT_STRATEGIES = (
     "corrective",
     "adaptive",
     "image_vision",
+    "structured",
 )
 # The reasoning/adaptive patterns run on any retrieval mode, so they only need one store.
 ASSISTANT_PATTERN_STRATEGIES = ("self_rag", "corrective", "adaptive")
@@ -55,7 +58,7 @@ RETRIEVAL_DESTINATION_TYPES = tuple(STRATEGY_DESTINATION.values())
 
 _STRATEGY_LITERAL = Literal[
     "naive", "sparse", "hybrid", "multimodal", "metadata", "vector", "lexical",
-    "self_rag", "corrective", "adaptive", "image_vision",
+    "self_rag", "corrective", "adaptive", "image_vision", "structured",
 ]
 
 
@@ -185,9 +188,9 @@ class PipelinePatchRequest(BaseModel):
         return [d.strip().lower() for d in v if d.strip()]
 
 
-def _pipeline_to_dict(p: Pipeline) -> dict:
+def _pipeline_to_dict(p: Pipeline) -> PipelineRuntimeRead:
     product = p.knowledge_product
-    return {
+    payload = {
         "id": str(p.id),
         "knowledge_product_id": str(p.knowledge_product_id) if p.knowledge_product_id else None,
         "name": p.name,
@@ -254,6 +257,7 @@ def _pipeline_to_dict(p: Pipeline) -> dict:
         "created_at": p.created_at.isoformat(),
         "updated_at": p.updated_at.isoformat(),
     }
+    return PipelineRuntimeRead.model_validate(payload)
 
 
 def _run_to_dict(r: PipelineRun) -> dict:
@@ -409,7 +413,7 @@ async def pipeline_catalog(db: Annotated[AsyncSession, Depends(get_db)]):
     ]
 
 
-@router.get("/by-description", status_code=200)
+@router.get("/by-description", response_model=PipelineRuntimeRead, status_code=200)
 async def get_pipeline_by_description(
     db: Annotated[AsyncSession, Depends(get_db)],
     description: str = Query(min_length=8),
@@ -427,7 +431,7 @@ async def get_pipeline_by_description(
     return _pipeline_to_dict(pipeline)
 
 
-@router.get("", status_code=200)
+@router.get("", response_model=list[PipelineRuntimeRead], status_code=200)
 async def list_pipelines(db: Annotated[AsyncSession, Depends(get_db)]):
     result = await db.execute(select(Pipeline).order_by(Pipeline.created_at.desc()))
     pipelines = list(result.scalars().all())
@@ -444,7 +448,7 @@ async def list_pipelines(db: Annotated[AsyncSession, Depends(get_db)]):
     return [_pipeline_to_dict(p) for p in pipelines]
 
 
-@router.post("", status_code=201)
+@router.post("", response_model=PipelineRuntimeRead, status_code=201)
 async def create_pipeline(body: PipelineCreateRequest, db: Annotated[AsyncSession, Depends(get_db)]):
     assistant = is_assistant_strategy(body.rag_strategy)
     product = await _load_knowledge_product(db, body.knowledge_product_id)
@@ -558,7 +562,7 @@ async def get_pipeline_run(run_id: uuid.UUID, db: Annotated[AsyncSession, Depend
     return data
 
 
-@router.get("/by-slug/{slug}", status_code=200)
+@router.get("/by-slug/{slug}", response_model=PipelineRuntimeRead, status_code=200)
 async def get_pipeline_by_slug(slug: str, db: Annotated[AsyncSession, Depends(get_db)]):
     """Resolve a pipeline by its external slug.
 
@@ -576,7 +580,7 @@ async def get_pipeline_by_slug(slug: str, db: Annotated[AsyncSession, Depends(ge
     return _pipeline_to_dict(pipeline)
 
 
-@router.get("/{pipeline_id}", status_code=200)
+@router.get("/{pipeline_id}", response_model=PipelineRuntimeRead, status_code=200)
 async def get_pipeline(pipeline_id: uuid.UUID, db: Annotated[AsyncSession, Depends(get_db)]):
     pipeline = await db.get(Pipeline, pipeline_id)
     if not pipeline:
@@ -584,7 +588,7 @@ async def get_pipeline(pipeline_id: uuid.UUID, db: Annotated[AsyncSession, Depen
     return _pipeline_to_dict(pipeline)
 
 
-@router.patch("/{pipeline_id}", status_code=200)
+@router.patch("/{pipeline_id}", response_model=PipelineRuntimeRead, status_code=200)
 async def update_pipeline(
     pipeline_id: uuid.UUID, body: PipelinePatchRequest, db: Annotated[AsyncSession, Depends(get_db)]
 ):

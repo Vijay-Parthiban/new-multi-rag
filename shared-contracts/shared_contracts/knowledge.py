@@ -88,7 +88,7 @@ class KnowledgeProductPipelineRead(BaseModel):
 
 
 class KnowledgeProductBase(BaseModel):
-    name: str = Field(..., max_length=128)
+    name: str = Field(..., min_length=1, max_length=128)
     description: str | None = None
     enabled: bool = True
     monitor_mode: MonitorMode = "scheduled"
@@ -99,17 +99,23 @@ class KnowledgeProductBase(BaseModel):
 class KnowledgeProductCreate(KnowledgeProductBase):
     source_ids: list[str] = Field(default_factory=list)
     destinations: list[DestinationConfigInput] = Field(default_factory=list)
+    ingestion_profile_id: str | None = None
 
 
 class KnowledgeProductUpdate(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=128)
     description: str | None = None
     enabled: bool | None = None
     monitor_mode: MonitorMode | None = None
-    sync_interval_seconds: int | None = None
-    sync_interval_minutes: int | None = None
+    sync_interval_seconds: int | None = Field(default=None, ge=5)
+    sync_interval_minutes: int | None = Field(default=None, ge=1)
     source_ids: list[str] | None = None
     destinations: list[DestinationConfigInput] | None = None
+
+
+class TestConnectionRequest(BaseModel):
+    destination_type: str
+    config: dict[str, Any]
 
 
 class KnowledgeProductRead(KnowledgeProductBase):

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<shipments>
+  <shipment order_id="1001"><carrier>FastShip</carrier><weight_kg>0.6</weight_kg><status>delivered</status></shipment>
+  <shipment order_id="1002"><carrier>PostExpress</carrier><weight_kg>0.45</weight_kg><status>delivered</status></shipment>
+  <shipment order_id="1003"><carrier>FastShip</carrier><weight_kg>0.75</weight_kg><status>in_transit</status></shipment>
+  <shipment order_id="1004"><carrier>PostExpress</carrier><weight_kg>1.5</weight_kg><status>delivered</status></shipment>
+  <shipment order_id="1005"><carrier>MetroLogistics</carrier><weight_kg>0.8</weight_kg><status>delivered</status></shipment>
+</shipments>

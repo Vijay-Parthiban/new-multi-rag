@@ -29,6 +29,9 @@ dependencies = [
     "platform-common",
     "shared-contracts",
     "aiosqlite>=0.22.1",
+    "pandas>=2.2.0",
+    "openpyxl>=3.1.0",
+    "pyarrow>=15.0.0",
 ]
 
 [tool.uv.sources]

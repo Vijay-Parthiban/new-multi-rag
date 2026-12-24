@@ -13,6 +13,7 @@ from typing import Any
 
 from src.shared.db.models import KnowledgeProduct, KnowledgeProductSource, SourceMonitorMode
 from src.shared.queue.client import get_redis
+from shared_contracts.storage import sync_version_key
 
 logger = logging.getLogger(__name__)
 
@@ -207,6 +208,19 @@ async def sync_knowledge_product(product_id: uuid.UUID) -> dict[str, Any]:
                     dest.last_sync_at = now
                     dest.error_message = None
             await db.commit()
+            changed = any(
+                int(result.get(key) or 0)
+                for key in ("files_added", "files_updated", "files_deleted")
+            )
+            if changed:
+                try:
+                    await lock.incr(sync_version_key(str(product_id)))
+                except Exception as exc:  # noqa: BLE001 - cache invalidation must not fail sync
+                    logger.warning(
+                        "knowledge_sync_version_bump_failed product=%s error=%s",
+                        product_id,
+                        exc,
+                    )
             return result
     finally:
         _SYNCING_PRODUCTS.discard(product_id)

@@ -136,6 +136,13 @@ evaluation dataset/run calls and reuses `RAG_API_URL`, `RAG_API_KEY` and `GuardR
 `config_snapshot` and the aggregate keys, and the create call is
 `createGuardrailsEvalRun(datasetId, configId, mode, pipelineSlug)`.
 
+Prompt and guard library clients live in `api.ts`: `listPromptLibraries`, `createPromptLibrary`,
+`getPromptLibrary`, `createPromptLibraryVersion`, `activatePromptLibraryVersion`,
+`diffPromptLibraryVersions`, template mutations, plus `listGuardLibraries`, `createGuardLibrary`,
+`getGuardLibrary`, `getGuardLibraryVersion`, `createGuardLibraryVersion`,
+`activateGuardLibraryVersion`, `diffGuardLibraryVersions`, and guard-config mutations. Library
+version/type definitions mirror `/api/prompt-libraries` and `/api/guard-libraries`.
+
 ## 6. Page responsibilities
 
 | Page | Owns |
@@ -145,16 +152,16 @@ evaluation dataset/run calls and reuses `RAG_API_URL`, `RAG_API_KEY` and `GuardR
 | `BrowsePage` / `DirectoryPage` / `FileViewerPage` | Fabric tree, folder listing, file preview and rename/delete |
 | `SourcesPage` / `SourceDetailPage` | Source CRUD, bucket config, crawl/scrape jobs, sync triggers |
 | `UploadPage` | Chunked upload (5 MiB chunks, SHA-256), progress, retry |
-| `PipelinesPage` | Pipeline create/edit, chunking/retrieval settings, run and run history |
+| `PipelinesPage` | Pipeline create/edit, strategy selection (including Adaptive and Structured RAG), active prompt/guard config dropdowns, retrieval settings, run history |
 | `ChatPage` | Sessions, streaming turn, sources, guard block display, message metrics |
-| `PromptsPage` | Prompt templates per pipeline |
+| `PromptsPage` | Git-backed prompt library per Knowledge Product: versions, template edits/commits, diff, activation |
 | `EvaluationsPage` | Recent turns with online metrics, latency and score columns |
 | `DatasetValidatorPage` | Link a profile to a pipeline, list collected conversations, append graded rows, preview reference contexts (falls back to the `metadata.reference_context` mirror on old rows) |
 | `UploadedDatasetsPage` | Dataset Fabric profiles and versions, manual file upload per kind |
-| `SyntheticDatasetPage` | Synthetic profiles, version generation, progress, row preview, copy-on-write Regenerate |
-| `GoldenEvaluationsPage` | Select pipeline + dataset, fetch and render the coverage card/warnings, run, aggregate KPIs (95% CI under each mean; auxiliary and BLEU/ROUGE/chrF hidden from the grid; judge-failure count), triad, categories |
+| `SyntheticDatasetPage` | Core and pipeline-linked strategy profiles, version generation with strategy presets, progress, row preview, copy-on-write Regenerate |
+| `GoldenEvaluationsPage` | Select pipeline + Core and strategy profiles, fetch and render the coverage card/warnings, paired run, aggregate KPIs (95% CI under each mean; auxiliary and BLEU/ROUGE/chrF hidden from the grid; judge-failure count), triad, categories |
 | `EvalRunDetailPage` | One run's config, triad, and per-row scores including `nonllm_context_precision` / `nonllm_context_recall`, plus chunk lists |
-| `GuardrailsConfigPage` | Config CRUD generated from the guardrails catalog, one shared judge dropdown (writes each model-taking guard's `model`), duplicate prefilled create |
+| `GuardrailsConfigPage` | Per-Knowledge-Product Git guard library: versions, snapshot config CRUD generated from the catalog, one shared judge dropdown (writes each model-taking guard's `model`), diff and activation |
 | `GuardrailsTracesPage` | Trace table, filters, per-guard stats |
 | `GuardrailsEvaluationPage` | Dataset upload/seed/delete, mode picker (Both = two sequential runs), runs, KPI cards, per-category table |
 

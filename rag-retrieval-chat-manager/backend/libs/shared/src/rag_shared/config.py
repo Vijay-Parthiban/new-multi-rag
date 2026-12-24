@@ -47,6 +47,9 @@ class Settings(BaseSettings):
 
     ingestion_service_url: str = "http://127.0.0.1:8007"
     ingestion_database_url: str = "postgresql://ingestion:ingestion@localhost:5432/ingestion"
+    # Short-lived cache for pipeline/KP metadata fetched from ingestion; 0 disables it.
+    ingestion_cache_ttl_s: float = 5.0
+    ingestion_http_timeout_s: float = 15.0
 
     guardrails_url: str = "http://localhost:18000"
     # The eval worker calls this API for a pipeline-mode guardrail row, so the row runs the

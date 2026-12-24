@@ -84,8 +84,8 @@ supported. Do not "fix" these as part of an unrelated change; report them.
   offline evaluator resolves judge and rerank roles against `GET /v1/model/info` and records any
   replaced alias on the run.
 - Migrations: one Alembic revision per change, linear, with a docstring explaining why. Retrieval
-  heads are under `libs/database/alembic/versions` (head `017_golden_dataset_reference_contexts`);
-  ingestion under `alembic/versions` (head `019_image_vision_strategy`).
+  heads are under `libs/database/alembic/versions` (head `020_guard_libraries`); ingestion under
+  `alembic/versions` (head `021_structured_strategy`).
 - A guardrail decision reads the config's `on_fail`. Do not add a second block rule.
 - Observability setup lives in `rag_shared/tracing.py`, `rag_shared/metrics.py`,
   `rag_shared/logs.py` and `rag_shared/genai.py`; both `rag-api` and `eval-worker` initialise
@@ -111,6 +111,15 @@ supported. Do not "fix" these as part of an unrelated change; report them.
    separate Guard Evaluation flow.
 9. Synthetic regeneration is copy-on-write: it creates a new dataset row and releases the previous
    version link, so completed evaluation runs stay attached to the previous dataset.
+10. Prompt and guard-config libraries are one bare Git repo per Knowledge Product. Activating a
+    version is the only way to change which version pipelines read; materialized
+    `prompt_templates` / `guardrails_configs` rows are the runtime surface.
+11. Structured ingestion preserves the `chunks` table. Structured files load as tables in the
+    product schema with metadata in `_structured_tables`, and Structured RAG executes only a
+    single generated read-only `SELECT`/`WITH` with a statement timeout and row cap. `.sql`
+    source files are trusted ingestion input and execute as scripts in the product schema.
+12. `eval_row_concurrency` defaults to 4 with a per-row judge client; keep one `eval` worker and
+    lower concurrency only for a proxy that cannot hold concurrent judge prompts.
 
 ## 6. Definition of done
 

@@ -4,7 +4,7 @@
 
 `rag-ingestion-manager` is the document ingestion, storage and multi-sink synchronization service of the `new-multi-rag` platform.
 
-It brings unstructured documents from sources — per-source MinIO buckets, manual browser uploads, legacy local folders and Apache NiFi connectors (Google Drive, Amazon S3, Azure Blob) — into MinIO, then fans each Knowledge Product's content into four RAG stores: dense vectors, a BM25 lexical index, a relational chunk table and a Redis semantic cache.
+It brings documents from sources — per-source MinIO buckets, manual browser uploads, legacy local folders and Apache NiFi connectors (Google Drive, Amazon S3, Azure Blob) — into MinIO, then fans each Knowledge Product's content into four RAG stores: dense vectors, a BM25 lexical index, relational chunks/structured tables and a Redis semantic cache.
 
 Page documents:
 
@@ -49,11 +49,11 @@ Ingestion Profile  (chunking, modality, embedding models, destination tuning)
 Knowledge Product  (copies the profile's destinations, derives per-product store names)
         |
         v
-universal fanout: extract -> (page images | chunk) -> embed once -> parallel write
+universal fanout: extract -> (page images | chunk | structured loader) -> embed once -> parallel write
         |
         +--> vector_qdrant       (dense HNSW)
         +--> lexical_opensearch  (BM25)
-        +--> relational_pgvector (chunks table)
+        +--> relational_pgvector (chunks table + structured tables)
         +--> cache_redisvl       (per-chunk JSON cache)
 ```
 
@@ -61,7 +61,7 @@ universal fanout: extract -> (page images | chunk) -> embed once -> parallel wri
 2. **Ingestion Profile** (`/ingestion-profiles`) stores the destination set plus `chunk_size`, `chunk_overlap`, `chunk_strategy`, `chunk_config`, `modality_mode`, `text_embedding_model` and `image_embedding_model`.
 3. **Knowledge Product** (`POST /api/knowledge-products`) links sources and copies a profile. Store names are derived per product (`kp_<slug>_<id8>`, Redis `kp:<slug>:<id8>`), so two products can share one profile and stay isolated.
 4. **Polling**: each enabled product has an asyncio task. `live` runs every 3 s, a configured interval runs at max(5 s, value), otherwise 300 s. A source upload/delete triggers an immediate `sync_knowledge_product`. A cross-process Redis lock prevents the API poller and the pathway worker from fanning out the same product twice.
-5. **Fanout**: compare ETag + size with the ledger, skip unchanged files, purge changed/removed files, extract pages (`page_yielder`), chunk (`text_splitter`), embed once per record per tick, then write the four destinations concurrently.
+5. **Fanout**: compare ETag + size with the ledger, skip unchanged files, purge changed/removed files, extract pages (`page_yielder`), load structured files into the relational schema when applicable (`structured_loader`), chunk (`text_splitter`), embed once per record per tick, then write the four destinations concurrently.
 6. **Ledger**: `knowledge_product_files` records status and `destinations_synced`; SSE events stream progress to the product page.
 
 Apply Profile re-copies a profile and compares `_pipeline_fingerprint` (chunk size/overlap/strategy/config, modality, both embedding models). A changed fingerprint purges every destination; a single changed destination config purges that destination.
@@ -74,7 +74,7 @@ Dataset artifacts from the retrieval side are written to the `dataset-fabric` bu
 |---|---|---|
 | `vector_qdrant` | Qdrant | one point per record, dense vector, `hnsw_m`/`hnsw_ef_construct` at collection creation |
 | `lexical_opensearch` | OpenSearch | one document per record, BM25 metadata |
-| `relational_pgvector` | Postgres + pgvector | one row per record in `<schema>.chunks`, optional embedding |
+| `relational_pgvector` | Postgres + pgvector | one row per record in `<schema>.chunks`, optional embedding; structured files (`.sql`, `.csv`, `.xlsx`/`.xls`, `.parquet`, `.json`, `.xml`) also become tables in `<schema>` with metadata in `_structured_tables` |
 | `cache_redisvl` | Redis | one JSON key per record, optional children set and summary |
 
 `graph_neo4j` was removed. Its rows were deleted by migration `010_knowledge_products` and its legacy nodes by `scripts/purge_neo4j_legacy.py`; no writer or purger remains.
@@ -105,7 +105,7 @@ Other connection defaults: `qdrant_url` `http://localhost:6333`, `opensearch_url
 - **Health/docs**: `GET /health`, `/docs`, `/openapi.json`.
 - **Observed state**: Overview counters, Fabric Viewer file lists, Knowledge Fabric source status, Knowledge Hub ledger and SSE, destination inspection.
 - **Recovery**: a paused destination keeps its old data and is excluded from `destinations_synced`; resuming it lets the next tick catch up. A product with all destinations paused stops polling. Deleting a product purges every tracked file first.
-- **Migrations**: Alembic under `backend/alembic/versions`; head is `019_image_vision_strategy`. `016_chunk_config_page_images` adds the later chunk strategies.
+- **Migrations**: Alembic under `backend/alembic/versions`; head is `021_structured_strategy`. `020_adaptive_strategy` and `021_structured_strategy` add the later assistant strategies; `016_chunk_config_page_images` adds the later chunk strategies.
 
 ## 7. Known Limits
 
@@ -114,4 +114,5 @@ Other connection defaults: `qdrant_url` `http://localhost:6333`, `opensearch_url
 - pgvector skips the HNSW index above 2000 dimensions; the 2048-dimension default searches exactly.
 - Qdrant refuses to recreate a collection whose dimension disagrees, to avoid deleting all points.
 - Chunking changes are invisible to ETag/size change detection; Apply Profile is required to re-index.
+- Structured loading requires `pandas`, `openpyxl` and `pyarrow` (declared in `backend/pyproject.toml`); a `.sql` file is executed as a script against the product schema and is trusted source input.
 - The `dataset-fabric` bucket is deliberately outside the ingestion source set; do not point a source at it.

@@ -4,7 +4,7 @@ This folder is the design and implementation specification for the `new-multi-ra
 written so a coding agent can recreate both projects, database schemas, services and frontends
 from these documents plus the repository.
 
-**Last updated:** 2026-12-15. The design follows arc42 for architecture, IEEE 1016 viewpoints for
+**Last updated:** 2026-12-23. The design follows arc42 for architecture, IEEE 1016 viewpoints for
 the design description, ADRs for decisions, and AGENTS.md conventions for agent instructions
 (see `outputs/agent-ready-sdd-brief.md` for why).
 
@@ -73,6 +73,15 @@ These come from the running system and break the platform if ignored.
    is replaced from `GET /v1/model/info` and the replaced name is stored on the run.
 9. **Synthetic regeneration is copy-on-write.** A regenerate creates a new dataset slot and moves
    the version link; the old dataset and its evaluation runs remain.
+10. **Configuration libraries are Git-backed and activate by materialization.** Prompt libraries
+    and guard-config libraries each belong to one Knowledge Product, hold editable numbered
+    versions, and materialize only the active version into the runtime tables. Pipeline
+    dropdowns read the active version only.
+11. **Structured files live in the relational schema.** When a product enables
+    `relational_pgvector`, structured formats (`.sql`, `.csv`, `.xlsx`/`.xls`, `.parquet`,
+    `.json`, `.xml`) load as tables beside `chunks` with metadata in `_structured_tables`.
+    Structured RAG generates one read-only query against those tables; `.sql` files are trusted
+    ingestion input executed in the product schema.
 
 ## Relationship to other documentation
 

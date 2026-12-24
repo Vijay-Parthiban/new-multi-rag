@@ -126,10 +126,21 @@ So a failed `fix` guard does not block; a missing settings entry takes `noop` an
 `noop` and `exception` are indistinguishable to the caller; and a repair's value is read from
 the service's `text` / `chunks`, not from `validation_passed`.
 
-## 7. Config rows
+## 7. Config rows and guard libraries
 
-`guardrails_configs`: `id` UUID PK, `name`, `description`, `guards` JSONB (ids in evaluation
-order), `settings` JSONB, `mode` (`input`/`output`/`both`), `is_active`, timestamps.
+Guard configs are versioned per Knowledge Product in a bare Git repository (`guard_libraries` and
+`guard_library_versions`, migration `020`). A library has numbered `v<N>` versions; each version
+holds multiple guard configs and owns a Git branch/tag with snapshot commits. Activating a version
+replaces that Knowledge Product's `guardrails_configs` rows with the version snapshot; edits to an
+active version materialize immediately and edits to an inactive version wait for activation. One
+library exists per Knowledge Product and one version is active. `GET /guardrails/configs` with
+`knowledge_product_id` returns only the active version's configs (or legacy global configs when no
+library exists); the Pipeline Guard Config dropdown uses this filter. A Knowledge Product can
+import global configs when its library is created; imported configs keep their UUIDs.
+
+`guardrails_configs` (materialized): `id` UUID PK, `name`, `slug`, `description`, `guards` JSONB
+(ids in evaluation order), `settings` JSONB, `mode` (`input`/`output`/`both`), `is_active`,
+`knowledge_product_id` nullable (null = legacy global), timestamps.
 `settings` is keyed by guard id with an explicit action, e.g.
 `{"ban_list": {"banned_words": ["confidential"], "on_fail": "noop"},
 "pii_retrieval": {"pii_entities": ["PHONE_NUMBER"], "on_fail": "fix"}}`.
@@ -141,14 +152,22 @@ rejection becomes 422. `pii_check` is renamed to `detect_pii` through `LEGACY_GU
 The Guard Config page exposes one **Judge model** dropdown for the whole config: choosing a model
 writes that value into `settings[guard].model` for every selected guard whose catalog entry has a
 `model` parameter; leaving it empty leaves each guard on the service default. There is no
-config-level judge column. **Duplicate** is a frontend action that opens a prefilled create form;
-the API receives a normal `POST /configs`. `guardrails_configs.settings` therefore remains a single
+config-level judge column. The API receives a normal `POST /configs` from the library editor.
+`guardrails_configs.settings` therefore remains a single
 per-guard map used by both the chat route and guard evaluation.
 
 Routes (`routes/guardrails.py`, prefix `/guardrails`): `GET /guards`, `GET /on-fail-options`,
-`POST /configs`, `GET /configs`, `GET /configs/{id}`, `PUT /configs/{id}`,
-`DELETE /configs/{id}`, `GET /traces`, `GET /stats`. The catalog is cached for 60 s; a service
-restart serves the stale copy rather than break the page.
+`POST /configs`, `GET /configs` (accepts `knowledge_product_id` and `active_only`),
+`GET /configs/{id}`, `PUT /configs/{id}`, `DELETE /configs/{id}`, `GET /traces`, `GET /stats`.
+The catalog is cached for 60 s; a service restart serves the stale copy rather than break the page.
+
+Guard library routes (`routes/guard_libraries.py`, prefix `/api/guard-libraries`): `GET/POST ""`,
+`GET /{library_id}`, `POST /{library_id}/versions`,
+`GET /{library_id}/versions/{version_id}`, `POST .../activate`,
+`GET .../diff?against=`, and `POST/PUT/DELETE .../configs[/{config_id}]`. Config mutations require
+`message` and `expected_head`; stale heads return `409 HEAD_MOVED`. Diff compares version snapshots.
+The Git store is shared with prompt libraries (`PROMPT_GIT_ROOT`). Pipeline activation changes the
+materialized config UUIDs only when configs are added/removed; existing configs keep UUIDs.
 
 ## 8. Traces
 
@@ -269,3 +288,7 @@ The rail matrix reports each rail alone in the by-category table; a repair rail 
       sequential runs (service, then pipeline); only `service` and `pipeline` are stored modes.
 - [ ] A config's shared judge dropdown writes `settings[guard].model` for model-taking guards; an
       empty choice falls back to the service `GUARDRAIL_LLM_MODEL`.
+- [ ] Guard libraries are Git-backed per Knowledge Product, activation materializes the active
+      version, and the Pipeline dropdown reads only that active version.
+- [ ] `GET /guardrails/configs?knowledge_product_id=` filters to active-version configs (legacy
+      globals only when no library exists).

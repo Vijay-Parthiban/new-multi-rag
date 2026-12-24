@@ -45,7 +45,7 @@ grounded chat answers, and proves the quality of both halves. Two projects split
 |---|---|
 | LiteLLM is the only model gateway; the proxy's model list is the authority | Model names in code are proxy names; an EOL model fails loudly in chat (410/400). Offline evaluation resolves judge/rerank roles against `GET /v1/model/info` and stores the replacement name on the run |
 | The embedding model is fixed per collection dimension (2048 today) | A 4096-dimension model needs a rebuilt collection. Code defaults and `.env.example` use `nvidia-embed-nemo3.5-1B-multimodal`; a local `.env` can still override with a retired alias |
-| Live defaults are `cc-deepseek-v4-flash` (chat/judge) and `nvidia-nemotron-3.5-rerank-8b` (rerank) | Older aliases such as `nvidia-rerank` and `nvidia-embed-textonly` are retired; a pipeline must name a live model or disable rerank |
+| Live defaults are `og-hy4-flash` (chat/judge in the current code and local `.env`) and `nvidia-nemotron-3.5-rerank-8b` (rerank) | Older aliases such as `nvidia-rerank` and `nvidia-embed-textonly` are retired; a pipeline must name a live model or disable rerank |
 | The corpus and datasets share one MinIO deployment | Dataset files go to `dataset-fabric`, never to a source bucket |
 | Windows is a supported dev host | RQ workers need `SimpleWorker`; `npx vite` must be run through `node` |
 | Single Postgres pair, single Redis, single Qdrant | No multi-tenant row-level isolation beyond per-product names |
@@ -89,6 +89,9 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
 - ING-7 Detect changes by ETag and size; purge changed or deleted files from every destination.
 - ING-8 Apply a profile to a product, purging destinations when chunking, modality or models change.
 - ING-9 Expose a read-only inspector per destination.
+- ING-10 Load structured files (`.sql`, `.csv`, `.xlsx`/`.xls`, `.parquet`, `.json`, `.xml`) into
+  the product's relational schema as queryable tables beside `chunks`, and purge their tables
+  when the source file changes or is removed.
 
 ### Retrieval and chat
 
@@ -98,6 +101,8 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
 - RET-4 Answer with a prompt template, streaming, with citations; support vision chunks.
 - RET-5 Keep session memory when the product has a Redis destination; rewrite follow-ups.
 - RET-6 Expose OpenAI-compatible chat completions.
+- RET-7 Support `adaptive` routing (direct answer, single-step, iterative) and `structured`
+  text-to-SQL over the product's relational tables with a read-only generated query.
 
 ### Guardrails
 
@@ -105,17 +110,22 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
 - GRD-2 Run input, retrieval and output rails on every turn; record a trace per phase.
 - GRD-3 Evaluate a config against a golden dataset in service mode (/validate) or pipeline mode
   (the real assistant chat route); the page's Both choice issues two sequential runs.
+- GRD-4 Maintain guard configs in a Git-backed library per Knowledge Product with editable
+  versions; only the active version is materialized for chat and shown in the Pipeline dropdown.
 
 ### Datasets and evaluation
 
 - EVL-1 Import datasets (CSV/JSON/JSONL), generate them (synthetic, validator), or use the golden set
-  and preview what the rows can score before a run starts.
+  and preview what the rows can score before a run starts; maintain one Core profile and
+  pipeline-linked strategy profiles per Knowledge Product.
 - EVL-2 Score retrieval, rerank, judge-free context metrics against gold passages, LLM-judge
   generation metrics, custom checks and latency per row; aggregate with coverage, standard error and
   a 95% interval.
 - EVL-3 Report undefined metrics as absent with a reason, including judge failures; never zero.
 - EVL-4 Replay multi-turn rows and score the final answer.
 - EVL-5 Verify each guardrail rail independently, per config, in service and pipeline modes.
+- EVL-6 Sample the pipeline's Core profile and linked strategy profile together in one paired run,
+  recording each row's `benchmark_scope` (`core` / `strategy`).
 
 ### Operations
 
@@ -141,14 +151,18 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
 | Destination | One of the four store types a profile enables |
 | Golden dataset | A set of questions with reference answers, expected sources and optional gold passages |
 | Reference contexts | The row's gold passages (`golden_dataset_items.reference_contexts`) scored by the judge-free `nonllm_context_*` pair |
+| Core / strategy profile | A shared benchmark for a Knowledge Product, or a profile linked to one of its pipelines |
+| Prompt / guard library | A per-Knowledge-Product Git repository whose numbered versions hold templates or guard configs and whose active version is materialized at runtime |
+| Structured RAG | Schema-guided, read-only SQL over tables loaded from structured source files |
 | Rail | One guardrail check in a phase |
 | Run | One evaluation execution with stored config, rows and aggregate |
 
 ## Recreate checklist
 
 - [ ] Both services and their ports exist and answer `/health`.
-- [ ] A source sync reaches all four destination types.
-- [ ] A chat turn returns a grounded answer with sources.
+- [ ] A source sync reaches all four destination types, and structured files become tables with `_structured_tables` metadata.
+- [ ] A chat turn returns a grounded answer with sources; the strategy set covers vector, lexical, hybrid, self-reflective, corrective, adaptive, image-vision and structured.
+- [ ] Guard and prompt libraries activate a version and materialize the active rows; Pipeline dropdowns read only the active versions.
 - [ ] An offline run reports per-stage metrics with coverage.
 - [ ] A dataset with `reference_contexts` scores `nonllm_context_recall` / `nonllm_context_precision`, and the coverage preview names every unscoreable family before a run.
 - [ ] A guard evaluation run executes in service and pipeline modes.

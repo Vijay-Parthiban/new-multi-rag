@@ -46,6 +46,9 @@ class KpStores(BaseModel):
     opensearch_index: str | None = None
     pg_schema: str | None = None
     pg_table: str | None = None
+    knowledge_product_id: str | None = None
+    cache_prefix: str | None = None
+    cache_ttl_s: int | None = None
 
 
 class KpStrategy(StrEnum):
@@ -68,6 +71,7 @@ class KpStrategy(StrEnum):
     SELF_RAG = "self_rag"
     CORRECTIVE = "corrective"
     ADAPTIVE = "adaptive"
+    STRUCTURED = "structured"
     # Reads a text-with-images product: its vectors came from rendered pages, a
     # text question embedded with the multimodal model finds them, and a vision
     # model reads the pages the search returned.

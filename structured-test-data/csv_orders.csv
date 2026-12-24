@@ -1,0 +1,9 @@
+order_id,customer_id,product,quantity,revenue_usd,order_date
+1001,1,Widget A,2,199.98,2026-01-12
+1002,2,Widget B,1,149.5,2026-01-15
+1003,1,Gadget C,3,449.97,2026-02-02
+1004,3,Widget A,5,499.95,2026-02-10
+1005,4,Gadget D,2,299.9,2026-02-18
+1006,2,Gadget C,1,149.99,2026-03-03
+1007,5,Widget B,4,598.0,2026-03-11
+1008,3,Gadget D,1,149.95,2026-03-21

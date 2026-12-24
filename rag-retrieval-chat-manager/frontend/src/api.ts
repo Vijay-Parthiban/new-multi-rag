@@ -461,6 +461,11 @@ export const RAG_STRATEGY_LABELS: Record<
     description: "Finds the page images this product indexed and answers from them with a vision model",
     kind: "retrieval",
   },
+  structured: {
+    label: "Structured RAG",
+    description: "Inspects structured tables, generates read-only SQL, and answers from the queried rows",
+    kind: "retrieval",
+  },
 };
 
 /** The heading each group of the picker carries. */
@@ -475,7 +480,7 @@ export const STRATEGY_KINDS: RAGStrategyKind[] = ["retrieval", "pattern"];
 // The destinations a retrieval mode can read. `relational_pgvector` is absent on
 // purpose: the fanout still writes it, but no strategy reads it any more, so a
 // product that enables only that one serves no strategy.
-const RETRIEVAL_DESTINATIONS = ["vector_qdrant", "lexical_opensearch"];
+const RETRIEVAL_DESTINATIONS = ["vector_qdrant", "lexical_opensearch", "relational_pgvector"];
 
 /** The enabled destination types an assistant can read. */
 export function enabledRetrievalDestinations(
@@ -506,10 +511,11 @@ export function strategiesForDestinations(
   if (enabled.has("vector_qdrant")) strategies.push("vector");
   if (enabled.has("lexical_opensearch")) strategies.push("lexical");
   if (enabled.has("vector_qdrant") && enabled.has("lexical_opensearch")) strategies.push("hybrid");
+  if (enabled.has("relational_pgvector")) strategies.push("structured");
   // The reasoning patterns wrap whichever store the product has, so any enabled
   // retrieval destination is enough. Order matches the backend's, which returns
   // the retrieval modes first and the patterns after.
-  if (enabled.size > 0) strategies.push("self_rag", "corrective", "adaptive");
+  if (enabled.has("vector_qdrant") || enabled.has("lexical_opensearch")) strategies.push("self_rag", "corrective", "adaptive");
   return strategies;
 }
 

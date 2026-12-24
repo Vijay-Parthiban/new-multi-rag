@@ -88,6 +88,20 @@ The design is a folder of Markdown files with arc42 views, ADRs and an AGENTS.md
 serve humans and coding agents: the page docs in `vijay-docs/` state what a user sees, these files
 state what to build.
 
+## 11. Structured data and configuration libraries
+
+Structured RAG keeps the queryable data in the existing relational destination: `.sql`, `.csv`,
+`.xlsx`/`.xls`, `.parquet`, `.json` and `.xml` files are loaded into tables in the product's
+Postgres schema beside `chunks`, with file/table metadata in `_structured_tables`. The retrieval
+side inspects that schema, generates one read-only `SELECT`/`WITH`, and executes it with a
+read-only connection, statement timeout and row cap. This reuses the per-product isolation model
+and avoids a separate graph or vector path for tabular data.
+
+Prompt templates and guard configurations use the same per-Knowledge-Product Git library model:
+numbered versions are editable commits, and activation materializes the active version into the
+runtime table (`prompt_templates` or `guardrails_configs`). Pipeline dropdowns query only the
+active version, so editing an inactive version cannot silently change live pipelines.
+
 ## Technology choices
 
 | Concern | Choice | Why |
@@ -102,6 +116,8 @@ state what to build.
 | Cache | RedisVL | Summary and cache records beside session memory |
 | Objects | MinIO | S3-compatible, local, one bucket per source |
 | Guardrails | NeMo Guardrails + Guardrails AI in one service | Rails at phases, validators for PII/toxicity/ban |
+| Structured ingestion/query | pandas + openpyxl + pyarrow; PostgreSQL read-only SQL | Reuse the product relational store; no separate structured index |
+| Config libraries | Dulwich bare Git repos per Knowledge Product | Versioned edits, diff, activation and audit for prompts and guard configs |
 | Evaluation | RAGAS + DeepEval + deterministic metrics + LiteLLM model catalog | Judge and judge-free metrics, the synthesizer and model-role resolution in one stack |
 | Observability | OpenTelemetry → Phoenix / Langfuse / Grafana Cloud | Full traces to Phoenix/Langfuse, a redacted trace copy, metrics and logs to Grafana Cloud; dashboards and alerts in `otel/grafana/` |
 

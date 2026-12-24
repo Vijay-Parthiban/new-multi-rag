@@ -87,6 +87,7 @@ There is **no standalone `/upload` page**. Uploads now happen from the Knowledge
   | anything else | UTF-8 fallback | one page, warning logged |
 
   There is no OCR and no image/audio/video parser; unknown binary formats index as best-effort text.
+  Structured files (`.sql`, `.csv`, `.xlsx`/`.xls`, `.parquet`, `.json`, `.xml`) are additionally loaded into real tables in the product's Postgres schema when `relational_pgvector` is enabled; the text page path above still runs for the other destinations.
 
 ## 5. Data and Configuration Touched
 

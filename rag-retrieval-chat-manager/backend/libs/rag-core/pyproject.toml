@@ -8,6 +8,7 @@ dependencies = [
     "reranker-core",
     "generation-core",
     "redis>=5.0",
+    "psycopg[binary]>=3.2",
 ]
 
 [tool.uv.sources]

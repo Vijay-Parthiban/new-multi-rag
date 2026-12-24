@@ -13,7 +13,7 @@ and online chat metrics. Page usage is in
 | `runner.py`, `retrieval_metrics.py`, `rerank_metrics.py`, `source_match.py` | Row scoring (judge + judge-free context pair), formula metrics, skip reasons |
 | `ragas_client.py`, `custom_metrics.py`, `attribution.py` | Judge metrics, non-LLM context pair, triad, dataset checks, diagnosis |
 | `coverage.py`, `model_catalog.py` | Pre-run coverage preview; LiteLLM `/v1/model/info` role resolution + fallbacks |
-| `synthesis.py`, `synthesis_constants.py` | DeepEval synthesizer and evolution names |
+| `synthesis.py`, `synthesis_constants.py`, `synthesis_strategy.py` | DeepEval synthesizer, evolution names and Core/strategy-aware presets |
 | `apps/eval-worker/src/eval_worker/tasks.py` | `run_evaluation`, `run_synthesis`, `compute_chat_metrics` |
 
 RQ queue `eval` on Redis; the API enqueues, the worker executes. DB access is sync `psycopg`.
@@ -104,11 +104,15 @@ rows replay user turns only; assistant turns are targets in `metadata.expected_t
 | Dataset Validator | `POST /api/dataset-validator/profiles/{id}/rows` | Rows from stored chat turns, trace-enriched with `reference_contexts` and page-aware `expected_sources` |
 | Bundled goldens | `golden/dataset.json` | Seed for local verification |
 
-**Profiles and versions.** `synthetic_dataset_profiles` (`source`, `knowledge_product_id`,
-`qdrant_collection`, `fabric_profile_id`, `pipeline_slug`) and `synthetic_dataset_versions`
+**Profiles and versions.** `synthetic_dataset_profiles` (`source`, `profile_type`
+`core`/`strategy`, `knowledge_product_id`, `qdrant_collection`, `fabric_profile_id`,
+`pipeline_slug`, `pipeline_name`, `pipeline_strategy`) and `synthetic_dataset_versions`
 (`version_no`, `status`, `config`, `progress`, `is_active`, `row_count_single`,
 `row_count_multi`); `golden_datasets.version_id` links a dataset to its version. One version
-per profile is active, and both authoring pages work on it.
+per profile is active, and both authoring pages work on it. A Knowledge Product has at most one
+Core profile per author/source (`uq_synthetic_profile_core`); strategy profiles are linked to a
+same-product pipeline and snapshot its strategy. Strategy profiles prefill from
+`synthesis_strategy` presets (`structured` currently falls back to `general`).
 
 Synthetic `Regenerate` is copy-on-write: it creates a new dataset named `<profile> v<n> · <kind>
 · regen <UTC stamp>`, moves the version link to it, and sets the previous dataset's `version_id`
@@ -126,7 +130,8 @@ retrieval settings (`retrieval_mode`, `retrieve_limit`, `rerank_enabled`, `reran
 `top_k`), `generation_model`, `k_values` (`[1,3,5,10]`), store names (`collection`,
 `embedding_model`, `sparse_embedding_model`, `rag_strategy`, `opensearch_index`, `pg_schema`,
 `pg_table`), `sample_size` (1-500), `seed`, `row_concurrency` (1-16; default
-`settings.eval_row_concurrency`, **2**), `rag_mode`, `self_corrective_max_loops`, `router_enabled`
+`settings.eval_row_concurrency`, **4**), `paired_dataset_id`, `paired_dataset_name`,
+`rag_mode`, `self_corrective_max_loops`, `router_enabled`
 (false for determinism), `judge_model`, `judge_model_replaced`, `rerank_model_replaced`,
 `ragas_enabled` (pinned), `pipeline_slug`, `session_memory_prefix`, `session_memory_ttl_s`.
 
@@ -138,7 +143,7 @@ The run route rejects `rag_strategy == "image_vision"` with 422 `STRATEGY_NOT_EV
 resolves the pipeline's retrieval/embedding settings and session-memory namespace, and resolves
 the judge and rerank roles through `eval_core.model_catalog.resolve_model` against LiteLLM
 `GET /v1/model/info` (cached 300 s): a requested alias the proxy does not serve is replaced by a
-live fallback (`cc-deepseek-v4-flash` for judge, `nvidia-nemotron-3.5-rerank-8b` for rerank) and
+live fallback (`og-hy4-flash` for judge, `nvidia-nemotron-3.5-rerank-8b` for rerank) and
 the replaced name is stored (`judge_model_replaced`, `rerank_model_replaced`). It also pins
 `settings.ragas_enabled` into the run config, creates the `queued` run and enqueues
 `eval_worker.tasks.run_evaluation`. `GET /evaluate/runs/{id}` returns status, progress,
@@ -157,7 +162,10 @@ left in the mean beside its `skipped` entry. Judge scoring uses the standalone
 `effective_query` when a session turn was rewritten. Each row is saved as it finishes and an OTel
 synthetic trace is emitted (traces to Phoenix/Langfuse, a redacted trace copy and metrics/logs to
 Grafana Cloud). Rows are independent and run through `ThreadPoolExecutor` at
-`config.row_concurrency or settings.eval_row_concurrency` (`2` by default; `1` = sequential).
+`config.row_concurrency or settings.eval_row_concurrency` (`4` by default; `1` = sequential).
+A paired run adds a second same-kind dataset's items, each with `benchmark_scope` `core` or
+`strategy`; the page can filter and compare the two profile scopes. `structured` is evaluable
+through the normal pipeline path; `image_vision` remains rejected.
 Each row's asyncio event loop gets its own `AsyncOpenAI` judge client and closes it when the
 loop ends, so concurrent worker threads do not share one httpx pool across loops. The run
 completes with `aggregate_run_metrics`, or fails with the error text.
@@ -339,7 +347,7 @@ in `raw_ragas`. Read paths: `GET /chat/messages/{id}/metrics`, `GET /chat/stats?
 - A multi-turn run needs an enabled Redis destination on the Knowledge Product; without one it runs stateless.
 - Synthetic rows do not emit `question_type` or `category` in `_base_metadata`, so the per-category aggregate is empty unless `additional_metadata` supplies a label.
 - Uploaded re-upload of the same kind inside a version deletes the previous dataset and its runs; synthetic Regenerate is copy-on-write, but uploaded history requires creating a new version.
-- `eval_row_concurrency` defaults to 2; the judge client is scoped to each row's event loop, so two rows no longer share one httpx pool across loops. Lower it to 1 for a proxy that cannot hold concurrent judge prompts.
+- `eval_row_concurrency` defaults to 4; the judge client is scoped to each row's event loop, so rows do not share one httpx pool across loops. Lower it to 1 for a proxy that cannot hold concurrent judge prompts.
 
 ## Recreate checklist
 

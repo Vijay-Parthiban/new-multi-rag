@@ -1,6 +1,6 @@
 # 04 — Runtime Scenarios
 
-Purpose: trace the six flows that move the system, step by step, with the function and table each
+Purpose: trace the main flows that move the system, step by step, with the function and table each
 step touches.
 
 ## 1. Source sync → parse → chunk → embed → fanout
@@ -44,6 +44,15 @@ MinIO source-<name>-<id8>              sources, source_connectors
 | 11 | Fan out concurrently | `_fanout_to_destination` → `_sync_fanout_to_destination` → `_WRITERS[dest_type]` | `knowledge_product_destinations.config` |
 | 12 | Record per-store results and close the tick | `row.destinations_synced`, `row.status`, `publish("destination_done"/"file_failed")`; `product.status = idle`, `publish("tick_done")` | `knowledge_product_files`, `knowledge_product_destinations`, `knowledge_products` |
 | 13 | Delete objects that left the bucket | delete sweep in `execute_universal_fanout_sync` → `_PURGERS` | `knowledge_product_files` row deleted |
+
+For a structured file (`.sql`, `.csv`, `.xlsx`/`.xls`, `.parquet`, `.json`, `.xml`) and an enabled
+`relational_pgvector` destination, the same file loop calls
+`structured_loader.load_structured_file` after page extraction and before chunking. It creates tables in the product
+schema beside `chunks`, records `(table_name, file_key, source_id, format, row_count)` in
+`<schema>._structured_tables`, and returns the table names. The file still goes through the normal
+page/chunk/embedding fanout so lexical/vector destinations can index its text. A changed or deleted
+structured file invokes `purge_structured_file` from `_purge_postgres`, dropping its old tables and
+metadata rows before the next load.
 
 The legacy Pipeline path (`sync_pipeline`, `run_pipeline_job`, `FileIndexer.index_file`) writes one
 Qdrant collection named by `pipelines.qdrant_collection` and records hashes in `indexed_files`. It
@@ -92,6 +101,13 @@ memory.append(user, assistant)
 | 13 | Queue metrics and remember | `queue.enqueue("eval_worker.tasks.compute_chat_metrics", message_id)`; `SessionMemory.append` | Redis queue `eval`, Redis list TTL 86400 s |
 | 14 | Online metrics and collected turn | `compute_chat_metrics` → `compute_chat_pipeline_metrics`, `emit_otel_synthetic_trace`; collector `POST /otlp/v1/traces` → `ConversationTurnRepository.insert_turns` | `chat_message_metrics`, `conversation_turns` |
 
+Strategy branches differ before generation: `adaptive` classifies complexity and may answer directly
+or run iterative retrieval; `structured` inspects the product schema, generates one read-only
+`SELECT`/`WITH`, executes it with a read-only connection / 8 s timeout / 100-row cap, and replaces
+the retrieved chunks with the result rows before calling the normal prompt builder. `self_rag` and
+`corrective` grade passages between retrieval and generation; `image_vision` sends page images to
+the vision generator.
+
 A blocked turn skips generation and stores no memory. `chat_stream` runs the same pipeline through
 `RAGPipeline.stream_chat` and yields tokens; it persists once at the end.
 
@@ -108,15 +124,17 @@ Trigger: `POST /evaluate/runs` with `dataset_id` and `EvalRunConfig`.
 ```
 GET /evaluate/datasets/{id}/coverage → preview_coverage(rows)   before a run
 POST /evaluate/runs → create_eval_run
-  │ validate strategy; resolve defaults, pipeline embedding models + session memory
+  │ validate strategy (image_vision is rejected); resolve defaults,
+  │   pipeline embedding models + session memory; resolve paired Core/strategy datasets
   │ resolve judge/rerank via eval_core.model_catalog (LiteLLM /v1/model/info;
   │   fallback model + replaced alias recorded on the run)
   │ EvaluationRepository.create_run(config)      evaluation_runs (queued)
   │ queue.enqueue("eval_worker.tasks.run_evaluation", run_id)
   ▼
 run_evaluation
-  ├─ mark_run_running; list_dataset_items(_sample by sample_size/seed)
-  └─ per row (ThreadPool, row_concurrency default settings.eval_row_concurrency = 1):
+  ├─ mark_run_running; list_dataset_items(_sample by sample_size/seed; paired rows carry
+  │   benchmark_scope core/strategy)
+  └─ per row (ThreadPool, row_concurrency default settings.eval_row_concurrency = 4):
        create_run_item                           evaluation_run_items
        GoldenItemEvaluator.evaluate_item
          ├─ RAGPipeline.chat (retrieval strategy + models; not prompt template/guardrails)
@@ -281,4 +299,7 @@ workers may hold one version.
 - [ ] Guard evaluation supports service and pipeline modes (page Both = two sequential runs) and stores per-row mode and phase.
 - [ ] An uploaded dataset is a `golden_datasets` row plus items (including `reference_contexts`), addressed by `version_id`.
 - [ ] Synthetic generation reads the product's Qdrant collection, writes page-aware expected sources and reference contexts, and regenerates copy-on-write.
+- [ ] Structured ingestion loads supported formats into the product schema with `_structured_tables`; Structured RAG executes one read-only query and answers from its rows; purge removes tables.
+- [ ] Editing a guard-library version commits to its Git branch; activating a version materializes `guardrails_configs`, and Pipeline drops read only the active version.
+- [ ] Adaptive routing selects direct, single-step or multi-step retrieval and structured RAG uses schema-guided read-only SQL.
 - [ ] Every long flow writes a queued row, enqueues, and returns; no request blocks on a run.

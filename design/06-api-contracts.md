@@ -16,6 +16,8 @@ Two FastAPI applications expose HTTP. The ingestion app (`rag-ingestion-manager/
 
 The apps do not share an error envelope: ingestion returns `AppError` as `{"error":{"code","message","details"}}` (`apps/api/exceptions.py`), while retrieval returns `{"detail":...}` with a string or a coded object. A status code alone is not a contract; clients branch on the code strings above.
 
+Retrieval-to-ingestion HTTP goes through `rag_shared.ingestion_client.IngestionClient` (pooled sync/async `httpx` clients, `X-API-Key` header, 15 s default timeout, 5 s metadata cache, and Pydantic validation against `shared_contracts.knowledge.KnowledgeProductRead` / `shared_contracts.pipelines.PipelineRuntimeRead`). Invalid upstream payloads fail as `IngestionContractError`; callers map them to `502`/`503` or their endpoint's coded error instead of passing unvalidated dicts through. Store field contracts and the sync-version key live in `shared_contracts.storage`.
+
 ## 2. Ingestion — `/api/sources`
 Purpose: create and manage storage sources, their connector rows and their MinIO objects. Callers: `SourcesPage.tsx`, `SourceDetailPage.tsx`, `BrowsePage.tsx`, `FileBrowser.tsx`, both dashboards.
 
@@ -117,7 +119,7 @@ Purpose: pipeline records; an assistant-capable record carries a slug. Caller: `
 | `POST`/`GET` | `/{id}/run`, `/{id}/runs`, `/{id}/sync`, `/{id}/sync-status` | 202/200/202/200 | Start, list, trigger, report sync |
 | `POST` | `/api/pipelines/query` | 200 | `RAGQueryRequest` → `RAGChunkItem[]`; `500` on vector failure |
 
-`PipelineCreateRequest` fields relevant to assistants: `name` (1–128), `description` (8–512), `rag_strategy`, `embedding_model`, `knowledge_product_id`, `slug`, `chat_model`, `prompt_template_id`, `guardrails_config_id`, `retrieve_limit` 1–50, `rerank_enabled`, `rerank_top_k` 1–50, `rerank_model`, `model_settings` (`temperature`, `top_p`, `top_k`, `max_tokens`). A slug is derived from the name when omitted and made unique.
+`PipelineCreateRequest` fields relevant to assistants: `name` (1–128), `description` (8–512), `rag_strategy`, `embedding_model`, `knowledge_product_id`, `slug`, `chat_model`, `prompt_template_id`, `guardrails_config_id`, `retrieve_limit` 1–50, `rerank_enabled`, `rerank_top_k` 1–50, `rerank_model`, `model_settings` (`temperature`, `top_p`, `top_k`, `max_tokens`), `strategy_config` (JSONB per-strategy settings for adaptive / self-reflective modes). A slug is derived from the name when omitted and made unique. Assistant strategies are `vector`, `lexical`, `hybrid`, `self_rag`, `corrective`, `adaptive`, `image_vision` and `structured`; `structured` requires `relational_pgvector`, `image_vision` requires `vector_qdrant`, and reasoning/adaptive patterns require Qdrant or OpenSearch.
 
 ## 7. Retrieval — health, search and the legacy pipeline surface
 | Method | Path | Status | Shape |
@@ -180,6 +182,20 @@ Prefix `/api/prompt-libraries` (`prompt_libraries.py`). Caller: `PromptsPage.tsx
 
 Each Knowledge Product has one bare Git repo (`PROMPT_GIT_ROOT`, default `backend/data/prompt-repos`). Each version has its own Git branch `version-v<N>` and tag `v<N>`; adding/editing/deleting templates appends commits to the selected version and moves its tag. Activating a version materializes that snapshot into `prompt_templates`; Pipeline Create/Edit calls `/prompt-templates?knowledge_product_id=...` so only the active version's templates appear. The assistant rejects a template scoped to another Knowledge Product (`422 PROMPT_TEMPLATE_KP_MISMATCH`); legacy global templates remain usable. Chat traces record prompt template/version/commit. The `/prompts` routes write override files nothing reads; the live surface is `/api/prompt-libraries` plus read-only `/prompt-templates`.
 
+Guard libraries use the same Git store and versioning model (`guard_libraries`, `guard_library_versions`, migration 020). Prefix `/api/guard-libraries` (`guard_libraries.py`); caller: `GuardrailsConfigPage.tsx` and Pipelines via `GET /guardrails/configs?knowledge_product_id=...`.
+
+| Method | Path | Status | Shape |
+|---|---|---|---|
+| `GET`/`POST` | `/api/guard-libraries` | 200 / 201 | list `GuardLibrary[]` / `{knowledge_product_id, import_config_ids[]}` → `GuardLibraryDetail`; `409 GUARD_LIBRARY_EXISTS` |
+| `GET` | `/api/guard-libraries/{id}` | 200 | `GuardLibraryDetail {library, versions, head_version_id}` |
+| `GET` | `/api/guard-libraries/{id}/versions/{version_id}` | 200 | `{version, configs[]}` from the Git snapshot |
+| `POST` | `/api/guard-libraries/{id}/versions` | 201 | `{base_version_id?, message}` → new inactive version copied from base |
+| `POST` | `/api/guard-libraries/{id}/versions/{version_id}/activate` | 200 | moves active pointer and materializes configs into `guardrails_configs` |
+| `GET` | `/api/guard-libraries/{id}/versions/{version_id}/diff?against=` | 200 | changed configs with unified diff |
+| `POST`/`PUT`/`DELETE` | `/api/guard-libraries/{id}/versions/{version_id}/configs[/{config_id}]` | 201/200/200 | edit one config under the selected version; requires `message`, `expected_head`; `409 HEAD_MOVED` / `GUARD_CONFIG_NAME_TAKEN` / `NO_CHANGES` |
+
+`GET /guardrails/configs?knowledge_product_id=...` returns only that Knowledge Product's active guard-library version configs (empty when no version is active); a Knowledge Product with no library falls back to global legacy configs (`knowledge_product_id IS NULL`).
+
 ## 11. Retrieval — evaluation
 Prefix `/evaluate` (`evaluate.py`). Caller: `GoldenEvaluationsPage.tsx`, `EvalRunDetailPage.tsx`, Chat metrics panel.
 
@@ -197,7 +213,7 @@ Prefix `/evaluate` (`evaluate.py`). Caller: `GoldenEvaluationsPage.tsx`, `EvalRu
 | `GET` | `/evaluate/stats`, `/evaluate/pipeline-defaults` | 200 | Recent run aggregates; deployment retrieval defaults |
 | `POST` | `/evaluate/runs` | 200 | `{dataset_id, config}` → `{run_id,status:"queued"}` |
 
-`POST /evaluate/runs` rejects `rag_strategy=image_vision` with `422 STRATEGY_NOT_EVALUABLE`; `404` for an unknown dataset. Before storing the run it resolves the judge and reranker through LiteLLM `GET /v1/model/info` (fallback + replaced alias stored in `config`), resolves pipeline embedding models and session memory when `pipeline_slug` is given, and pins `ragas_enabled`. A duplicate dataset import with `replace=false` is `409`.
+`POST /evaluate/runs` rejects `rag_strategy=image_vision` with `422 STRATEGY_NOT_EVALUABLE`; `404` for an unknown dataset. Before storing the run it resolves the judge and reranker through LiteLLM `GET /v1/model/info` (fallback + replaced alias stored in `config`), resolves pipeline embedding models and session memory when `pipeline_slug` is given, and pins `ragas_enabled`. `config.paired_dataset_id` optionally names a same-kind strategy-profile dataset to sample and score in the same run; each item records `benchmark_scope` (`core`/`strategy`). `row_concurrency` is 1–16 and defaults to `settings.eval_row_concurrency` (4). A duplicate dataset import with `replace=false` is `409`.
 
 ## 12. Retrieval — dataset fabric and validators
 | Group | Paths | Status | Key errors |
@@ -215,7 +231,7 @@ Prefix `/evaluate` (`evaluate.py`). Caller: `GoldenEvaluationsPage.tsx`, `EvalRu
 | `GET` | `/guardrails/guards` | 200 | Proxied catalog; `503` when unreachable and uncached |
 | `GET` | `/guardrails/on-fail-options` | 200 | `noop`, `exception`, `fix` |
 | `POST` | `/guardrails/configs` | 201 | `{name,description,guards[],mode,settings{}}` |
-| `GET` | `/guardrails/configs?active_only=` | 200 | `{count,items[]}` |
+| `GET` | `/guardrails/configs?active_only=&knowledge_product_id=` | 200 | `{count,items[]}`; with `knowledge_product_id`, filters to the active guard-library version (or legacy globals when no library) |
 | `GET`/`PUT`/`DELETE` | `/guardrails/configs/{id}` | 200/200/204 | `404`, `422` bad mode/guard |
 | `GET` | `/guardrails/traces`, `/stats` | 200 | `{total,limit,offset,items[]}`; aggregate counters and `per_guard` |
 
@@ -262,7 +278,7 @@ The OpenAI route translates these frames into `chat.completion.chunk` objects an
 
 ## Recreate checklist
 - [ ] Mount ingestion routers at `/api/sources`, `/api/directories`, `/api/files`, `/api/uploads`, `/api/ingestion-profiles`, `/api/knowledge-products`, `/api/pipelines`; add `GET /health`.
-- [ ] Mount retrieval routers at `/health`, `/search`, `/scrapes/query`, `/retrieve`, `/rerank`, `/generate`, `/chat*`, `/api/assistants/*`, `/v1/assistants/*/chat/completions`, `/evaluate/*`, `/api/dataset-profiles`, `/api/dataset-validator`, `/api/uploaded-datasets`, `/api/synthetic-datasets`, `/prompt-templates`, `/prompts`, `/guardrails/*`, `/guardrails-evaluate/*`, `/otlp/v1/traces`.
+- [ ] Mount retrieval routers at `/health`, `/search`, `/scrapes/query`, `/retrieve`, `/rerank`, `/generate`, `/chat*`, `/api/assistants/*`, `/v1/assistants/*/chat/completions`, `/evaluate/*`, `/api/dataset-profiles`, `/api/dataset-validator`, `/api/uploaded-datasets`, `/api/synthetic-datasets`, `/api/prompt-libraries`, `/prompt-templates`, `/prompts`, `/api/guard-libraries`, `/guardrails/*`, `/guardrails-evaluate/*`, `/otlp/v1/traces`.
 - [ ] Serve `GET /evaluate/datasets/{id}/coverage` from `eval_core.coverage.preview_coverage`; return the row counts, predicted per-family status and warnings without blocking a run.
 - [ ] Apply `verify_api_key` app-wide in both services; keep `API_KEY` empty a no-op and the four public paths open.
 - [ ] Emit ingestion errors as `{"error":{code,message,details}}` and coded retrieval errors as `{"detail":{code,message}}`.

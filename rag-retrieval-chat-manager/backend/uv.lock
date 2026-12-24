@@ -3478,6 +3478,7 @@ version = "0.1.0"
 source = { editable = "libs/rag-core" }
 dependencies = [
     { name = "generation-core" },
+    { name = "psycopg", extra = ["binary"] },
     { name = "rag-shared" },
     { name = "redis" },
     { name = "reranker-core" },
@@ -3487,6 +3488,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "generation-core", editable = "libs/generation-core" },
+    { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "rag-shared", editable = "libs/shared" },
     { name = "redis", specifier = ">=5.0" },
     { name = "reranker-core", editable = "libs/reranker-core" },

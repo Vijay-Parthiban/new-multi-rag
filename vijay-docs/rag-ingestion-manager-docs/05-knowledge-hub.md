@@ -108,3 +108,4 @@ The page polls `GET /{id}` and `GET /{id}/files` every 5 s; the store inspector 
 - pgvector's HNSW index is skipped above 2000 dimensions; the 2048-dimension default therefore searches exactly.
 - The event stream is in-process and replays at most the last 200 events per product; a restart clears it.
 - Destination inspection reads one store on open and on tab change; the 5 s page poll does not refresh it.
+- Structured files `.sql`, `.csv`, `.xlsx`/`.xls`, `.parquet`, `.json` and `.xml` become tables in the product's Postgres schema; `.sql` scripts execute as trusted input and changed/deleted files drop their old tables and metadata rows.

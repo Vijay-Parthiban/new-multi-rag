@@ -46,6 +46,10 @@ STRATEGY_LABELS: dict[str, tuple[str, str]] = {
         "Image Vision RAG",
         "Finds the page images this product indexed and answers from them with a vision model",
     ),
+    KpStrategy.STRUCTURED: (
+        "Structured RAG",
+        "Inspects structured tables, generates read-only SQL, and answers from the queried rows",
+    ),
 }
 
 # Which of the two kinds a strategy belongs to, for the grouped picker.
@@ -54,6 +58,7 @@ RETRIEVAL_STRATEGIES: tuple[str, ...] = (
     KpStrategy.LEXICAL,
     KpStrategy.HYBRID,
     KpStrategy.IMAGE_VISION,
+    KpStrategy.STRUCTURED,
 )
 
 # A single-store strategy reads exactly this destination.
@@ -61,6 +66,7 @@ STRATEGY_DESTINATION: dict[str, str] = {
     KpStrategy.VECTOR: KpDestination.VECTOR,
     KpStrategy.LEXICAL: KpDestination.LEXICAL,
     KpStrategy.IMAGE_VISION: KpDestination.VECTOR,
+    KpStrategy.STRUCTURED: KpDestination.RELATIONAL,
 }
 
 # cache_redisvl is not here on purpose: it caches answers, it does not hold a
@@ -144,21 +150,31 @@ def strategies_for_product(
     if KpDestination.VECTOR in enabled and KpDestination.LEXICAL in enabled:
         strategies.append(KpStrategy.HYBRID)
     # The generation patterns wrap a retrieval mode, so any store will do.
-    if enabled:
+    if KpDestination.VECTOR in enabled or KpDestination.LEXICAL in enabled:
         strategies.extend(AGENTIC_STRATEGIES)
+    if KpDestination.RELATIONAL in enabled:
+        strategies.append(KpStrategy.STRUCTURED)
     return strategies
 
 
-def stores_for_product(destinations: list[dict[str, Any]]) -> KpStores:
+def stores_for_product(
+    destinations: list[dict[str, Any]], knowledge_product_id: str | None = None
+) -> KpStores:
     """The store names the fanout wrote this product's chunks to."""
     vector = _config_for(destinations, KpDestination.VECTOR)
     lexical = _config_for(destinations, KpDestination.LEXICAL)
     relational = _config_for(destinations, KpDestination.RELATIONAL)
+    cache = _config_for(destinations, SESSION_MEMORY_DESTINATION)
+    cache_prefix = cache.get("index_prefix") or None
+    cache_ttl = cache.get("ttl_seconds")
     return KpStores(
         qdrant_collection=vector.get("collection_name"),
         opensearch_index=lexical.get("index_name"),
         pg_schema=relational.get("schema_name"),
         pg_table=relational.get("table_name") or "chunks",
+        knowledge_product_id=str(knowledge_product_id) if knowledge_product_id else None,
+        cache_prefix=str(cache_prefix) if cache_prefix else None,
+        cache_ttl_s=int(cache_ttl) if cache_ttl is not None else None,
     )
 
 
@@ -175,6 +191,8 @@ def resolve_strategy(strategy: str, stores: KpStores) -> None:
         missing.append(KpDestination.VECTOR)
     if strategy in (KpStrategy.LEXICAL, KpStrategy.HYBRID) and not stores.opensearch_index:
         missing.append(KpDestination.LEXICAL)
+    if strategy == KpStrategy.STRUCTURED and not stores.pg_schema:
+        missing.append(KpDestination.RELATIONAL)
     # A generation pattern only needs somewhere to retrieve from; the base mode is
     # then whatever this product can serve.
     if strategy in AGENTIC_STRATEGIES and not (

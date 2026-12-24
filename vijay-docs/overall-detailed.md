@@ -1,6 +1,6 @@
 # new-multi-rag — End-to-End Architecture (both projects)
 
-**Last updated:** 2026-12-15
+**Last updated:** 2026-12-23
 
 ## 1. System overview
 
@@ -25,17 +25,22 @@ backends and the Grafana provisioning assets are containers declared by the inge
    removes the bucket. Polling is live (3 s loop) or scheduled in seconds or minutes.
 2. **Parse.** `page_yielder.py` yields one page at a time: PDF (PyMuPDF, optional 150 dpi PNG),
    DOCX, CSV, JSON, Markdown/plain text. NUL bytes are stripped before any chunker sees the text.
+   Structured files (`.sql`, `.csv`, `.xlsx`/`.xls`, `.parquet`, `.json`, `.xml`) are also loaded
+   by `structured_loader.py` when the product's `relational_pgvector` destination is enabled: each
+   file becomes one or more tables in the product schema beside `chunks`, with metadata recorded in
+   `<schema>._structured_tables`.
 3. **Profile.** An Ingestion Profile carries `modality_mode` (`text` or `text_images`), one of
    eight chunk strategies and its `chunk_config`, `text_embedding_model` and
    `image_embedding_model`. Both models are now `nvidia-embed-nemo3.5-1B-multimodal`
    (2048 dimensions). The vector size is taken from the model output, never configured.
 4. **Fanout.** One sync per Knowledge Product, guarded by a Redis lock. Each file is written in
    parallel to the enabled destinations: Qdrant (dense), OpenSearch (BM25), Postgres pgvector
-   (relational chunks) and RedisVL (cache). Each product names its own stores
-   (`kp_<slug>_<id8>`), so products never share a collection or index.
+   (relational chunks plus structured tables) and RedisVL (cache). Each product names its own
+   stores (`kp_<slug>_<id8>`), so products never share a collection or index.
 5. **Change detection and purge.** ETag and size decide whether a file changed. A changed or
    deleted file is purged from every destination that holds it, keyed on `(source_id, file_key)`.
-   Deleting a product purges all of them.
+   Deleting a product purges all of them. A structured file's tables are dropped and its
+   `_structured_tables` rows are removed by the relational purger.
 6. **Apply Profile.** The product stores a fingerprint of the profile's chunking, modality and
    both embedding models. A different fingerprint purges the destinations and the next sync
    rewrites them, which is what a model change needs.
@@ -45,13 +50,17 @@ backends and the Grafana provisioning assets are containers declared by the inge
 ## 3. Retrieval and chat path
 
 1. **Resolve the assistant.** `GET /api/pipelines/by-slug/<slug>` on the ingestion API returns the
-   pipeline, its Knowledge Product and the stores it reads; the RAG API resolves the stores and
-   the embedding model per turn.
+   pipeline, its Knowledge Product and the stores it reads; the RAG API validates the payload
+   through the shared typed `IngestionClient` (pooled HTTP, 5 s metadata cache) and resolves the
+   stores and embedding model from the pipeline snapshot.
 2. **Retrieve.** The assistant's configured strategy is authoritative: `vector` reads Qdrant dense,
    `lexical` reads OpenSearch BM25, `hybrid` reads both and fuses with reciprocal rank fusion; the
-   reasoning patterns `self_rag` and `corrective` wrap whichever base mode the product serves.
-   `retrieve_limit` defaults to 20. The legacy scrape path uses dense/sparse/hybrid modes against
-   `scrape_embeddings`.
+   reasoning patterns `self_rag` and `corrective` wrap whichever base mode the product serves;
+   `adaptive` classifies complexity and chooses direct answer, single-step retrieval or iterative
+   multi-step retrieval. `structured` inspects the product schema, asks the model for one read-only
+   `SELECT`/`WITH` query (no DML/DDL; read-only connection, 8 s statement timeout, 100-row fetch),
+   executes it, and hands the rows to the normal generator. `retrieve_limit` defaults to 20. The
+   legacy scrape path uses dense/sparse/hybrid modes against `scrape_embeddings`.
 3. **Rerank.** Optional, per pipeline (`rerank_enabled`, `rerank_model`, `rerank_top_k`). The live
    default is `nvidia-nemotron-3.5-rerank-8b`; chat fails loudly on a retired alias, while offline
    evaluation resolves judge/rerank against LiteLLM `GET /v1/model/info`, falls back to live models
@@ -72,6 +81,11 @@ backends and the Grafana provisioning assets are containers declared by the inge
   `self_check_input`, `jailbreak_heuristics`, `template_scope`, `pii_retrieval`,
   `self_check_output`, `self_check_facts` (NeMo rails). LLM-backed rails take a `model` setting;
   the Guard Config page writes one shared judge.
+- A Knowledge Product's guard configs are versioned in a bare Git library
+  (`guard_libraries`/`guard_library_versions`, migration 020): each version is an editable
+  snapshot of multiple configs, and activating a version materializes its configs into
+  `guardrails_configs`. The Pipeline Guard Config dropdown reads only the active version for
+  the selected Knowledge Product.
 - A config has a guard list, a mode (`input`/`output`/`both`) and per-guard settings including
   `on_fail`. `fix` repairs the text and the turn continues; `noop` and `exception` stop it.
 - Every checked phase writes a `guardrails_traces` row: query, response, blocked flag, blocking
@@ -86,8 +100,10 @@ backends and the Grafana provisioning assets are containers declared by the inge
 faithfulness, answer relevancy and context precision/recall plus chat latency; results land on the
 message trace and the monitoring page.
 
-**Offline.** A run selects a dataset and a pipeline, replays each row through `RAGPipeline.chat`
-(or the service defaults), and stores per-row and aggregate scores.
+**Offline.** A run selects a pipeline and its Core profile plus the pipeline-linked strategy
+profile (when both are present), replays each sampled row through `RAGPipeline.chat` (or the
+service defaults), and stores per-row and aggregate scores with `benchmark_scope: core` or
+`strategy`.
 
 - Dataset sources: uploaded (CSV/JSON/JSONL), generated (synthetic or dataset-validator), and the
   bundled golden files.
@@ -111,6 +127,8 @@ message trace and the monitoring page.
 - Multi-turn rows replay every user turn and score the last answer. Offline runs use the
   pipeline's retrieval strategy, stores, models and session memory, but not its prompt template or
   guardrails config (those are scored live or by Guard Evaluation).
+- `eval_row_concurrency` defaults to 4; each row gets its own judge client/event loop, and rows
+  are scored concurrently by the eval worker.
 
 **Guard evaluation** has its own runs and datasets: `service` mode calls `/validate` per row;
 `pipeline` mode posts each row through `/api/assistants/<slug>/chat` and reads the traces. The
@@ -127,8 +145,8 @@ called out separately. The page's `Both` choice creates two sequential runs (`se
 | Qdrant | Dense vectors per product | `kp_<slug>_<id8>` |
 | OpenSearch | BM25 index per product | `kp_<slug>_<id8>` |
 | Postgres (ingestion) | Sources, files, profiles, products, destinations, pipelines | — |
-| Postgres (rag) | Chat sessions, messages, traces, datasets, eval runs, guardrails configs/traces/eval runs | — |
-| Redis | Session memory, the `eval` queue, sync locks | — |
+| Postgres (rag) | Chat sessions, messages, traces, datasets, eval runs, prompt and guard libraries, guardrails configs/traces/eval runs | — |
+| Redis | Session memory, the `eval` queue, sync locks, sync-version keys, retrieval result cache (`{prefix}:ragcache:v1:...`) | — |
 
 ## 7. Runtime
 
@@ -138,7 +156,7 @@ called out separately. The page's `Both` choice creates two sequential runs (`se
 - On Windows the RQ workers must use `--worker-class rq.worker.SimpleWorker`.
 - Exactly one `eval` worker: several workers with different code versions produce inconsistent
   evaluation numbers. Drain its stdout to a file/supervisor (a stalled pipe can block a run), set
-  `eval_row_concurrency` (default 1) only after the proxy is shown to hold concurrent judge prompts,
+  `eval_row_concurrency` (default 4) only after the proxy is shown to hold concurrent judge prompts,
   and restart it after a change to `eval_core`.
 - `uv sync --all-packages` is required in the retrieval backend; the root project has no
   dependencies of its own.
@@ -146,7 +164,7 @@ called out separately. The page's `Both` choice creates two sequential runs (`se
   `init_logs()`; collector credentials live in gitignored `otel/.env`; Grafana dashboards/alerts
   are applied from `otel/grafana/apply.py` (service-account token + Prometheus/Mimir datasource).
 
-## 8. Known constraints (2026-12-15)
+## 8. Known constraints (2026-12-23)
 
 - The corpus collections are 2048-dimensional; only a 2048-dimension embedding model can write to
   them without a rebuild.
@@ -159,13 +177,14 @@ called out separately. The page's `Both` choice creates two sequential runs (`se
   rails fail open on transport errors.
 - `ragas_context_entity_recall_enabled` defaults to false (slow/expensive); the judge-free
   `nonllm_context_recall`/`nonllm_context_precision` pair scores `reference_contexts` without the
-  judge. `eval_row_concurrency` defaults to 1.
+  judge. `eval_row_concurrency` defaults to 4.
 - Offline evaluation cannot score `image_vision` (`422 STRATEGY_NOT_EVALUABLE`), scores only the
   final answer of multi-turn rows, and does not apply a pipeline's prompt template or guardrails
   config. Synthetic rows do not emit `question_type`/`category` metadata, so the per-category
   aggregate is empty unless `additional_metadata` supplies it.
 - Uploaded dataset re-upload within a version and dataset/version deletion cascade evaluation runs;
-  synthetic Regenerate is copy-on-write. Prompts and guard/pipeline configs have no version history.
+  synthetic Regenerate is copy-on-write. Prompts and guard configs have Git-backed version
+  libraries; pipelines and ingestion profiles still have no version history.
 
 ## 9. Where the detail lives
 

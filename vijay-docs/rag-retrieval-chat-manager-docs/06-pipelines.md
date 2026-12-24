@@ -6,8 +6,8 @@
 
 The page creates and inspects **pipeline records**. The page keeps the name Pipelines; the record is
 a pipeline. The record is an **assistant** when its `rag_strategy` is `vector`, `lexical`, `hybrid`,
-`self_rag`, `corrective`, `adaptive` or `image_vision`. An assistant is exposed as a callable chat
-endpoint by the retrieval service.
+`self_rag`, `corrective`, `adaptive`, `image_vision` or `structured`. An assistant is exposed as a
+callable chat endpoint by the retrieval service.
 
 An assistant holds five parts:
 
@@ -64,14 +64,14 @@ Fields (`PipelineFields` serves create and edit):
 | `Knowledge Product` | yes | The product whose stores the assistant reads |
 | `RAG Strategy` | yes | One retrieval mode or generation pattern the product can serve |
 | `Prompt Template` | no | `None (default RAG prompt)`, or one saved template |
-| `Guardrails Config` | no | `None`, or one saved config (inactive reads `{name} (inactive)`) |
+| `Guardrails Config` | no | `None`, or one config from the Knowledge Product's active guard-library version (inactive reads `{name} (inactive)`) |
 | `Chat Model` | yes | Generator model from `getLiteLLMModels("chat")` against `8007` |
 | Retrieval count | yes | 1–50, `retrieve_limit` |
 | Rerank the retrieved chunks | — | `rerank_enabled` |
 | Reranker model | — | Only while reranking is on; `Service default` or a proxy reranker |
 | Rerank count | — | Only while reranking is on; 1–50, `rerank_top_k` |
 | Model settings | — | `temperature`, `top_p`, `max_tokens` (not `top_k`) |
-| Strategy configuration | — | Strategy-specific fields: `relevance_threshold` for self-reflective/corrective, `self_rag_max_revisions` for self-reflective, and Adaptive RAG router model, max retrieval rounds and direct-answer toggle |
+| Strategy configuration | — | Strategy-specific fields: `relevance_threshold` for self-reflective/corrective, `self_rag_max_revisions` for self-reflective, Adaptive RAG router model, max retrieval rounds and direct-answer toggle; Structured RAG needs no extra fields beyond the chat model |
 
 The strategy select is rebuilt from the selected product's destinations. Options are grouped under
 `Retrieval — chooses where to search` and `Reasoning — grades what it found`; the chosen strategy's
@@ -95,7 +95,7 @@ configuration section changes with the selected strategy and saves its values as
 | `GET` | `/api/knowledge-products` | `8007` | `listKnowledgeProducts()` |
 | `GET` | `/api/knowledge-products/config/litellm-models?model_kind=chat\|rerank\|vision` (`&refresh=true` on dialog open) | `8007` | `getLiteLLMModels(kind, refresh)` |
 | `GET` | `/prompt-templates` | `8001` | `listPromptTemplates()` |
-| `GET` | `/guardrails/configs` | `8001` | `listGuardrailsConfigs()` |
+| `GET` | `/guardrails/configs?knowledge_product_id=<id>` | `8001` | `listGuardrailsConfigs()`; returns only the active guard-library version's configs for the product (legacy global configs when no library exists) |
 
 Seven lists load in parallel on mount; one failure shows in an `.alert-error` above the form and
 does not blank the page. Opening create or edit refreshes the chat, rerank and vision lists from
@@ -126,12 +126,13 @@ The pipeline API accepts `strategy_config` on create and patch; the ingestion mi
 | `vector` | Qdrant dense vectors | `vector_qdrant` |
 | `lexical` | OpenSearch BM25 | `lexical_opensearch` |
 | `hybrid` | Both, fused by reciprocal rank fusion (k = 60) | both |
-| `self_rag` | Grades passages, checks the answer is grounded, and rewrites up to `self_rag_max_revisions` times (default 1) | any retrieval destination |
-| `corrective` | Grades passages and answers only from the relevant ones, or abstains | any retrieval destination |
-| `adaptive` | Classifies query complexity and routes to direct answer, single-step retrieval, or iterative multi-step retrieval (up to `adaptive_max_retrieval_rounds`, default 2) | any retrieval destination |
+| `self_rag` | Grades passages, checks the answer is grounded, and rewrites up to `self_rag_max_revisions` times (default 1) | `vector_qdrant` or `lexical_opensearch` |
+| `corrective` | Grades passages and answers only from the relevant ones, or abstains | `vector_qdrant` or `lexical_opensearch` |
+| `adaptive` | Classifies query complexity and routes to direct answer, single-step retrieval, or iterative multi-step retrieval (up to `adaptive_max_retrieval_rounds`, default 2) | a text retrieval destination: `vector_qdrant` or `lexical_opensearch` |
 | `image_vision` | Answers from the page images the fanout wrote | `vector_qdrant` |
+| `structured` | Inspects the product schema, generates one read-only `SELECT`/`WITH`, executes it and answers from the returned rows | `relational_pgvector` |
 
-`cache_redisvl` serves no strategy; it caches answers. Store names come from the destination config
+`structured` performs schema inspection and sample-row discovery, asks the pipeline's chat model for one SQL query (16K token budget), rejects anything except a single read-only `SELECT`/`WITH`, executes it with a read-only connection, 8 s statement timeout and 100-row fetch cap, then generates the answer from the result rows. It does not read Qdrant/OpenSearch and does not rerank. It cites the source file(s) of the queried table(s). `cache_redisvl` serves no strategy; it caches answers. Store names come from the destination config
 (`collection_name`, `index_name`, `schema_name` + `table_name`) and are derived as
 `kp_<product-slug>_<id8>`. Self-reflective and corrective drop passages below the pipeline's
 `strategy_config.relevance_threshold` (falling back to the deployment default 0.5) and abstain when

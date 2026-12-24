@@ -34,6 +34,11 @@ from eval_core.dataset_storage import (
     resolve_bucket,
 )
 from rag_shared.config import Settings
+from rag_shared.ingestion_client import (
+    IngestionContractError,
+    IngestionHTTPError,
+    get_ingestion_client,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +46,7 @@ router = APIRouter(prefix="/api/dataset-profiles", tags=["dataset-profiles"])
 
 KINDS = ("single_turn", "multi_turn")
 _KIND_LABELS = {"single_turn": "single-turn", "multi_turn": "multi-turn"}
-_INGESTION_TIMEOUT_S = 30.0
+
 
 
 # ── Response models ────────────────────────────────────────────────────────
@@ -136,23 +141,11 @@ def _session_factory(settings: Settings):
     return get_session_factory(settings)
 
 
-def _headers(settings: Settings) -> dict[str, str]:
-    return {"X-API-Key": settings.api_key} if settings.api_key else {}
-
 
 async def _pipeline_snapshot(settings: Settings, slug: str) -> tuple[str | None, str | None, str | None]:
-    """`(pipeline_name, knowledge_product_id, knowledge_product_name)` for a slug.
-
-    The pipeline lives in the ingestion service, so this is one HTTP read. Its failure is
-    a 503 and not a silent unlinked profile: the whole point of the link is that the files
-    land in that pipeline's bucket.
-    """
-    base = settings.ingestion_service_url.rstrip("/")
+    """`(pipeline_name, knowledge_product_id, knowledge_product_name)` for a slug."""
     try:
-        async with httpx.AsyncClient(timeout=_INGESTION_TIMEOUT_S) as client:
-            response = await client.get(
-                f"{base}/api/pipelines/by-slug/{slug}", headers=_headers(settings)
-            )
+        pipeline = await get_ingestion_client(settings).get_pipeline_by_slug_async(slug)
     except httpx.RequestError as exc:
         raise HTTPException(
             status_code=503,
@@ -161,19 +154,24 @@ async def _pipeline_snapshot(settings: Settings, slug: str) -> tuple[str | None,
                 "message": f"Cannot reach the ingestion service: {exc}",
             },
         ) from exc
-
-    if response.status_code == 404:
+    except IngestionContractError as exc:
         raise HTTPException(
-            status_code=422,
-            detail={"code": "PIPELINE_NOT_FOUND", "message": f"No pipeline has the slug '{slug}'."},
-        )
-    if response.status_code != 200:
+            status_code=502,
+            detail={"code": "INGESTION_SERVICE_ERROR", "message": str(exc)[:500]},
+        ) from exc
+    except IngestionHTTPError as exc:
+        if exc.status_code == 404:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "PIPELINE_NOT_FOUND",
+                    "message": f"No pipeline has the slug '{slug}'.",
+                },
+            ) from exc
         raise HTTPException(
-            status_code=response.status_code,
-            detail={"code": "INGESTION_SERVICE_ERROR", "message": response.text[:500]},
-        )
-
-    pipeline = response.json()
+            status_code=exc.status_code if 400 <= exc.status_code < 600 else 502,
+            detail={"code": "INGESTION_SERVICE_ERROR", "message": exc.text[:500]},
+        ) from exc
     product = pipeline.get("knowledge_product") or {}
     return pipeline.get("name"), product.get("id"), product.get("name")
 

@@ -62,7 +62,7 @@ The form validates: name required, overlap below size, a text model in text mode
 
 Both embedding defaults are the same multimodal model, `nvidia-embed-nemo3.5-1B-multimodal`. It returns **2048 dimensions**, which matches the existing collections. The older `nvidia-embed-textonly` / `nvidia-embed-multimodal` defaults were end-of-life and were replaced. When a profile is created without an image model, the server stores `DEFAULT_IMAGE_EMBEDDING_MODEL` (the same model).
 
-Destination rows live in `ingestion_profile_destinations`: `destination_type`, `enabled`, `config`, unique per profile+type. The four types are `vector_qdrant`, `lexical_opensearch`, `relational_pgvector`, `cache_redisvl`.
+Destination rows live in `ingestion_profile_destinations`: `destination_type`, `enabled`, `config`, unique per profile+type. The four types are `vector_qdrant`, `lexical_opensearch`, `relational_pgvector`, `cache_redisvl`. When `relational_pgvector` is enabled, structured files (`.sql`, `.csv`, `.xlsx`/`.xls`, `.parquet`, `.json`, `.xml`) are loaded as real tables in the product's schema beside `chunks`, with metadata in `_structured_tables`; this is the store that serves the Structured RAG strategy.
 
 ### Chunk strategies
 

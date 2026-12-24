@@ -65,3 +65,6 @@ sa.json
 
 # Prompt library bare Git repositories (local runtime data)
 rag-retrieval-chat-manager/backend/data/prompt-repos/
+
+# Ingestion local runtime storage (local-filesystem sources and SQLite data)
+rag-ingestion-manager/backend/storage/

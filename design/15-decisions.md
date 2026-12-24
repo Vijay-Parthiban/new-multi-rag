@@ -203,8 +203,8 @@ poor coverage (rejected: import-time blocking hides partial datasets).
 old chat/judge names); a run failed late, after retrieval, and looked like an evaluator bug.
 **Decision:** run creation calls `eval_core.model_catalog.resolve_model` against LiteLLM
 `GET /v1/model/info` (300 s cache) for the judge and rerank roles. Unserved aliases fall back to
-`cc-deepseek-v4-flash` / `nvidia-nemotron-3.5-rerank-8b` and the replaced name is stored on the run.
-`ragas_context_entity_recall_enabled` defaults to false and `eval_row_concurrency` defaults to 1.
+`og-hy4-flash` / `nvidia-nemotron-3.5-rerank-8b` and the replaced name is stored on the run.
+`ragas_context_entity_recall_enabled` defaults to false and `eval_row_concurrency` defaults to 4.
 **Consequences:** retired aliases do not waste a run; the run explains which model actually scored;
 judge-free context metrics cover the ground lost by disabling the slow entity-recall call. A proxy
 that is unreachable during creation falls back to the compiled defaults.
@@ -255,6 +255,83 @@ and apply needs a Grafana service-account token plus a Prometheus/Mimir datasour
 **Alternatives:** send full traces to Grafana (rejected: data exposure), build dashboards by hand in
 the UI (rejected: drift, no review), keep metrics only in Phoenix/Langfuse (rejected: no alerting
 stack).
+
+## ADR-021 — Structured RAG reuses the relational store with read-only SQL
+
+**Status:** accepted (2026-12-23).
+**Context:** SQL, CSV, Excel, Parquet, JSON and XML sources need exact tabular answers, not text-chunk
+similarity. Adding a separate query engine or graph store would duplicate ingestion and isolation.
+**Decision:** When `relational_pgvector` is enabled, `structured_loader.py` loads supported
+structured files as tables in the product schema beside `chunks` and records table/file/source
+metadata in `_structured_tables`; reload/delete purges those tables. Retrieval (`structured`
+strategy) inspects columns and sample rows, asks the pipeline chat model for one SQL query,
+extracts only a single read-only `SELECT`/`WITH`, rejects writes/DDL/multiple statements, executes on
+a read-only connection with `statement_timeout=8000` and a 100-row fetch cap, and answers from the
+returned rows. `.sql` source files execute as trusted ingestion scripts in the product schema.
+**Consequences:** no new store; structured answers cite the queried source files; table changes
+follow the fanout ledger and purge; security depends on trusted `.sql` ingestion and read-only
+execution for generated SQL (statement timeout and row cap bound cost). Model quality determines
+SQL correctness.
+**Alternatives:** a separate DuckDB/warehouse (rejected: duplicate lifecycle), free SQL execution on
+the main connection (rejected: mutation risk), chunk-only RAG on tabular text (rejected: poor exact
+aggregation).
+
+## ADR-022 — Guard configs are versioned per Knowledge Product like prompt libraries
+
+**Status:** accepted (2026-12-23).
+**Context:** Prompt templates became Git-backed libraries per Knowledge Product; guard configs had
+only a flat mutable list, so inactive variants and rollback were hard and the Pipeline dropdown
+could not be scoped to the Knowledge Product's chosen version.
+**Decision:** migration `020` adds `guard_libraries` and `guard_library_versions` (one bare Git repo
+per Knowledge Product, numbered versions, branch/tag snapshots, one active pointer). The Guard
+Config page edits configs inside a version and commits with `message` + `expected_head`; activation
+materializes the active version into `guardrails_configs` (with `knowledge_product_id` and `slug`).
+`GET /guardrails/configs?knowledge_product_id=` returns active-version configs, or legacy globals
+when no library exists. Pipelines read the materialized row by id.
+**Consequences:** editing an inactive version cannot affect chat; activation is the explicit
+cutover; version diffs and history are available; the existing `guardrails_configs` table remains
+the runtime read surface. A pipeline created against an replaced config id should be checked after
+activation; legacy global configs remain readable.
+**Alternatives:** a mutable flat list (rejected: no rollback/history), a separate versioned tables
+duplicated in chat (rejected: runtime complexity), versioning only in frontend state (rejected:
+lost across restarts).
+
+## ADR-023 — Adaptive RAG routes by question complexity
+
+**Status:** accepted (2026-12-23).
+**Context:** The `adaptive` pipeline strategy was listed in configuration but had no implementation;
+easy questions paid full retrieval cost and multi-hop questions got only one retrieval pass.
+**Decision:** migration `020` adds `adaptive` to the ingestion `RagStrategy` enum and
+`strategy_config` JSONB holds `adaptive_router_model`, `adaptive_max_retrieval_rounds` and
+`adaptive_allow_direct_answer`. `rag_core.adaptive` classifies the question into direct answer,
+single-step retrieval or multi-step retrieval; multi-step runs follow-up queries and merges unique
+chunks before the final rerank. Direct answer skips retrieval and returns no sources.
+**Consequences:** the strategy is selectable wherever a text retrieval store exists (Qdrant or
+OpenSearch); `PipelineConfig` carries the strategy settings; offline evaluation measures it through
+the same pipeline; routing adds a model call and is nondeterministic unless the router model is
+pinned/fixed.
+**Alternatives:** always retrieve (rejected: ignores easy questions and multi-hop), a separate
+graph/agent framework (rejected: added runtime), deterministic keyword-only routing (rejected:
+limited multi-hop detection).
+
+## ADR-024 — Typed ingestion boundary and versioned retrieval cache
+
+**Status:** accepted (2026-12-24).
+**Context:** Retrieval called ingestion with ad hoc `httpx` requests in several routes, repeated
+pipeline/KP reads on every turn and trace, and had no versioned boundary or invalidation path for
+caching retrieval hits.
+**Decision:** `shared_contracts` owns request/response (`PipelineRuntimeRead`, `KnowledgeProductRead`)
+and store contracts (`storage.py`, `STORE_CONTRACT_VERSION`, `sync_version_key`). Retrieval uses one
+pooled, validated `IngestionClient` with a short metadata TTL cache; the resolved pipeline snapshot
+is passed into trace/session-close instead of re-fetched. `execute_universal_fanout_sync` results
+increment the product's Redis sync version on changed files, and `RAGPipeline.retrieve` caches
+non-image retrieval hits under that version plus query/config digest.
+**Consequences:** contract drift and malformed upstream payloads fail at the boundary; repeated
+turns avoid extra HTTP hops; cache entries expire naturally and are bypassed when the sync version
+changes; retrieval caches only retrieval, not generation or guarded answers.
+**Alternatives:** keep per-call `httpx` clients (rejected: repeated handshake/duplicate fields),
+cache without a version key (rejected: stale hits after resync), cache generated answers (rejected:
+guardrails and per-turn model settings must still run).
 
 ## Recreate checklist
 

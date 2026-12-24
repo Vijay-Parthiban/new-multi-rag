@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 from rag_api.session_close import SessionNotFound, close_session
 from rag_api.trace_context import fetch_context, fetch_context_async, prompt_attributes
 from rag_core import PipelineRequest
@@ -47,6 +47,10 @@ class ChatRequest(PipelineRequest):
     # field only says which one, so a caller cannot label a trace with a pipeline it did
     # not use.
     pipeline_id: str | None = None
+
+    # Populated only by the assistant router after it resolved the pipeline. Private so a
+    # direct /chat caller cannot inject trace metadata.
+    _pipeline_context: dict[str, Any] | None = PrivateAttr(default=None)
 
 
 class CloseSessionRequest(BaseModel):
@@ -612,7 +616,9 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
     # Both are derived, never taken from the request: the tag has to agree with what the
     # turn actually did, and the context has to describe the pipeline that actually ran.
     tags = turn_tags(trace_mode, memory is not None)
-    trace_attributes = fetch_context(settings, body.pipeline_id)
+    trace_attributes = fetch_context(
+        settings, body.pipeline_id, pipeline=getattr(body, "_pipeline_context", None)
+    )
     prompt = _resolve_prompt(settings, body)
     policy = (body.system_prompt or "").strip() or (prompt.content if prompt else None)
     if prompt:
@@ -871,7 +877,11 @@ async def chat_stream(request: Request, body: ChatRequest):
     # Same header rule as /chat. The Chat page sets it; an external caller does not.
     trace_mode = normalize_trace_mode(request.headers.get(TRACE_MODE_HEADER))
     tags = turn_tags(trace_mode, memory is not None)
-    trace_attributes = await fetch_context_async(settings, body.pipeline_id)
+    trace_attributes = await fetch_context_async(
+        settings,
+        body.pipeline_id,
+        pipeline=getattr(body, "_pipeline_context", None),
+    )
     prompt = _resolve_prompt(settings, body)
     policy = (body.system_prompt or "").strip() or (prompt.content if prompt else None)
     if prompt:

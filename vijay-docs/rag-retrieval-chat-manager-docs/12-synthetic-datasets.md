@@ -76,8 +76,9 @@ Each dataset kind carries one `KindConfig`:
 `lexical`, `hybrid`, `self_rag`, `corrective`, `adaptive`, `image_vision` and `general` presets. A strategy
 profile prefills evolutions, styling and conversational styling from its pipeline's strategy. The
 API and worker merge the preset into any blank saved fields; explicit user settings win. The
-`self_rag` preset adds about 15% unanswerable rows and the `corrective` preset about 30%, keeping at
-least one answerable row.
+`self_rag` preset adds about 15% unanswerable rows and the `corrective` preset about 30%, keeping
+at least one answerable row. A `structured` strategy profile has no bespoke preset yet and resolves to
+the `general` preset.
 
 Evolution names: `reasoning`, `multicontext`, `concretizing`, `constrained`, `comparative`,
 `hypothetical`, `in_breadth`. The default set is the four that leave a question answerable from the

@@ -17,6 +17,8 @@ from rag_core.adaptive import (
     followup_query,
 )
 from rag_core.reflection import answer_is_grounded, grade_relevance
+from rag_core.structured import answer_structured
+from rag_core.result_cache import get_cached_retrieval, set_cached_retrieval
 from rag_core.schemas import (
     ChatResult,
     PipelineConfig,
@@ -99,7 +101,35 @@ class RAGPipeline:
         source_id: str | None = None,
     ) -> list:
         cfg = config or PipelineConfig()
-        return self._retriever.retrieve(
+        cache_params = {
+            "strategy": str(cfg.strategy or ""),
+            "mode": str(cfg.retrieval_mode),
+            "limit": cfg.retrieve_limit,
+            "source_type": source_type,
+            "source_id": source_id,
+            "collection": cfg.collection,
+            "embedding_model": cfg.embedding_model,
+            "sparse_embedding_model": cfg.sparse_embedding_model,
+            "stores": (
+                {
+                    "qdrant_collection": cfg.stores.qdrant_collection,
+                    "opensearch_index": cfg.stores.opensearch_index,
+                    "pg_schema": cfg.stores.pg_schema,
+                    "pg_table": cfg.stores.pg_table,
+                }
+                if cfg.stores is not None
+                else None
+            ),
+        }
+        cached = get_cached_retrieval(
+            self._settings,
+            cfg.stores,
+            query=query,
+            params=cache_params,
+        )
+        if cached is not None:
+            return cached
+        results = self._retriever.retrieve(
             query,
             mode=cfg.retrieval_mode,
             limit=cfg.retrieve_limit,
@@ -111,6 +141,14 @@ class RAGPipeline:
             strategy=cfg.strategy,
             stores=cfg.stores,
         )
+        set_cached_retrieval(
+            self._settings,
+            cfg.stores,
+            query=query,
+            params=cache_params,
+            chunks=results,
+        )
+        return results
 
     def rerank(
         self,
@@ -364,6 +402,60 @@ class RAGPipeline:
         query = self._effective_query(query, cfg)
         effective_query = query if query != original_query else None
 
+        if cfg.strategy == KpStrategy.STRUCTURED:
+            schema = cfg.stores.pg_schema if cfg.stores is not None else None
+            t0 = time.perf_counter()
+            structured = answer_structured(
+                self._settings,
+                query=query,
+                schema=schema or "",
+                model=cfg.generation_model,
+                source_id=source_id,
+            )
+            latency.update(structured.latency_ms)
+            latency["structured_execute"] = int((time.perf_counter() - t0) * 1000)
+            if structured.error or not structured.chunks:
+                latency["total"] = int((time.perf_counter() - total_start) * 1000)
+                return ChatResult(
+                    answer=(
+                        "I could not query the structured data. "
+                        + (structured.error or "No result chunks were produced.")
+                    ),
+                    retrieved_chunks=[],
+                    reranked_chunks=[],
+                    latency_ms=latency,
+                    effective_query=effective_query,
+                    strategy=cfg.strategy,
+                    route="structured_error",
+                )
+            chunks = structured.chunks
+            t0 = time.perf_counter()
+            generation = self._generator.generate(
+                query,
+                chunks,
+                model=cfg.generation_model,
+                vision_model=cfg.vision_model,
+                fusion_model=cfg.fusion_model,
+                system_prompt=cfg.system_prompt,
+                history=_history_payload(cfg),
+                **cfg.sampling_kwargs(),
+            )
+            latency.update(generation.latency_ms)
+            latency["generate"] = int((time.perf_counter() - t0) * 1000)
+            latency["total"] = int((time.perf_counter() - total_start) * 1000)
+            return ChatResult(
+                answer=generation.answer or NO_SOURCES_ANSWER,
+                retrieved_chunks=chunks,
+                reranked_chunks=chunks,
+                latency_ms=latency,
+                text_answer=generation.text_answer,
+                text_chunk_count=generation.text_chunk_count,
+                effective_query=effective_query,
+                strategy=cfg.strategy,
+                pre_grade_chunks=chunks,
+                route="structured",
+            )
+
         adaptive_route: str | None = None
         if cfg.strategy == KpStrategy.ADAPTIVE:
             adaptive_route = self._adaptive_route(query, cfg, latency)
@@ -500,6 +592,81 @@ class RAGPipeline:
             yield StreamEvent(type="status", message="Resolving the question against the session")
         stream_original_query = query
         query = self._effective_query(query, cfg)
+
+        if cfg.strategy == KpStrategy.STRUCTURED:
+            yield StreamEvent(type="status", message="Inspecting structured tables")
+            schema = cfg.stores.pg_schema if cfg.stores is not None else None
+            t0 = time.perf_counter()
+            structured = answer_structured(
+                self._settings,
+                query=query,
+                schema=schema or "",
+                model=cfg.generation_model,
+                source_id=source_id,
+            )
+            latency.update(structured.latency_ms)
+            latency["structured_execute"] = int((time.perf_counter() - t0) * 1000)
+            if structured.error or not structured.chunks:
+                answer = "I could not query the structured data. " + (
+                    structured.error or "No result chunks were produced."
+                )
+                latency["total"] = int((time.perf_counter() - total_start) * 1000)
+                yield StreamEvent(type="token", content=answer)
+                yield StreamEvent(
+                    type="done",
+                    metadata={
+                        "answer": answer,
+                        "sources": [],
+                        "retrieved_chunks": [],
+                        "reranked_chunks": [],
+                        "pre_grade_chunks": [],
+                        "latency_ms": latency,
+                        "route": "structured_error",
+                        "grader_scored": None,
+                        "effective_query": query if query != stream_original_query else None,
+                    },
+                )
+                return
+            chunks = structured.chunks
+            yield StreamEvent(type="status", message="Generating answer")
+            t1 = time.perf_counter()
+            generation = self._generator.generate(
+                query,
+                chunks,
+                model=cfg.generation_model,
+                vision_model=cfg.vision_model,
+                fusion_model=cfg.fusion_model,
+                system_prompt=cfg.system_prompt,
+                history=_history_payload(cfg),
+                **cfg.sampling_kwargs(),
+            )
+            latency.update(generation.latency_ms)
+            latency["generate"] = int((time.perf_counter() - t1) * 1000)
+            latency["total"] = int((time.perf_counter() - total_start) * 1000)
+            answer = generation.answer or NO_SOURCES_ANSWER
+            yield StreamEvent(type="token", content=answer)
+            yield StreamEvent(
+                type="done",
+                metadata={
+                    "answer": answer,
+                    "sources": [
+                        {
+                            "source_locator": chunk.source_locator,
+                            "chunk_index": chunk.chunk_index,
+                            "rerank_score": chunk.rerank_score,
+                        }
+                        for chunk in chunks
+                    ],
+                    "retrieved_chunks": [chunk.model_dump() for chunk in chunks],
+                    "reranked_chunks": [chunk.model_dump() for chunk in chunks],
+                    "pre_grade_chunks": [chunk.model_dump() for chunk in chunks],
+                    "latency_ms": latency,
+                    "route": "structured",
+                    "grader_scored": None,
+                    "effective_query": query if query != stream_original_query else None,
+                },
+            )
+            return
 
         adaptive_route: str | None = None
         if cfg.strategy == KpStrategy.ADAPTIVE:

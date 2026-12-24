@@ -30,6 +30,11 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from rag_shared.config import Settings
+from rag_shared.ingestion_client import (
+    IngestionContractError,
+    IngestionHTTPError,
+    get_ingestion_client,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +42,7 @@ router = APIRouter(prefix="/api/synthetic-datasets", tags=["synthetic-datasets"]
 
 DatasetKind = Literal["single_turn", "multi_turn"]
 DATASET_KINDS: tuple[str, ...] = ("single_turn", "multi_turn")
-_INGESTION_TIMEOUT_S = 10.0
+
 
 
 # ── Response models ────────────────────────────────────────────────────────
@@ -216,62 +221,58 @@ def _session_factory(settings: Settings):
     return get_session_factory(settings)
 
 
-def _headers(settings: Settings) -> dict[str, str]:
-    return {"X-API-Key": settings.api_key} if settings.api_key else {}
-
 
 def _error(status_code: int, code: str, message: str) -> HTTPException:
     return HTTPException(status_code=status_code, detail={"code": code, "message": message})
 
 
 async def _knowledge_product(settings: Settings, product_id: str) -> dict:
-    base = settings.ingestion_service_url.rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=_INGESTION_TIMEOUT_S) as client:
-            response = await client.get(
-                f"{base}/api/knowledge-products/{product_id}", headers=_headers(settings)
-            )
+        return await get_ingestion_client(settings).get_knowledge_product(product_id)
     except httpx.RequestError as exc:
         raise _error(
             503,
             "INGESTION_SERVICE_UNAVAILABLE",
             f"Cannot reach the ingestion service: {exc}",
         ) from exc
-
-    if response.status_code == 404:
+    except IngestionContractError as exc:
+        raise _error(502, "INGESTION_SERVICE_ERROR", str(exc)[:500]) from exc
+    except IngestionHTTPError as exc:
+        if exc.status_code == 404:
+            raise _error(
+                422,
+                "UNKNOWN_KNOWLEDGE_PRODUCT",
+                f"No Knowledge Product has the id '{product_id}'.",
+            ) from exc
         raise _error(
-            422,
-            "UNKNOWN_KNOWLEDGE_PRODUCT",
-            f"No Knowledge Product has the id '{product_id}'.",
-        )
-    if response.status_code != 200:
-        raise _error(422, "INGESTION_SERVICE_ERROR", response.text[:500])
-    return response.json()
+            exc.status_code if 400 <= exc.status_code < 600 else 502,
+            "INGESTION_SERVICE_ERROR",
+            exc.text[:500],
+        ) from exc
 
 
 async def _pipeline_snapshot(
     settings: Settings, slug: str
 ) -> tuple[str | None, str | None, str | None, str | None]:
     """`(pipeline_name, knowledge_product_id, knowledge_product_name, rag_strategy)`."""
-    base = settings.ingestion_service_url.rstrip("/")
     try:
-        async with httpx.AsyncClient(timeout=_INGESTION_TIMEOUT_S) as client:
-            response = await client.get(
-                f"{base}/api/pipelines/by-slug/{slug}", headers=_headers(settings)
-            )
+        pipeline = await get_ingestion_client(settings).get_pipeline_by_slug_async(slug)
     except httpx.RequestError as exc:
         raise _error(
             503,
             "INGESTION_SERVICE_UNAVAILABLE",
             f"Cannot reach the ingestion service: {exc}",
         ) from exc
-
-    if response.status_code == 404:
-        raise _error(422, "PIPELINE_NOT_FOUND", f"No pipeline has the slug '{slug}'.")
-    if response.status_code != 200:
-        raise _error(422, "INGESTION_SERVICE_ERROR", response.text[:500])
-
-    pipeline = response.json()
+    except IngestionContractError as exc:
+        raise _error(502, "INGESTION_SERVICE_ERROR", str(exc)[:500]) from exc
+    except IngestionHTTPError as exc:
+        if exc.status_code == 404:
+            raise _error(422, "PIPELINE_NOT_FOUND", f"No pipeline has the slug '{slug}'.")
+        raise _error(
+            exc.status_code if 400 <= exc.status_code < 600 else 502,
+            "INGESTION_SERVICE_ERROR",
+            exc.text[:500],
+        ) from exc
     product = pipeline.get("knowledge_product") or {}
     return (
         pipeline.get("name"),

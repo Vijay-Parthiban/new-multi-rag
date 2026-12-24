@@ -19,9 +19,9 @@ import json
 import logging
 from typing import Any
 
-import httpx
 from rag_core.assistant import session_memory_for_product
 from rag_shared.config import Settings
+from rag_shared.ingestion_client import get_ingestion_client
 
 logger = logging.getLogger(__name__)
 
@@ -135,91 +135,58 @@ def prompt_attributes(prompt: Any) -> dict[str, Any]:
     return attributes
 
 
-def _headers(settings: Settings) -> dict[str, str]:
-    api_key = getattr(settings, "api_key", "") or ""
-    return {"X-API-Key": api_key} if api_key else {}
+def _public_pipeline(pipeline: dict[str, Any]) -> dict[str, Any]:
+    """Drop router-private keys before a pipeline becomes a trace attribute."""
+    return {key: value for key, value in pipeline.items() if not str(key).startswith("_")}
 
 
-def fetch_context(settings: Settings, pipeline_id: str | None) -> dict[str, Any]:
+def fetch_context(
+    settings: Settings,
+    pipeline_id: str | None,
+    *,
+    pipeline: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """The flattened attributes for one pipeline. Empty when it cannot be read."""
-    if not pipeline_id:
-        return {}
-
-    base = (getattr(settings, "ingestion_service_url", "") or "").rstrip("/")
-    if not base:
-        return {}
-
-    try:
-        with httpx.Client(timeout=5.0) as client:
-            response = client.get(
-                f"{base}/api/pipelines/{pipeline_id}", headers=_headers(settings)
-            )
-            if response.status_code != 200:
-                logger.warning(
-                    "trace context: pipeline %s answered %s", pipeline_id, response.status_code
-                )
-                return {}
-
-            pipeline = response.json()
-            product = pipeline.get("knowledge_product") or {}
-            product_id = pipeline.get("knowledge_product_id") or product.get("id")
-
-            # The pipeline embeds a summary of its product. The detail carries the
-            # destination configs, which is the part worth recording.
-            if product_id:
-                detail = client.get(
-                    f"{base}/api/knowledge-products/{product_id}", headers=_headers(settings)
-                )
-                if detail.status_code == 200:
-                    product = detail.json()
-    except Exception as exc:  # noqa: BLE001 - a trace must not fail the turn
-        logger.warning("trace context: fetch failed pipeline=%s error=%s", pipeline_id, exc)
-        return {}
-
-    return flatten(pipeline, product)
+    if pipeline is None:
+        if not pipeline_id:
+            return {}
+        try:
+            pipeline = get_ingestion_client(settings).get_pipeline_by_id_sync(pipeline_id)
+        except Exception as exc:  # noqa: BLE001 - a trace must not fail the turn
+            logger.warning("trace context: fetch failed pipeline=%s error=%s", pipeline_id, exc)
+            return {}
+    product = pipeline.get("knowledge_product") or {}
+    return flatten(_public_pipeline(pipeline), product)
 
 
-async def fetch_context_async(settings: Settings, pipeline_id: str | None) -> dict[str, Any]:
-    """`fetch_context` without blocking the event loop.
-
-    The streaming route is async and the fetch is two blocking HTTP calls. Running it in a
-    worker thread keeps one slow ingestion response from stalling every other stream.
-    """
+async def fetch_context_async(
+    settings: Settings,
+    pipeline_id: str | None,
+    *,
+    pipeline: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """`fetch_context` without blocking the event loop."""
+    if pipeline is not None:
+        return fetch_context(settings, pipeline_id, pipeline=pipeline)
     if not pipeline_id:
         return {}
     return await asyncio.to_thread(fetch_context, settings, pipeline_id)
 
 
-def memory_for_pipeline(settings: Settings, pipeline_id: str | None) -> tuple[str, int] | None:
-    """The session-memory prefix and TTL of a pipeline, or None when Redis is off.
-
-    This is the same gate the chat route applies, read from the Knowledge Product's
-    destinations, so a session trace is emitted exactly when a session existed.
-    """
-    if not pipeline_id:
-        return None
-
-    base = (getattr(settings, "ingestion_service_url", "") or "").rstrip("/")
-    if not base:
-        return None
-
-    try:
-        with httpx.Client(timeout=5.0) as client:
-            response = client.get(
-                f"{base}/api/pipelines/{pipeline_id}", headers=_headers(settings)
-            )
-            if response.status_code != 200:
-                return None
-            product = response.json().get("knowledge_product") or {}
-            product_id = product.get("id")
-            if product_id:
-                detail = client.get(
-                    f"{base}/api/knowledge-products/{product_id}", headers=_headers(settings)
-                )
-                if detail.status_code == 200:
-                    product = detail.json()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("session memory: fetch failed pipeline=%s error=%s", pipeline_id, exc)
-        return None
-
+def memory_for_pipeline(
+    settings: Settings,
+    pipeline_id: str | None,
+    *,
+    pipeline: dict[str, Any] | None = None,
+) -> tuple[str, int] | None:
+    """The session-memory prefix and TTL of a pipeline, or None when Redis is off."""
+    if pipeline is None:
+        if not pipeline_id:
+            return None
+        try:
+            pipeline = get_ingestion_client(settings).get_pipeline_by_id_sync(pipeline_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("session memory: fetch failed pipeline=%s error=%s", pipeline_id, exc)
+            return None
+    product = pipeline.get("knowledge_product") or {}
     return session_memory_for_product(product.get("destinations") or [])

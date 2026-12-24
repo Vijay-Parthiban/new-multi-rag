@@ -65,6 +65,7 @@ def close_session(
     *,
     pipeline_id: str | None,
     trace_mode: str,
+    pipeline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Export the conversation as one trace, then drop what it remembered.
 
@@ -83,7 +84,7 @@ def close_session(
         rows = repo.list_session_messages(session_id)
 
     turns = qa_pairs(rows)
-    memory = memory_for_pipeline(settings, pipeline_id)
+    memory = memory_for_pipeline(settings, pipeline_id, pipeline=pipeline)
     tags = turn_tags(trace_mode, memory is not None)
 
     cleared = False
@@ -104,7 +105,7 @@ def close_session(
             turns=turns,
             trace_mode=trace_mode,
             tags=tags,
-            attributes=fetch_context(settings, pipeline_id),
+            attributes=fetch_context(settings, pipeline_id, pipeline=pipeline),
         )
 
     return {

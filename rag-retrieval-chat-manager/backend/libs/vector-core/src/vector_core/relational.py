@@ -12,6 +12,7 @@ import re
 
 import psycopg
 from rag_shared.config import Settings
+from shared_contracts.storage import POSTGRES_CHUNK_READ_COLUMNS
 
 from vector_core.embedding_client import EmbeddingClient
 
@@ -27,18 +28,7 @@ _DEFAULT_SCHEMA = "public"
 _DEFAULT_TABLE = "chunks"
 _FILE_INGEST = "file_ingest"
 
-_COLUMNS = (
-    "id",
-    "file_key",
-    "source_id",
-    "page_index",
-    "chunk_index",
-    "modality",
-    "record_type",
-    "parent_ref",
-    "content",
-    "created_at",
-)
+_COLUMNS = POSTGRES_CHUNK_READ_COLUMNS
 
 
 def _safe_ident(name: str | None, fallback: str) -> str:

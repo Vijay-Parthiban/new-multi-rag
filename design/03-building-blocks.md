@@ -15,20 +15,20 @@ new-multi-rag/
       src/file_manager/         directories, uploads, chunk assembly, local storage
       src/ingestion_service/    sync, parse, chunk, embed, fanout, purge
       src/shared/               settings, async DB, Redis queues, MinIO, auth
-      alembic/versions/         ingestion migrations, head 019
+      alembic/versions/         ingestion migrations, head 021
     frontend/                   React 19 + Vite 6, port 5173
   rag-retrieval-chat-manager/
     backend/
       apps/rag-api/             FastAPI, port 8001, routes/rag_api/routes/
       apps/eval-worker/         RQ consumer on queue `eval`
       libs/shared/              rag_shared: settings, types, guardrail client, tracing, metrics, logs, GenAI spans
-      libs/database/            rag_db: models, repositories, Alembic head 017
+      libs/database/            rag_db: models, repositories, Alembic head 020
       libs/vector-core/         Qdrant, OpenSearch, pgvector, embedding clients
       libs/retrieval-core/      Retriever, KpRetriever, hit mapping
       libs/reranker-core/       LiteLLM reranker and no-op reranker
       libs/generation-core/     prompt builder, generator, vision generator
-      libs/rag-core/            RAGPipeline, strategies, session memory
-      libs/eval-core/           datasets, metrics, RAGAS/DeepEval, synthesis, guards, coverage preview, model catalog
+      libs/rag-core/            RAGPipeline, adaptive/structured strategies, session memory
+      libs/eval-core/           datasets, metrics, RAGAS/DeepEval, strategy-aware synthesis, guards, coverage preview, model catalog
     frontend/                   React 19 + Vite 6, port 5174
   shared-libs/platform-common/  auth, embeddings, Qdrant store, SSRF, shared types
   shared-contracts/             Pydantic wire models for cross-project APIs
@@ -97,6 +97,7 @@ payload rename.
 | `core/knowledge_sync.py` | One poller per enabled product, Redis lock `knowledge:sync:lock:<id>`, status and last-sync bookkeeping | `register_knowledge_poller`, `sync_knowledge_product`, `resolved_interval_seconds` | `universal_fanout`, Redis, DB |
 | `core/universal_fanout.py` | The sync engine: diff by ETag/size, parse, chunk, embed, write every enabled destination, purge changed/deleted objects, update the ledger | `execute_universal_fanout_sync`, `_chunk_pages`, `_embed_records`, `_write_*`, `_purge_*` | `page_yielder`, `text_splitter`, embeddings, stores |
 | `core/page_yielder.py` | One iterator over PDF, DOCX, CSV, JSON, text and image sources producing `FilePage` records | `iter_file_pages`, `_iter_pdf_pages` | PyMuPDF, python-docx |
+| `core/structured_loader.py` | Load structured files (`.sql`, `.csv`, `.xlsx`/`.xls`, `.parquet`, `.json`, `.xml`) into the product Postgres schema as tables beside `chunks`, maintain `_structured_tables`, drop tables on purge | `load_structured_file`, `purge_structured_file`, `is_structured_file` | pandas, openpyxl, pyarrow, SQLAlchemy, Postgres |
 | `utils/text_splitter.py` | The eight chunk strategies and their record shapes | `chunk_text`, `chunk_textual`, `chunk_parent_child`, `chunk_sentence_window`, `chunk_page` | none |
 | `embeddings/client.py`, `embeddings/sparse_client.py` | Dense embeddings through LiteLLM (FastEmbed fallback) and BM25 sparse vectors | `EmbeddingClient` | `platform_common.embeddings` |
 | `vector/qdrant_store.py`, `vector/filters.py`, `vector/search.py` | Qdrant writes and reads for the legacy per-pipeline collection | `QdrantVectorStore`, `search_document_chunks` | `platform_common.vector` |
@@ -112,22 +113,24 @@ payload rename.
 | `routes/chat.py` | The canonical chat turn: guard phases, pipeline call, persistence, metrics enqueue | `chat`, `chat_stream`, `_run_guardrails`, `_persist_chat_turn` | `rag-core`, `rag-db`, `rag_shared` |
 | `routes/assistants.py` | Slug resolution to a pipeline and its Knowledge Product stores; OpenAI-compatible façade | `_resolve_assistant`, `assistant_chat`, `assistant_openai_completions` | ingestion API, `rag-core` |
 | `routes/evaluate.py` | Offline evaluation: datasets, coverage preview, run creation with LiteLLM model-role resolution, run detail, aggregate, stage diagnosis | `create_eval_run`, `get_dataset_coverage`, `_build_run_response` | `eval-core`, `rag-db`, RQ |
+| `routes/prompt_libraries.py` | Git-backed prompt libraries per Knowledge Product: versions, snapshot edits, diff, activation/materialization | create library/version, template mutations, `activate_version` | `prompt_library_repository`, `prompt_git`, `prompt_templates` |
+| `routes/guard_libraries.py` | Git-backed guard-config libraries per Knowledge Product: versions, config snapshot edits, diff, activation/materialization into `guardrails_configs` | create library/version, config mutations, `activate_guard_library_version` | `guard_library_repository`, `prompt_git`, `guardrails_repository` |
 | `routes/guardrails_evaluate.py` | Guard golden datasets and guard runs in `service` and `pipeline` mode (page Both = two runs) | `create_guardrails_eval_run`, `_import_dataset` | `eval-core`, `rag-db`, RQ |
 | `routes/synthetic_datasets.py`, `routes/uploaded_datasets.py` | Dataset Fabric profiles, versions, copy-on-write synthetic regeneration, uploaded/manual datasets | `create_version`, `regenerate_version_dataset`, `upload_version_dataset` | `eval-core`, `rag-db`, MinIO |
 | `routes/dataset_profiles.py` | Dataset Fabric profiles over `golden_datasets` rows: preview, item edit, delete | `upload_dataset`, `store_snapshot` | `eval-core`, `rag-db` |
 | `routes/dataset_validator.py` | Appends OTLP-collected conversations to a profile's active version | same module | `conversation_turns`, MinIO |
 | `routes/knowledge.py` | Proxies ingestion Knowledge Product CRUD; validates the `shared_contracts` wire shape | same module | ingestion API, `shared-contracts` |
-| `routes/guardrails.py` | Guard config CRUD, catalog, on-fail options, trace and stats listing | `create_config`, `list_traces` | guardrails service, `rag-db` |
+| `routes/guardrails.py` | Guard config CRUD/read (including active-version filtering by Knowledge Product), catalog, on-fail options, trace and stats listing | `create_config`, `list_configs`, `list_traces` | guardrails service, `rag-db` |
 | `routes/otlp.py`, `session_close.py` | Collector receiver writing `conversation_turns`; shared end-of-session routine | `receive_traces`, `close_session` | `rag-db` |
 | `apps/eval-worker` | RQ jobs: `run_evaluation`, `compute_chat_metrics`, `run_guardrails_evaluation`, `run_synthesis` | `eval_worker/tasks.py` | `eval-core`, `rag-core`, `rag-db` |
 | `libs/shared` (`rag_shared`) | Settings, chunk types, guardrail client, prompt overrides, OTel traces/metrics/logs and GenAI client spans | `config.py`, `types.py`, `guardrails_client.py`, `tracing.py`, `metrics.py`, `logs.py`, `genai.py` | `platform-common`, `shared-contracts` |
-| `libs/database` (`rag_db`) | 19 ORM models, repositories per domain, sync session factory, Alembic env | `models/*.py`, `repositories/*.py`, `services/database.py` | `rag_shared` |
+| `libs/database` (`rag_db`) | ORM models (including prompt/guard libraries), repositories per domain, sync session factory, Alembic env | `models/*.py`, `repositories/*.py`, `services/database.py` | `rag_shared` |
 | `libs/vector-core` | Read-only Qdrant (`QdrantStore`), OpenSearch BM25 (`lexical.py`), pgvector (`relational.py`), embedding and sparse clients, RRF | `qdrant_store.py`, `search.py`, `lexical.py`, `relational.py` | `platform-common`, `rag_shared` |
 | `libs/retrieval-core` | Chooses the store(s) per strategy; returns `RetrievedChunk` | `retriever.py`, `kp_retriever.py` | `vector-core` |
 | `libs/reranker-core` | LiteLLM reranker and `NoopReranker`, selected by `rerank_enabled`/`rerank_model` | `litellm_reranker.py`, `build_reranker` | `rag_shared` |
 | `libs/generation-core` | Prompt assembly, answer generation, streaming, vision chunks, query rewrite | `prompt_builder.py`, `generator.py`, `vision_generator.py` | `rag_shared` |
-| `libs/rag-core` | `RAGPipeline` (retrieve → rerank → guard filter → grade → generate → review), `SessionMemory`, strategy resolution | `pipeline.py`, `assistant.py`, `reflection.py`, `session_memory.py` | retrieval/reranker/generation libs |
-| `libs/eval-core` | Dataset parsing/storage, retrieval/rerank/generation/chat metrics, judge-free context metrics, RAGAS+DeepEval judges, attribution, synthesis, guard scoring, coverage preview, LiteLLM model-role catalog | `runner.py`, `ragas_client.py`, `coverage.py`, `model_catalog.py`, `synthesis.py`, `guardrails_runner.py` | `rag-core`, `vector-core`, `rag-shared`, judge libraries |
+| `libs/rag-core` | `RAGPipeline` (retrieve → rerank → guard filter → grade → generate → review), Adaptive routing, Structured RAG, `SessionMemory`, strategy resolution | `pipeline.py`, `assistant.py`, `reflection.py`, `session_memory.py`, `adaptive.py`, `structured.py` | retrieval/reranker/generation libs, psycopg |
+| `libs/eval-core` | Dataset parsing/storage, retrieval/rerank/generation/chat metrics, judge-free context metrics, RAGAS+DeepEval judges, attribution, strategy-aware synthesis, guard scoring, coverage preview, LiteLLM model-role catalog | `runner.py`, `ragas_client.py`, `coverage.py`, `model_catalog.py`, `synthesis.py`, `synthesis_strategy.py`, `guardrails_runner.py` | `rag-core`, `vector-core`, `rag-shared`, judge libraries |
 
 ## 5. Shared and out-of-process components
 
@@ -152,7 +155,7 @@ Retrieval frontend (`rag-retrieval-chat-manager/frontend/src`):
 | Chat and knowledge | `ChatPage.tsx`, `KnowledgeStorePage.tsx`, `KnowledgeProductPage.tsx`, `PipelinesPage.tsx`, `PromptsPage.tsx` | `api.ts` |
 | Monitoring | `EvaluationsPage.tsx`, `EvalRunDetailPage.tsx` | `api.ts` |
 | Dataset authoring | `DatasetValidatorPage.tsx`, `UploadedDatasetsPage.tsx`, `SyntheticDatasetPage.tsx`, `GoldenEvaluationsPage.tsx` | `api.ts` |
-| Guardrails | `GuardrailsConfigPage.tsx`, `GuardrailsTracesPage.tsx`, `GuardrailsEvaluationPage.tsx` | `api.ts`, `guardrailsEvalApi.ts` |
+| Guardrails | `GuardrailsConfigPage.tsx` (Git guard libraries), `GuardrailsTracesPage.tsx`, `GuardrailsEvaluationPage.tsx` | `api.ts`, `guardrailsEvalApi.ts` |
 | Fabric viewer (legacy routes) | `BrowsePage.tsx`, `DirectoryPage.tsx`, `FileViewerPage.tsx`, `UploadPage.tsx` | `api.ts` |
 | Shared components | `AppLayout`, `Breadcrumb`, `PageHeader`, `Pager`, `RowDrawer`, `StatusBadge`, `TriadPanel`, `MarkdownMessage`, `Icons`, `visualizers/*`, `Sources/FileBrowser` | props only |
 | Hooks and utils | `hooks/useProductEvents.ts` (SSE), `utils/format.ts`, `utils/guardLabels.ts`, `questionTypes.ts`, `hash.ts` | `api.ts` |
@@ -184,16 +187,22 @@ the ingress UI.
 5. All long work leaves the request path through RQ (`eval` queue) or the ingestion Redis lists.
 6. `eval-core` is imported by both `rag-api` (dataset routes) and `eval-worker` (runs); it is the
    only place metric definitions exist.
+7. Prompt and guard libraries share `rag_shared.prompt_git`; activation materializes active rows,
+   and runtime routes read materialized rows only.
+8. Structured ingestion writes tables only through the relational destination and preserves the
+   `chunks` table; retrieval-side Structured RAG executes generated read-only SQL only.
 
 ## Recreate checklist
 
 - [ ] Two backends, two frontends, `guardrails-service`, `otel` and `golden` exist at the paths above.
 - [ ] Retrieval is a uv workspace with `libs/*` and `apps/*`; `uv sync --all-packages` resolves it.
 - [ ] `rag_shared` is the only library both apps import directly for settings and types.
-- [ ] Ingestion owns parsing, chunking, embedding and every destination write.
+- [ ] Ingestion owns parsing, chunking, embedding, structured table loading and every destination write.
 - [ ] Retrieval reads stores only and resolves assistants over HTTP.
 - [ ] `platform-common` is a path dependency of the ingestion backend and of `rag-shared`.
 - [ ] `shared-contracts` models match the ingestion Knowledge Product payload (checked by `scripts/e2e_kp_contract.py`; ingestion does not import the package yet).
 - [ ] `otel/grafana/apply.py --dry-run` validates the dashboards and alert rules; collector pipelines match the four routes (Phoenix, Langfuse, Grafana Cloud, feedback).
 - [ ] The ingestion frontend routes only the five ingress areas; the retrieval frontend routes the
       full NAV list in `AppLayout.tsx`.
+- [ ] `routes/prompt_libraries.py` and `routes/guard_libraries.py` share `prompt_git.py`, and activation materializes active rows.
+- [ ] `libs/rag-core/structured.py` and `adaptive.py` implement the two later assistant strategies; `core/structured_loader.py` loads structured tables.

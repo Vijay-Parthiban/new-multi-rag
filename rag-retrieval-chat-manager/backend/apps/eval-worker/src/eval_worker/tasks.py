@@ -457,24 +457,13 @@ def run_evaluation(run_id: str) -> None:
 
 def _resolve_live_pipeline_strategy(settings, slug: str) -> str | None:
     """Read a linked pipeline's RAG strategy, falling back to the stored snapshot."""
-    import httpx
+    from rag_shared.ingestion_client import get_ingestion_client
 
-    base = settings.ingestion_service_url.rstrip("/")
-    headers = {"X-API-Key": settings.api_key} if settings.api_key else {}
     try:
-        response = httpx.get(
-            f"{base}/api/pipelines/by-slug/{slug}",
-            headers=headers,
-            timeout=10.0,
-        )
-    except httpx.RequestError:
+        pipeline = get_ingestion_client(settings).get_pipeline_by_slug(slug)
+    except Exception:  # noqa: BLE001 - the stored snapshot is the fallback
         return None
-    if response.status_code != 200:
-        return None
-    try:
-        return response.json().get("rag_strategy")
-    except ValueError:
-        return None
+    return pipeline.get("rag_strategy")
 
 
 def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:

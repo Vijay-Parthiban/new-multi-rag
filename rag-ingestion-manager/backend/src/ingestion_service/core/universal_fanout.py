@@ -28,6 +28,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.ingestion_service.core.knowledge_events import publish
 from src.ingestion_service.core.page_yielder import FilePage, iter_file_pages
+from src.ingestion_service.core.structured_loader import (
+    is_structured_file,
+    load_structured_file,
+    purge_structured_file,
+)
 from src.ingestion_service.core.webscrape import drop_webscrape_control_objects
 from src.ingestion_service.embeddings.client import EmbeddingClient
 from src.ingestion_service.types import FILE_INGEST_SOURCE_TYPE
@@ -52,6 +57,7 @@ from src.shared.db.models import (
     KnowledgeProductFile,
 )
 from src.shared.storage.s3_client import get_object, list_objects, put_object
+from shared_contracts.storage import POSTGRES_CHUNK_WRITE_COLUMNS, STORE_CONTRACT_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +188,7 @@ def _build_fanout_payload(
         ),
         "mime_type": "image/png" if is_page_image else None,
         "knowledge_product_id": str(product_id),
+        "store_contract_version": STORE_CONTRACT_VERSION,
         "created_at": datetime.now(UTC).isoformat(),
     }
 
@@ -749,7 +756,7 @@ async def execute_universal_fanout_sync(
         is_local = _is_local_source(source)
 
         if is_local:
-            from src.shared.storage import storage_root
+            from src.file_manager.utils.paths import storage_root
 
             folder_name = (source.config or {}).get("folder_name") or source.minio_bucket.replace("local-", "")
             local_dir = storage_root() / "local_sources" / folder_name
@@ -855,6 +862,19 @@ async def execute_universal_fanout_sync(
                             layout=chunk_strategy in {"section", "layout"},
                         )
                     )
+                    structured_dest = all_by_type.get("relational_pgvector")
+                    if (
+                        structured_dest is not None
+                        and "relational_pgvector" in missing
+                        and is_structured_file(key)
+                    ):
+                        await asyncio.to_thread(
+                            load_structured_file,
+                            structured_dest.config or {},
+                            key,
+                            tmp_path,
+                            str(source.id),
+                        )
                 finally:
                     if tmp_path.exists():
                         tmp_path.unlink()
@@ -1280,6 +1300,7 @@ def _purge_postgres(dest_config: dict[str, Any], source_id: str, file_key: str) 
     table_name = _qualified_pg_table(dest_config)
     schema = _pg_schema(dest_config)
     try:
+        purge_structured_file(dest_config, file_key, str(source_id))
         conn = connect_pg(dest_config, settings)
         if conn:
             with conn:
@@ -1414,6 +1435,7 @@ def _write_opensearch(
                     "sparse_model": dest_config.get("sparse_model"),
                     "bm25_k1": dest_config.get("bm25_k1"),
                     "bm25_b": dest_config.get("bm25_b"),
+                    "store_contract_version": STORE_CONTRACT_VERSION,
                 }
                 client.post(f"{url}/{index_name}/_doc", json=doc, auth=auth)
         logger.info(
@@ -1515,42 +1537,33 @@ def _write_postgres(
                             table_name,
                             vector_dim,
                         )
+                base_columns = tuple(
+                    col for col in POSTGRES_CHUNK_WRITE_COLUMNS if col != "embedding"
+                )
                 for record in records:
                     page = record.page
                     text = page.text or ""
                     if not text.strip():
                         continue
+                    columns = base_columns
+                    values: tuple[Any, ...] = (
+                        file_key,
+                        source_id,
+                        page.page_index,
+                        page.chunk_index,
+                        page.modality,
+                        page.record_type,
+                        page.parent_ref,
+                        text,
+                    )
                     if store_embeddings and record.dense_vector is not None:
-                        cur.execute(
-                            f"INSERT INTO {table_name} (file_key, source_id, page_index, chunk_index, modality, record_type, parent_ref, content, embedding) "
-                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                            (
-                                file_key,
-                                source_id,
-                                page.page_index,
-                                page.chunk_index,
-                                page.modality,
-                                page.record_type,
-                                page.parent_ref,
-                                text,
-                                record.dense_vector,
-                            ),
-                        )
-                    else:
-                        cur.execute(
-                            f"INSERT INTO {table_name} (file_key, source_id, page_index, chunk_index, modality, record_type, parent_ref, content) "
-                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                            (
-                                file_key,
-                                source_id,
-                                page.page_index,
-                                page.chunk_index,
-                                page.modality,
-                                page.record_type,
-                                page.parent_ref,
-                                text,
-                            ),
-                        )
+                        columns = POSTGRES_CHUNK_WRITE_COLUMNS
+                        values = (*values, record.dense_vector)
+                    placeholders = ", ".join(["%s"] * len(columns))
+                    cur.execute(
+                        f"INSERT INTO {table_name} ({', '.join(columns)}) VALUES ({placeholders})",
+                        values,
+                    )
         logger.info(
             "pgvector_relational_upserted table=%s file=%s docs=%d", table_name, file_key, len(records)
         )
@@ -1596,6 +1609,7 @@ def _write_redis(
                 "parent_ref": page.parent_ref,
                 "similarity_threshold": dest_config.get("similarity_threshold"),
                 "embedding_model": settings.embedding_model,
+                "store_contract_version": STORE_CONTRACT_VERSION,
             }
             if parent_child_mapping:
                 payload["parent_key"] = base

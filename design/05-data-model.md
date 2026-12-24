@@ -50,7 +50,7 @@ other bundled files are inputs, not tables.
 
 | Table | Purpose | Key columns | Relationships |
 |---|---|---|---|
-| `pipelines` | A chat assistant or a legacy ingestion pipeline | `id`, `name` unique, `description` unique, `rag_strategy`, `embedding_model`, `sparse_embedding_model`, `modality`, `directory_names` JSONB, `chunk_size`, `chunk_overlap`, `qdrant_collection` unique nullable, `web_scraper_enabled`, `scraper_seed_url/max_depth/max_pages/mode`, `knowledge_product_id` FK SET NULL, `slug` unique nullable, `prompt_template_id` (no FK), `guardrails_config_id` (no FK), `chat_model`, `retrieve_limit` 20, `rerank_enabled` true, `rerank_top_k` 5, `rerank_model`, `model_settings` JSONB | N-1 `knowledge_products`; 1-N `pipeline_runs`, `pipeline_sources` |
+| `pipelines` | A chat assistant or a legacy ingestion pipeline | `id`, `name` unique, `description` unique, `rag_strategy`, `embedding_model`, `sparse_embedding_model`, `modality`, `directory_names` JSONB, `chunk_size`, `chunk_overlap`, `qdrant_collection` unique nullable, `web_scraper_enabled`, `scraper_seed_url/max_depth/max_pages/mode`, `knowledge_product_id` FK SET NULL, `slug` unique nullable, `prompt_template_id` (no FK), `guardrails_config_id` (no FK), `chat_model`, `retrieve_limit` 20, `rerank_enabled` true, `rerank_top_k` 5, `rerank_model`, `model_settings` JSONB, `strategy_config` JSONB | N-1 `knowledge_products`; 1-N `pipeline_runs`, `pipeline_sources` |
 | `pipeline_runs` | One legacy indexing execution and its counters | `id`, `pipeline_id` FK, `status`, `files_total`, `files_processed`, `pages_indexed`, `points_upserted`, `scraper_crawl_job_id`, `scraper_scrape_job_id`, `error_message`, `started_at`, `completed_at` | N-1 `pipelines` |
 
 `pipelines.prompt_template_id` and `guardrails_config_id` deliberately have no foreign key: both
@@ -73,7 +73,7 @@ rows live in the retrieval database, and the ingestion database must not depend 
 | Table | Purpose | Key columns | Relationships |
 |---|---|---|---|
 | `dataset_profiles` | Dataset Fabric profile: purpose plus the pipeline it grades | `id`, `name` unique, `description`, `pipeline_slug` indexed, `pipeline_name`, `knowledge_product_id` string, `knowledge_product_name` | 1-N `golden_datasets`; referenced by `synthetic_dataset_profiles.fabric_profile_id` |
-| `synthetic_dataset_profiles` | An authoring profile for one Knowledge Product; `source` separates generated from uploaded profiles | `id`, `name`, `source` (`synthetic`/`manual`), `description`, `knowledge_product_id` string indexed, `knowledge_product_name`, `qdrant_collection`, `fabric_profile_id` FK SET NULL, `pipeline_slug`, `pipeline_name`; unique (`name`, `source`) | 1-N `synthetic_dataset_versions` (cascade); N-1 `dataset_profiles` |
+| `synthetic_dataset_profiles` | Authoring profile for one Knowledge Product; `source` separates generated from uploaded profiles and `profile_type` selects Core or pipeline-linked strategy profile | `id`, `name`, `source` (`synthetic`/`manual`), `profile_type` (`core`/`strategy`), `description`, `knowledge_product_id` string indexed, `knowledge_product_name`, `qdrant_collection`, `fabric_profile_id` FK SET NULL, `pipeline_slug`, `pipeline_name`, `pipeline_strategy`; unique (`name`, `source`); partial unique `(knowledge_product_id, source)` where `profile_type = 'core'` (`uq_synthetic_profile_core`) | 1-N `synthetic_dataset_versions` (cascade); N-1 `dataset_profiles` |
 | `synthetic_dataset_versions` | One generation or upload slot; holds config, progress and row counts | `id`, `profile_id` FK cascade, `version_no`, `description`, `status` (queued/running/completed/failed), `config` JSONB, `progress` JSONB, `fabric_profile_id` FK SET NULL, `error_message`, `is_active`, `row_count_single`, `row_count_multi`, `started_at`, `completed_at`; unique (`profile_id`, `version_no`) | N-1 `synthetic_dataset_profiles`; 1-N `golden_datasets` |
 
 ### 3.3 Golden datasets and evaluation
@@ -89,7 +89,9 @@ rows live in the retrieval database, and the ingestion database must not depend 
 
 | Table | Purpose | Key columns | Relationships |
 |---|---|---|---|
-| `guardrails_configs` | A named guard list, per-guard settings and phase mode; a config's shared judge choice is stored as each model-taking guard's `settings[guard].model` | `id`, `name`, `description`, `guards` JSONB, `settings` JSONB, `mode` (`input`/`output`/`both`), `is_active` | 1-N `guardrails_traces`; referenced by `guardrails_eval_runs` |
+| `guard_libraries` | One Git-backed guard-config repository per Knowledge Product | `id`, `knowledge_product_id` unique indexed, `knowledge_product_name`, timestamps | 1-N `guard_library_versions` |
+| `guard_library_versions` | Editable `v<N>` guard-config snapshot index with a separate active pointer | `id`, `library_id` FK cascade, `version_no`, `commit_sha`, `tag` (`v<N>`), `message`, `author`, `config_count`, `change_summary` JSONB, `is_active`, `created_at`; unique `(library_id, version_no)`, `(library_id, commit_sha)`, partial unique active version | N-1 `guard_libraries` |
+| `guardrails_configs` | Materialized active guard config: named guard list, per-guard settings and phase mode; shared judge choice is stored as each model-taking guard's `settings[guard].model` | `id`, `name`, `slug`, `description`, `guards` JSONB, `settings` JSONB, `mode` (`input`/`output`/`both`), `is_active`, `knowledge_product_id` nullable (null = legacy global) | 1-N `guardrails_traces`; referenced by `guardrails_eval_runs`; replaced on guard-library activation and active-version edits |
 | `guardrails_traces` | The verdicts one phase wrote for one turn or one eval row | `id`, `config_id` FK SET NULL, `chat_message_id` (no FK), `query`, `response`, `blocked`, `blocked_by_guard`, `blocked_on`, `guard_results` JSONB | N-1 `guardrails_configs` |
 | `guardrails_golden_datasets` | A labelled guard dataset | `id`, `name` unique, `description` | 1-N items and runs (cascade) |
 | `guardrails_golden_dataset_items` | One labelled text with phase and expected outcome; pipeline extras live in `metadata` | `id`, `dataset_id` FK cascade, `text`, `phase`, `expected_blocked`, `expected_guard`, `category`, `metadata` JSONB | N-1 `guardrails_golden_datasets` |
@@ -113,7 +115,7 @@ Ingestion uses real Postgres enums (`values_callable=_enum_values`):
 | `FileStatus` | `processing`, `synced`, `failed`, `deleted`, `duplicate` |
 | `JobStatus` | `pending`, `processing`, `success`, `failed` |
 | `JobOperation` | `upload`, `append`, `rename`, `delete` |
-| `RagStrategy` | `naive`, `sparse`, `hybrid`, `multimodal`, `metadata`, `vector`, `lexical`, `self_rag`, `corrective`, `image_vision` |
+| `RagStrategy` | `naive`, `sparse`, `hybrid`, `multimodal`, `metadata`, `vector`, `lexical`, `self_rag`, `corrective`, `adaptive`, `image_vision`, `structured` |
 | `IndexModality` | `text`, `image` |
 | `SourceMonitorMode` | `live`, `scheduled` |
 | `IngestionModality` | `text`, `text_images` |
@@ -121,8 +123,11 @@ Ingestion uses real Postgres enums (`values_callable=_enum_values`):
 
 The chunk-strategy catalogue offers eight (`recursive`, `fixed`, `section`, `context_aware`,
 `parent_child`, `contextual`, `page_level`, `sentence_window`); `sentence` and `layout` stay valid
-so an old profile still reads and re-syncs. Assistant strategies are the six:
-`vector`, `lexical`, `hybrid`, `self_rag`, `corrective`, `image_vision`.
+so an old profile still reads and re-syncs. Assistant strategies are the eight:
+`vector`, `lexical`, `hybrid`, `self_rag`, `corrective`, `adaptive`, `image_vision`, `structured`.
+Relational destinations additionally create structured-file tables in the product schema beside
+`chunks`; `<schema>._structured_tables` stores `(table_name, file_key, source_id, format,
+row_count, loaded_at)` and is the retrieval side's table-to-source map.
 
 Retrieval stores statuses as `String`, not enums: run `queued|running|completed|failed`, run item
 `pending|completed|failed`, guard item `completed|failed|skipped`, version
@@ -146,7 +151,9 @@ chat_sessions 1─N chat_messages 1─1 chat_pipeline_traces
                                 1─1 chat_message_metrics
 conversation_turns (standalone; message_id is a soft pointer)
 
+guard_libraries 1─N guard_library_versions
 guardrails_configs 1─N guardrails_traces
+prompt_libraries 1─N prompt_library_versions
 guardrails_golden_datasets 1─N guardrails_golden_dataset_items
 guardrails_golden_datasets 1─N guardrails_eval_runs 1─N guardrails_eval_run_items
 guardrails_configs        1─N guardrails_eval_runs
@@ -180,14 +187,17 @@ intact.
 
 - One linear Alembic chain per database, one revision per change, a docstring that states why.
 - Retrieval: `rag-retrieval-chat-manager/backend/libs/database/alembic/versions`, revisions
-  `001`-`017`; head `017_golden_dataset_reference_contexts.py` adds
-  `golden_dataset_items.reference_contexts` (JSONB default `[]`) and backfills/splits the legacy
-  `metadata->>'reference_context'` mirror. Revision `016_guardrails_eval_mode.py` added
-  `guardrails_eval_runs.mode` and `pipeline_slug`. Run `uv run rag-db-migrate` from `backend/` (it
-  execs Alembic with cwd `libs/database`).
-- Ingestion: `rag-ingestion-manager/backend/alembic/versions`, revisions `001`-`019`; head
-  `019_image_vision_strategy.py`. Run `uv run ingestion-db-migrate` from `backend/`; it retries 30
-  times, two seconds apart, so a compose migrate service can wait for Postgres.
+  `001`-`020`; head `020_guard_libraries.py`. `016_guardrails_eval_mode` added
+  `guardrails_eval_runs.mode` and `pipeline_slug`; `017_golden_dataset_reference_contexts` added
+  and backfilled `reference_contexts`; `018_prompt_libraries` added prompt library/version tables;
+  `019_dataset_profile_strategy` added `profile_type`, `pipeline_strategy` and the unique Core
+  index; `020_guard_libraries` added guard library/version tables plus `knowledge_product_id` and
+  `slug` on `guardrails_configs`. Run `uv run rag-db-migrate` from `backend/`.
+- Ingestion: `rag-ingestion-manager/backend/alembic/versions`, revisions `001`-`021`; head
+  `021_structured_strategy.py`. `020_adaptive_strategy` and `021_structured_strategy` added the
+  `adaptive` and `structured` `RagStrategy` enum values. Run `uv run ingestion-db-migrate` from
+  `backend/`; it retries 30 times, two seconds apart, so a compose migrate service can wait for
+  Postgres.
 - `init_db()` in the ingestion API also calls `Base.metadata.create_all` at startup. It creates a
   missing table but never adds a column or changes a type, so Alembic remains the schema of
   record. A column added only to the model and not to a revision will not exist on an old database.
@@ -205,6 +215,7 @@ intact.
 | Qdrant, products | collection `kp_<slug>_<id8>` on `qdrant_kp_url` (falls back to `qdrant_url`) | `_write_qdrant` | `KpRetriever._vector` |
 | OpenSearch | index `kp_<slug>_<id8>` (default catalogue value before namespacing: `knowledge_lexical_index`) | `_write_opensearch` | `vector_core.lexical` |
 | Postgres chunks | schema `kp_<slug>_<id8>`, table `chunks` (fallback `knowledge_chunks`; `public` only when no schema) | `_write_postgres` | `vector_core.relational` |
+| Postgres structured tables | schema `kp_<slug>_<id8>`, one or more tables per structured source file plus `_structured_tables` metadata | `structured_loader.load_structured_file` | `rag_core.structured` via SQL |
 | Redis chunk cache | prefix `kp:<slug>:<id8>`; keys `{prefix}:{source_id}:{file_key}:{page}:{chunk}`, set `{prefix}:...:children`, key `{prefix}:...:summary` | `_write_redis` | cache destination readers |
 | Redis session memory | `{prefix}:memory:{session_id}`, a LIST trimmed to 20 entries, TTL 86400 s | `SessionMemory.append` | `SessionMemory.load` |
 | Redis sync lock | `knowledge:sync:lock:<product_id>`, TTL 900 s, compare-and-delete | `sync_knowledge_product` | the same function |
@@ -218,11 +229,13 @@ keeps those names for life; changing the name does not rename a store.
 ## Recreate checklist
 
 - [ ] Both databases exist with the ownership and access styles in section 1.
-- [ ] All 17 ingestion tables and all 19 retrieval tables exist with the columns named above.
+- [ ] All ingestion and retrieval tables documented above exist with the columns named above.
 - [ ] `knowledge_product_files` is the fanout ledger, unique on (product, source, file_key).
 - [ ] `golden_datasets` is the only table the evaluator reads, and `version_id` links it back.
-- [ ] `golden_dataset_items.reference_contexts` exists and is backfilled, head `017`; `guardrails_eval_runs.mode` and `pipeline_slug` exist (`016`).
-- [ ] Ingestion migrations reach head `019`, linear, one revision per change.
+- [ ] `golden_dataset_items.reference_contexts` exists and is backfilled (`017`); `guardrails_eval_runs.mode` and `pipeline_slug` exist (`016`); prompt libraries (`018`), dataset profile strategy (`019`) and guard libraries (`020`) exist.
+- [ ] Ingestion migrations reach head `021`, linear, one revision per change.
+- [ ] Structured files create tables beside `chunks` and metadata in `_structured_tables`; purge drops those tables.
+- [ ] Guard libraries have one active version per Knowledge Product; activation materializes `guardrails_configs`.
 - [ ] Product store names are `kp_<slug>_<id8>` in Qdrant, OpenSearch and Postgres.
 - [ ] Dataset objects live only in `dataset-fabric`; page images under `_pages/`.
 - [ ] Redis queue names and session-memory key shape match section 7.

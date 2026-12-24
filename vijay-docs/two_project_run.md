@@ -1,6 +1,6 @@
 # Running the complete platform — `two_project_run.md`
 
-**Last updated:** 2026-12-15
+**Last updated:** 2026-12-23
 
 This document is the single run guide for the whole `new-multi-rag` workspace: both backends, both
 frontends, and every dependency. Follow it top to bottom on a new machine. Sections 2 to 4 are
@@ -233,8 +233,8 @@ The proxy requires the key. It is the same value the backends send as `OPENAI_AP
 | Dense embeddings | `EMBEDDING_MODEL` | `nvidia-embed-nemo3.5-1B-multimodal` — 2048 dimensions, the size the existing collections carry; code default and `.env.example` match (check a local `.env` override) |
 | Page-image embeddings | `MULTIMODAL_EMBEDDING_MODEL` | `nvidia-embed-nemo3.5-1B-multimodal` — one rendered page image on a `text_images` profile |
 | Rerank | `RERANKER_MODEL` | `nvidia-nemotron-3.5-rerank-8b` — live proxy alias (code default, `.env.example` and `backend/.env`); a retired `nvidia-rerank` fails chat and is replaced by offline run creation from `/v1/model/info`, recording `rerank_model_replaced` |
-| Chat | the pipeline's `chat_model` | code default `cc-deepseek-v4-flash`; the pipeline may override (for example `Gpt-oss-120b`) |
-| Evaluation judge | `RAGAS_JUDGE_MODEL` | `cc-deepseek-v4-flash`; resolved via `GET /v1/model/info` when creating a run, replacement stored in `judge_model_replaced`; `RAGAS_CONTEXT_ENTITY_RECALL_ENABLED=false`, `EVAL_ROW_CONCURRENCY=1` |
+| Chat | the pipeline's `chat_model` | code default and local `.env`: `og-hy4-flash`; the pipeline may override another served model |
+| Evaluation judge | `RAGAS_JUDGE_MODEL` | `og-hy4-flash`; resolved via `GET /v1/model/info` when creating a run, replacement stored in `judge_model_replaced`; `RAGAS_CONTEXT_ENTITY_RECALL_ENABLED=false`, `EVAL_ROW_CONCURRENCY=4` |
 | Guardrail judge | `GUARDRAIL_LLM_MODEL` | `cc-deepseek-v4-flash`; `GUARDRAIL_LLM_MAX_TOKENS=2048`, `GUARDRAIL_LLM_TIMEOUT_S=60`; the Guard Config page's shared Judge model dropdown writes each model-taking guard's `model` |
 
 The old names `nvidia-embed-textonly` and `nvidia-embed-multimodal` reached end of life on
@@ -253,8 +253,8 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
   numbers.
 - Guardrails judge: `.env.guardrails` sets `GUARDRAIL_LLM_MODEL=cc-deepseek-v4-flash`,
   `GUARDRAIL_LLM_MAX_TOKENS=2048` and `GUARDRAIL_LLM_TIMEOUT_S=60`. The Guard Config page's one
-  Judge model dropdown writes `model` into each selected guard that accepts it; Duplicate opens a
-  prefilled create form.
+  Judge model dropdown writes `model` into each selected guard that accepts it. Guard Config
+  manages per-KP Git libraries.
 - Datasets (uploaded, synthetic, validator output) live in the `dataset-fabric` bucket and never in
   a source bucket; the ingestion fanout never reads them. Every row carries the canonical
   `reference_contexts` column (migration `017`), and the judge-free
@@ -269,10 +269,11 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
   replacements are stored (`judge_model_replaced`, `rerank_model_replaced`); judge failures are
   recorded as `judge_timeout`/`judge_error` and counted (`judge_failures`, `judge_error_rate`);
   means carry `stderr_*` and 95% `ci95_*`. `ragas_context_entity_recall_enabled=false` and
-  `eval_row_concurrency=1` by default.
-- The retrieval database needs migrations `016` (`guardrails_eval_runs.mode`, `pipeline_slug`)
-  and `017` (`golden_dataset_items.reference_contexts` with backfill/split of the legacy
-  `metadata.reference_context` mirror): `uv run rag-db-migrate` before starting the retrieval API.
+  `eval_row_concurrency=4` by default.
+- The retrieval database needs migrations through `020_guard_libraries`: `016`/`017` add guard
+  eval mode and reference contexts, `018` adds prompt libraries, `019` adds Core/strategy dataset
+  profiles and `020` adds guard libraries. Run `uv run rag-db-migrate` before starting the retrieval
+  API. Ingestion head is `021_structured_strategy`.
 - Observability: `rag-api` and `eval-worker` export traces, metrics and logs to the OTel collector;
   full traces go to Phoenix and Langfuse, a redacted trace copy plus metrics and logs go to Grafana
   Cloud, and chat-turn spans go to rag-api for Dataset Validator. Credentials live in gitignored
@@ -503,9 +504,9 @@ The variables, and why each one matters:
 | `EMBEDDING_MODEL` | A model the proxy serves | Vector search returns nothing, or the fanout fails |
 | `OTEL_TRACING_ENABLED` | `true` on a host run, with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` | `false` turns tracing off silently: no span reaches Phoenix, Langfuse or the redacted Grafana copy, for a `test` turn and a `prod` turn alike, and nothing is logged |
 | `RERANKER_MODEL` | `nvidia-nemotron-3.5-rerank-8b` | A retired alias such as `nvidia-rerank` fails chat rerank; offline evaluation replaces it from `/v1/model/info` and stores `rerank_model_replaced` |
-| `RAGAS_JUDGE_MODEL` | `cc-deepseek-v4-flash` | Judge calls fail or skip (`judge_timeout`/`judge_error`, counted in `eval.judge.failures` and the run aggregate) |
+| `RAGAS_JUDGE_MODEL` | `og-hy4-flash` | Judge calls fail or skip (`judge_timeout`/`judge_error`, counted in `eval.judge.failures` and the run aggregate) |
 | `RAGAS_CONTEXT_ENTITY_RECALL_ENABLED` | `false` | `true` adds the slow LLM `context_entity_recall`, which can exhaust a reasoning judge's budget; the judge-free `nonllm_context_*` pair does not need a judge |
-| `EVAL_ROW_CONCURRENCY` | `1` | Raising it makes rows wait on this proxy; the default sequential setting is deliberate |
+| `EVAL_ROW_CONCURRENCY` | `4` | Each row uses its own judge client; lower it to 1–2 when concurrent judge calls overload the proxy |
 | `OTEL_METRICS_ENABLED`, `OTEL_LOGS_ENABLED` | `true`, `true` | Each `false` silently stops its OTLP signal; `traces` still export but Grafana's metrics/logs panels go empty |
 
 `QDRANT_KP_URL` must name the same server as `QDRANT_URL`. One Qdrant holds the `kp_*` collections
@@ -658,9 +659,9 @@ export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"
 export OTEL_METRICS_ENABLED=true
 export OTEL_LOGS_ENABLED=true
 export RERANKER_MODEL="nvidia-nemotron-3.5-rerank-8b"
-export RAGAS_JUDGE_MODEL="cc-deepseek-v4-flash"
+export RAGAS_JUDGE_MODEL="og-hy4-flash"
 export RAGAS_CONTEXT_ENTITY_RECALL_ENABLED=false
-export EVAL_ROW_CONCURRENCY=1
+export EVAL_ROW_CONCURRENCY=4
 
 cd rag-retrieval-chat-manager/backend && uv sync --all-packages --python 3.12
 cd rag-retrieval-chat-manager/backend && uv run rag-db-migrate
@@ -1338,7 +1339,7 @@ npx tsc --noEmit
 npx vite build
 ```
 
-**Schema heads.** Ingestion: `019_image_vision_strategy`. Retrieval: `017_golden_dataset_reference_contexts`. Confirm with
+**Schema heads.** Ingestion: `021_structured_strategy`. Retrieval: `020_guard_libraries`. Confirm with
 `uv run alembic current` from the matching `backend` directory, or read the `alembic_version` table.
 
 **Observability assets.** `python otel/grafana/apply.py --dry-run` validates the three dashboards and

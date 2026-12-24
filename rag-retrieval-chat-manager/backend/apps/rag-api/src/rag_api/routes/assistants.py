@@ -24,6 +24,11 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request, Response
+from rag_shared.ingestion_client import (
+    IngestionContractError,
+    IngestionHTTPError,
+    get_ingestion_client,
+)
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from rag_api.session_close import SessionNotFound, close_session
@@ -49,7 +54,7 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["assistants"])
 
-_INGESTION_TIMEOUT_S = 10.0
+
 _STREAM_MEDIA_TYPE = "text/event-stream"
 
 
@@ -121,9 +126,6 @@ def _session_uuid(explicit: str | None, fallback: str | None) -> uuid.UUID | Non
     return None
 
 
-def _headers(settings: Settings) -> dict[str, str]:
-    return {"X-API-Key": settings.api_key} if settings.api_key else {}
-
 
 def _last_user_message(messages: list[OpenAIMessage]) -> str:
     for message in reversed(messages):
@@ -147,11 +149,8 @@ def _last_user_message(messages: list[OpenAIMessage]) -> str:
 async def _resolve_assistant(request: Request, slug: str) -> dict[str, Any]:
     """Fetch the pipeline by slug and resolve the stores its strategy reads."""
     settings: Settings = request.app.state.settings
-    base = settings.ingestion_service_url.rstrip("/")
-    url = f"{base}/api/pipelines/by-slug/{slug}"
     try:
-        async with httpx.AsyncClient(timeout=_INGESTION_TIMEOUT_S) as client:
-            response = await client.get(url, headers=_headers(settings))
+        pipeline = await get_ingestion_client(settings).get_pipeline_by_slug_async(slug)
     except httpx.RequestError as exc:
         logger.error("assistant resolve failed slug=%s error=%s", slug, exc)
         raise HTTPException(
@@ -161,19 +160,28 @@ async def _resolve_assistant(request: Request, slug: str) -> dict[str, Any]:
                 "message": f"Cannot reach the ingestion service: {exc}",
             },
         )
-
-    if response.status_code == 404:
+    except IngestionContractError as exc:
+        logger.error("assistant contract failed slug=%s error=%s", slug, exc)
         raise HTTPException(
-            status_code=404,
-            detail={"code": "ASSISTANT_NOT_FOUND", "message": f"No assistant has the slug '{slug}'."},
-        )
-    if response.status_code != 200:
+            status_code=502,
+            detail={
+                "code": "INGESTION_SERVICE_ERROR",
+                "message": f"Ingestion service returned an invalid pipeline payload: {exc}",
+            },
+        ) from exc
+    except IngestionHTTPError as exc:
+        if exc.status_code == 404:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": "ASSISTANT_NOT_FOUND",
+                    "message": f"No assistant has the slug '{slug}'.",
+                },
+            ) from exc
         raise HTTPException(
-            status_code=response.status_code,
-            detail={"code": "INGESTION_SERVICE_ERROR", "message": response.text[:500]},
-        )
-
-    pipeline = response.json()
+            status_code=exc.status_code if 400 <= exc.status_code < 600 else 502,
+            detail={"code": "INGESTION_SERVICE_ERROR", "message": exc.text[:500]},
+        ) from exc
     if not pipeline.get("is_assistant"):
         raise HTTPException(
             status_code=422,
@@ -189,7 +197,7 @@ async def _resolve_assistant(request: Request, slug: str) -> dict[str, Any]:
 
     product = pipeline.get("knowledge_product") or {}
     destinations = product.get("destinations") or []
-    stores = stores_for_product(destinations)
+    stores = stores_for_product(destinations, product.get("id"))
     try:
         resolve_strategy(pipeline["rag_strategy"], stores)
     except StrategyUnavailable as exc:
@@ -307,7 +315,7 @@ async def _build_chat_request(
         else product.get("text_embedding_model")
     ) or settings.embedding_model
     prompt = _resolved_prompt_for(settings, pipeline, body.prompt_template_id)
-    return ChatRequest(
+    built = ChatRequest(
         query=body.query,
         session_id=body.session_id,
         retrieval_mode=retrieval_mode,
@@ -347,6 +355,8 @@ async def _build_chat_request(
         # context always describes the pipeline that actually ran.
         pipeline_id=str(pipeline["id"]) if pipeline.get("id") else None,
     )
+    built._pipeline_context = pipeline
+    return built
 
 
 def _as_uuid(value: Any) -> uuid.UUID | None:
@@ -551,6 +561,7 @@ async def close_assistant_session(
             session_id,
             pipeline_id=str(pipeline["id"]) if pipeline.get("id") else None,
             trace_mode=normalize_trace_mode(request.headers.get(TRACE_MODE_HEADER)),
+            pipeline=pipeline,
         )
     except SessionNotFound:
         raise HTTPException(status_code=404, detail="Session not found")

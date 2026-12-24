@@ -54,6 +54,15 @@ from src.shared.db.models import (
     SourceMonitorMode,
 )
 from src.shared.db.session import get_db
+from shared_contracts.knowledge import (
+    DestinationConfigInput as SharedDestinationConfigInput,
+    KnowledgeProductCreate,
+    KnowledgeProductRead,
+    KnowledgeProductUpdate,
+    TestConnectionRequest,
+)
+
+DestinationConfigInput = SharedDestinationConfigInput
 
 logger = logging.getLogger(__name__)
 
@@ -101,43 +110,11 @@ def _destination_types() -> list[dict[str, Any]]:
 
 # ── Pydantic Request Models ──────────────────────────────────────────────────
 
-
-class DestinationConfigInput(BaseModel):
-    destination_type: str
-    enabled: bool = True
-    config: dict[str, Any] = Field(default_factory=dict)
-
-
-class KnowledgeProductCreateRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=128)
-    description: str | None = Field(default=None)
-    enabled: bool = True
-    monitor_mode: Literal["live", "scheduled"] = "scheduled"
-    sync_interval_seconds: int | None = Field(default=None, ge=5)
-    sync_interval_minutes: int | None = Field(default=None, ge=1)
-    source_ids: list[str] = Field(default_factory=list)
-    destinations: list[DestinationConfigInput] = Field(default_factory=list)
-    ingestion_profile_id: str | None = Field(default=None)
-
-
-class KnowledgeProductUpdateRequest(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=128)
-    description: str | None = Field(default=None)
-    enabled: bool | None = Field(default=None)
-    monitor_mode: Literal["live", "scheduled"] | None = Field(default=None)
-    sync_interval_seconds: int | None = Field(default=None, ge=5)
-    sync_interval_minutes: int | None = Field(default=None, ge=1)
-    source_ids: list[str] | None = Field(default=None)
-    destinations: list[DestinationConfigInput] | None = Field(default=None)
+DestinationConfigInput = SharedDestinationConfigInput
 
 
 class DestinationToggleRequest(BaseModel):
     enabled: bool
-
-
-class TestConnectionRequest(BaseModel):
-    destination_type: str
-    config: dict[str, Any]
 
 
 class ApplyProfileRequest(BaseModel):
@@ -183,7 +160,9 @@ async def _counters_for(db: AsyncSession, product_ids: list[uuid.UUID]) -> dict[
     return out
 
 
-def _product_to_dict(product: KnowledgeProduct, counters: dict[str, int] | None = None) -> dict[str, Any]:
+def _product_to_dict(
+    product: KnowledgeProduct, counters: dict[str, int] | None = None
+) -> KnowledgeProductRead:
     sources_data = []
     for s_link in product.sources or []:
         if s_link.source:
@@ -243,7 +222,7 @@ def _product_to_dict(product: KnowledgeProduct, counters: dict[str, int] | None 
         )
 
     mode = product.monitor_mode.value if hasattr(product.monitor_mode, "value") else str(product.monitor_mode)
-    return {
+    payload = {
         "id": str(product.id),
         "name": product.name,
         "description": product.description,
@@ -287,6 +266,7 @@ def _product_to_dict(product: KnowledgeProduct, counters: dict[str, int] | None 
         "pipelines": pipelines_data,
         **(counters or _EMPTY_COUNTERS),
     }
+    return KnowledgeProductRead.model_validate(payload)
 
 
 # ── Store isolation ──────────────────────────────────────────────────────────
@@ -664,7 +644,7 @@ async def list_litellm_models(
     }
 
 
-@router.get("")
+@router.get("", response_model=list[KnowledgeProductRead])
 async def list_knowledge_products(db: AsyncSession = Depends(get_db)):
     """List all Knowledge Products with their source buckets, destinations and counters."""
     result = await db.execute(
@@ -681,9 +661,9 @@ async def list_knowledge_products(db: AsyncSession = Depends(get_db)):
     return [_product_to_dict(p, counters.get(p.id)) for p in products]
 
 
-@router.post("", status_code=201)
+@router.post("", response_model=KnowledgeProductRead, status_code=201)
 async def create_knowledge_product(
-    req: KnowledgeProductCreateRequest, db: AsyncSession = Depends(get_db)
+    req: KnowledgeProductCreate, db: AsyncSession = Depends(get_db)
 ):
     """Create a Knowledge Product and start ingesting it immediately."""
     existing = await db.execute(select(KnowledgeProduct).where(KnowledgeProduct.name == req.name))
@@ -842,7 +822,7 @@ async def stream_product_events(product_id: uuid.UUID, db: AsyncSession = Depend
     )
 
 
-@router.get("/{product_id}")
+@router.get("/{product_id}", response_model=KnowledgeProductRead)
 async def get_knowledge_product(product_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     """Fetch one Knowledge Product."""
     product = await _load_product(db, product_id)
@@ -852,10 +832,10 @@ async def get_knowledge_product(product_id: uuid.UUID, db: AsyncSession = Depend
     return _product_to_dict(product, counters.get(product_id))
 
 
-@router.patch("/{product_id}")
+@router.patch("/{product_id}", response_model=KnowledgeProductRead)
 async def update_knowledge_product(
     product_id: uuid.UUID,
-    req: KnowledgeProductUpdateRequest,
+    req: KnowledgeProductUpdate,
     db: AsyncSession = Depends(get_db),
 ):
     """Update a Knowledge Product, its source links and its destinations."""

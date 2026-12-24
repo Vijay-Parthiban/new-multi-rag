@@ -13,6 +13,7 @@ Two kinds of source exist:
 
 - **Apache NiFi connector source** (`source_type: "minio"`) — pull from Google Drive, Amazon S3 or Azure Blob Storage through connectors.
 - **Manual Upload source** (`source_type: "minio_manual"`) — files are written straight into the source bucket from the browser.
+- **Local filesystem source** — legacy `local-*` buckets or a source whose `config.source_type` is `local_filesystem` read from `storage/local_sources/<folder_name>`; it accepts the same manual upload route and can hold structured test files (CSV, Excel, Parquet, JSON, XML, SQL).
 
 ## 2. UI Layout and Sections
 
@@ -68,7 +69,7 @@ All on the ingestion API (host `8007`), router prefix `/api/sources` (`apps/api/
 
 ## 4. Backend Behaviour
 
-- **Create** (`create_source`): validates a unique name, derives the bucket `source-<name>-<id8>` for MinIO or `local-<folder>` for legacy local, writes the `Source` row and, for manual sources, marks `config["source_type"] = "minio_manual"`.
+- **Create** (`create_source`): validates a unique name, derives the bucket `source-<name>-<id8>` for MinIO or `local-<folder>` for legacy local, writes the `Source` row and, for manual sources, marks `config["source_type"] = "minio_manual"`. A source whose bucket starts with `local-` or whose config sets `source_type: "local_filesystem"` reads from `storage/local_sources/<folder_name>`; uploads to that local source stay on disk and the fanout reads them there.
 - **Connectors**: only `google_drive`, `s3` and `azure_blob` can be attached; any other id is `422 INVALID_CONNECTOR`. Config validation runs at sync time (`validate_airbyte_connector_config`), and a failure sets the connector `status = "error"`.
 - **Polling**: source and product pollers run inside the API process and are re-registered on create/update/pause. Pausing disables every connector; the manual-upload source has nothing to poll.
 - **Upload**: `POST /{id}/files` writes objects, recomputes size/count metrics, and calls `_trigger_pipeline_syncs`, which starts `sync_knowledge_product` for every linked product and enqueues pipeline runs. The fanout itself is not run inline.
