@@ -1,6 +1,6 @@
 # new-multi-rag — End-to-End Architecture (both projects)
 
-**Last updated:** 2026-12-23
+**Last updated:** 2026-12-24
 
 ## 1. System overview
 
@@ -37,10 +37,11 @@ backends and the Grafana provisioning assets are containers declared by the inge
    parallel to the enabled destinations: Qdrant (dense), OpenSearch (BM25), Postgres pgvector
    (relational chunks plus structured tables) and RedisVL (cache). Each product names its own
    stores (`kp_<slug>_<id8>`), so products never share a collection or index.
-5. **Change detection and purge.** ETag and size decide whether a file changed. A changed or
-   deleted file is purged from every destination that holds it, keyed on `(source_id, file_key)`.
-   Deleting a product purges all of them. A structured file's tables are dropped and its
-   `_structured_tables` rows are removed by the relational purger.
+ 5. **Change detection and purge.** ETag and size decide whether a file changed. A changed or
+    deleted file is purged from every destination that holds it, keyed on `(source_id, file_key)`.
+    Deleting a product purges all of them. A structured file's tables are dropped and its
+    `_structured_tables` rows are removed by the relational purger. A changed tick increments
+    `knowledge:sync:version:{product_id}`, and destination writes carry `store_contract_version`.
 6. **Apply Profile.** The product stores a fingerprint of the profile's chunking, modality and
    both embedding models. A different fingerprint purges the destinations and the next sync
    rewrites them, which is what a model change needs.
@@ -61,6 +62,9 @@ backends and the Grafana provisioning assets are containers declared by the inge
    `SELECT`/`WITH` query (no DML/DDL; read-only connection, 8 s statement timeout, 100-row fetch),
    executes it, and hands the rows to the normal generator. `retrieve_limit` defaults to 20. The
    legacy scrape path uses dense/sparse/hybrid modes against `scrape_embeddings`.
+   Non-image retrieval hits are cached in Redis under
+   `{cache_prefix}:ragcache:v1:{knowledge_product_id}:{sync_version}:{digest}`; generation,
+   guardrails and session memory always run per turn.
 3. **Rerank.** Optional, per pipeline (`rerank_enabled`, `rerank_model`, `rerank_top_k`). The live
    default is `nvidia-nemotron-3.5-rerank-8b`; chat fails loudly on a retired alias, while offline
    evaluation resolves judge/rerank against LiteLLM `GET /v1/model/info`, falls back to live models
@@ -164,7 +168,7 @@ called out separately. The page's `Both` choice creates two sequential runs (`se
   `init_logs()`; collector credentials live in gitignored `otel/.env`; Grafana dashboards/alerts
   are applied from `otel/grafana/apply.py` (service-account token + Prometheus/Mimir datasource).
 
-## 8. Known constraints (2026-12-23)
+## 8. Known constraints (2026-12-24)
 
 - The corpus collections are 2048-dimensional; only a 2048-dimension embedding model can write to
   them without a rebuild.
@@ -180,8 +184,9 @@ called out separately. The page's `Both` choice creates two sequential runs (`se
   judge. `eval_row_concurrency` defaults to 4.
 - Offline evaluation cannot score `image_vision` (`422 STRATEGY_NOT_EVALUABLE`), scores only the
   final answer of multi-turn rows, and does not apply a pipeline's prompt template or guardrails
-  config. Synthetic rows do not emit `question_type`/`category` metadata, so the per-category
-  aggregate is empty unless `additional_metadata` supplies it.
+  config. `structured` is evaluable and the page accepts it; synthetic rows do not emit
+  `question_type`/`category` metadata, so the per-category aggregate is empty unless
+  `additional_metadata` supplies it.
 - Uploaded dataset re-upload within a version and dataset/version deletion cascade evaluation runs;
   synthetic Regenerate is copy-on-write. Prompts and guard configs have Git-backed version
   libraries; pipelines and ingestion profiles still have no version history.

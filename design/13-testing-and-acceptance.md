@@ -23,7 +23,7 @@ Pytest config lives in `rag-retrieval-chat-manager/backend/pyproject.toml`: `tes
 | Retrieval unit | `cd rag-retrieval-chat-manager/backend && uv run pytest tests/unit -q` | Baseline in §3 |
 | Retrieval integration | `cd rag-retrieval-chat-manager/backend && DATABASE_URL=... QDRANT_URL=... uv run pytest tests/integration -q` | 13 pass when both env vars point at a live stack; otherwise skipped |
 | Retrieval guardrails unit | `uv run pytest tests/unit/test_guardrails_runner.py tests/unit/test_guardrails_aggregate.py -q` | All pass |
-| Ingestion unit | `cd rag-ingestion-manager/backend && uv run pytest -q` | 89 passed, 2 failed (baseline: async tests) |
+| Ingestion unit | `cd rag-ingestion-manager/backend && PYTHONPATH=. uv run --extra dev python -m pytest -q tests` | 89 passed |
 | Ingestion isolated file | `uv run pytest tests/test_source_webscrape.py -q` | All pass |
 | Retrieval TypeScript | `cd rag-retrieval-chat-manager/frontend && npx tsc -b` | Exit 0 |
 | Retrieval build | `cd rag-retrieval-chat-manager/frontend && npm run build` | `dist/` written, exit 0 |
@@ -34,29 +34,33 @@ Pytest config lives in `rag-retrieval-chat-manager/backend/pyproject.toml`: `tes
 
 ## 3. Retrieval unit baseline
 
-Measured on 2026-12-15 from a clean workspace (49 unit files):
+Measured on 2026-12-24 from a clean workspace (61 unit files):
 
 ```
-5 failed, 377 passed, 10 warnings in 52.27s
+438 passed, 6 warnings in 56.83s
 ```
 
-The five failures are pre-existing and unrelated to a normal change:
+The 2026-12-15 baseline (377 passed / 5 failed) is superseded; all five previously failing
+tests now pass. The gate remains **no new failure**: report any regression instead of re-pinning
+the baseline.
 
-| Test | Failure |
-|---|---|
-| `tests/unit/test_dataset_upload.py::test_parse_golden_dataset_json` | `assert 5 >= 20`; the bundled file no longer has 20 rows |
-| `tests/unit/test_golden_dataset.py::test_golden_dataset_file_structure` | `assert 5 >= 20`; same data change |
-| `tests/unit/test_sparse_client_cache.py::test_get_sparse_embedding_client_is_cached` | Patch target no longer matches the call site; `Called 0 times` |
-| `tests/unit/test_stats.py::test_chat_stats_returns_metrics` | `ChatStatItem` rejects `MagicMock` for `generation_model`, `trace_mode`, `otel_trace_id` |
-| `tests/unit/test_stats.py::test_get_chat_session_messages` | `MessageTraceInfo` rejects `MagicMock` for `route` |
-
-The gate is **no new failure**: compare the set above with the run you just did. Do not "fix" these as part of an unrelated change.
-
-The unit suite now includes the coverage/reference-context work: `test_coverage_preview.py`, `test_dataset_schema_reference_contexts.py`, `test_nonllm_context.py`, `test_runner_skips.py`, `test_eval_statistics.py`, `test_model_catalog.py`, `test_judge_failures.py`, `test_genai.py`, `test_metrics.py` and `test_otel_logs.py` (plus updated `test_synthesis.py`/`test_dataset_fabric.py`/`test_synthetic_datasets.py`). `test_structured.py` covers SQL extraction/rejection and relational-only strategy selection. The retrieval frontend typecheck (`npx tsc -b`) exits 0.
+The unit suite includes the coverage/reference-context work: `test_coverage_preview.py`,
+`test_dataset_schema_reference_contexts.py`, `test_nonllm_context.py`, `test_runner_skips.py`,
+`test_eval_statistics.py`, `test_model_catalog.py`, `test_judge_failures.py`, `test_genai.py`,
+`test_metrics.py` and `test_otel_logs.py` (plus updated `test_synthesis.py`,
+`test_dataset_fabric.py`, `test_synthetic_datasets.py`). `test_structured.py` covers SQL
+extraction/rejection and relational-only strategy selection. The retrieval frontend
+`npm run build` (`tsc -b && vite build`) passed on 2026-12-24.
 
 ## 4. Ingestion suite
 
-`uv run pytest -q` from `rag-ingestion-manager/backend` collects 91 tests over connector validation, image-embedding failure, fanout payloads, modality resolvers, profile chunking, destination schemas, knowledge-product files, LiteLLM model kinds, the SQLite-fallback ban, page yielding and webscrape source handling. Baseline on 2026-12-15: 89 passed, 2 failed — the async tests `test_do_sync.py::test` and `test_sync.py::test` fail with the pytest async-plugin message "async def functions are not natively supported". Treat these two as the documented baseline, not a new regression.
+`PYTHONPATH=. uv run --extra dev python -m pytest -q tests` from
+`rag-ingestion-manager/backend` collects 89 tests over connector validation, image-embedding
+failure, fanout payloads, modality resolvers, profile chunking, destination schemas,
+knowledge-product files, LiteLLM model kinds, the SQLite-fallback ban, page yielding and
+webscrape source handling. Measured on 2026-12-24: **89 passed** (previous async failures do not
+reproduce). Use the `--extra dev` command because the host virtualenv does not install pytest by
+default.
 
 There is no integration-directory equivalent. Live ingestion behaviour is proved by the e2e scripts in §5, which create and delete their own fixtures.
 
@@ -124,7 +128,7 @@ docker exec guardrails python /app/check_validate_api.py
 | 10 | Dataset Validator | `curl -s http://127.0.0.1:8001/api/dataset-validator/profiles/<profile>/conversations`; `PUT /profiles/<profile>/pipeline` | Conversation list from the linked pipeline; appended rows appear on the active version |
 | 11 | Uploaded Datasets | `curl -s http://127.0.0.1:8001/api/uploaded-datasets/profiles` | Profiles with versions; uploading a CSV/JSON/JSONL creates a version; rows stored under `dataset-fabric` |
 | 12 | Synthetic Datasets | `curl -s http://127.0.0.1:8001/api/synthetic-datasets/profiles`; `GET /api/synthetic-datasets/strategy-presets` | Core and strategy profiles with versions; strategy profile snapshots pipeline strategy and prefills preset; generated kind queued then ready |
-| 13 | Offline Evaluation | `curl -s http://127.0.0.1:8001/evaluate/datasets`; `GET /evaluate/datasets/<id>/coverage`; `POST /evaluate/runs` with a dataset (optionally `paired_dataset_id`); `GET /evaluate/runs/<run_id>`; `GET /evaluate/runs/<run_id>/items` | Coverage preview returns counts/predicted statuses/warnings; paired Core+strategy rows carry `benchmark_scope`; run completes; per-row scores incl. `nonllm_context_*`; undefined metrics absent with a `skipped` reason; judge failures counted |
+| 13 | Offline Evaluation | `curl -s http://127.0.0.1:8001/evaluate/datasets`; `GET /evaluate/datasets/<id>/coverage`; `POST /evaluate/runs` with a dataset (optionally `paired_dataset_id`); `GET /evaluate/runs/<run_id>`; `GET /evaluate/runs/<run_id>/items` | Coverage preview returns counts/predicted statuses/warnings; paired Core+strategy rows carry `benchmark_scope`; run completes; per-row scores incl. `nonllm_context_*`; undefined metrics absent with a `skipped` reason; judge failures counted; the page allows `structured` and blocks only `image_vision` |
 | 14 | Guard Config | `curl -s http://127.0.0.1:8001/guardrails/guards`; `/guardrails/on-fail-options`; `GET/POST /api/guard-libraries`; `GET /guardrails/configs?knowledge_product_id=<kp>` | Catalog and on-fail values; guard library versions commit, active version materializes configs and filters the Pipeline dropdown; a guard list with no item is rejected |
 | 15 | Guard Traces | `curl -s http://127.0.0.1:8001/guardrails/traces`; `/guardrails/stats` | Traces for input/retrieval/output phases; a turn with no config reads `config_id: null` and `No config`, not `500` |
 | 16 | Guard Evaluation | `curl -s -X POST http://127.0.0.1:8001/guardrails-evaluate/datasets/seed`; `GET /guardrails-evaluate/datasets`; `POST /guardrails-evaluate/runs`; `GET /guardrails-evaluate/runs/<run_id>` | Seed imports `golden/guardrails-dataset.json` (14 rows); a run stores `mode` (`service` or `pipeline`; page Both issues two sequential runs), completes on the worker, and returns aggregate metrics |
@@ -174,11 +178,32 @@ curl -s -o /dev/null -w 'retrieval web %{http_code}\n' http://127.0.0.1:5174/
 
 Several routes are gated by `api_key`; with the default empty key they are open. `/health` is public. If `API_KEY` is set, send `X-API-Key` or `?api_key=`.
 
+## 11. Live browser smoke record (2026-12-24)
+
+The full stack was started through `scripts/dev.sh` and checked in Chromium:
+
+- Every ingestion route loaded with no JavaScript errors or failed requests: `/`, `/browse`,
+  `/sources`, `/ingestion-profiles`, `/knowledge-store`.
+- Every retrieval route loaded cleanly: `/`, `/knowledge-store`, `/pipelines`, `/chat`, `/prompts`,
+  `/evaluations`, `/dataset-validator`, `/uploaded-datasets`, `/synthetic-datasets`,
+  `/golden-evaluations`, `/guardrails/config`, `/guardrails/traces`, `/guardrails/evaluation`,
+  `/upload`.
+- `Create Pipeline` with `Structured RAG KP` exposes `Structured RAG` as its only strategy option.
+- The `Structured RAG Local` chat turn `What is the total revenue_usd from orders for Widget A?`
+  returned `699.93 USD`, citing `csv_orders.csv`; `POST /api/assistants/structured-rag-local/chat/stream`
+  returned `200`.
+- Offline Evaluation with `my-resumes-kp Vector` and `Résumé synthetic vector` showed the paired
+  coverage card: `7/7 sources · 7/7 reference contexts · 7/7 answers` and an enabled run button.
+  The UI now accepts `structured` (matching the backend); `Structured RAG KP` currently has no
+  Core/strategy profiles and therefore shows the profile-required warning until datasets exist.
+- Frontend build succeeded after the Offline Evaluation gate fix.
+
 ## Recreate checklist
 
 - [ ] `backend/tests/unit` and `backend/tests/integration` exist in the retrieval workspace, with pytest configured in `pyproject.toml`.
 - [ ] The ingestion backend keeps `tests/` and the five live `scripts/e2e_*.py` checks with their documented check counts.
-- [ ] The retrieval baseline is recorded as 377 passed and the five named failures (49 unit files), and the ingestion baseline as 89 passed / 2 failed async tests, with the rule "no new failure".
+- [ ] The current baselines are recorded as 438 passed (61 unit files) and 89 passed (ingestion), with the rule "no new failure"; the legacy 2026-12-15 failure set is treated as resolved.
+- [ ] The browser smoke record covers every ingestion/retrieval route and the Structured RAG chat path.
 - [ ] Every page doc in `vijay-docs/` has one row in §7 or §8, keyed by its number.
 - [ ] The guard evaluation rows exercise both `service` and `pipeline` modes (page Both = two runs) and every aggregate metric named in §9.
 - [ ] Smoke commands name exact host ports; the frontends are opened on `127.0.0.1`.

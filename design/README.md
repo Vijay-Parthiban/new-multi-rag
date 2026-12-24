@@ -4,7 +4,7 @@ This folder is the design and implementation specification for the `new-multi-ra
 written so a coding agent can recreate both projects, database schemas, services and frontends
 from these documents plus the repository.
 
-**Last updated:** 2026-12-23. The design follows arc42 for architecture, IEEE 1016 viewpoints for
+**Last updated:** 2026-12-24. The design follows arc42 for architecture, IEEE 1016 viewpoints for
 the design description, ADRs for decisions, and AGENTS.md conventions for agent instructions
 (see `outputs/agent-ready-sdd-brief.md` for why).
 
@@ -82,6 +82,11 @@ These come from the running system and break the platform if ignored.
     `.json`, `.xml`) load as tables beside `chunks` with metadata in `_structured_tables`.
     Structured RAG generates one read-only query against those tables; `.sql` files are trusted
     ingestion input executed in the product schema.
+12. **Cross-service reads are typed and cache-versioned.** Retrieval-to-ingestion HTTP goes
+    through `rag_shared.ingestion_client.IngestionClient` and validates shared wire contracts;
+    store writes carry `STORE_CONTRACT_VERSION`, and ingestion bumps `knowledge:sync:version:<kp>`
+    so retrieval result-cache entries become unreachable after file changes. Generation,
+    guardrails and session memory are never cached as retrieval hits.
 
 ## Relationship to other documentation
 

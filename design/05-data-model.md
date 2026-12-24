@@ -219,6 +219,8 @@ intact.
 | Redis chunk cache | prefix `kp:<slug>:<id8>`; keys `{prefix}:{source_id}:{file_key}:{page}:{chunk}`, set `{prefix}:...:children`, key `{prefix}:...:summary` | `_write_redis` | cache destination readers |
 | Redis session memory | `{prefix}:memory:{session_id}`, a LIST trimmed to 20 entries, TTL 86400 s | `SessionMemory.append` | `SessionMemory.load` |
 | Redis sync lock | `knowledge:sync:lock:<product_id>`, TTL 900 s, compare-and-delete | `sync_knowledge_product` | the same function |
+| Redis sync version | `knowledge:sync:version:<product_id>`, incremented when fanout adds/updates/deletes files | `sync_knowledge_product` | retrieval result-cache key |
+| Redis retrieval result cache | `{cache_prefix}:ragcache:v1:<kp_id>:<sync_version>:<sha256>`, TTL from `cache_redisvl` (default 86400 s); non-image hits only | `rag_core.result_cache` | `RAGPipeline.retrieve` |
 | RQ queue | `eval` (`rq_eval_queue`), worker class `SimpleWorker` on Windows | `queue.enqueue` in `rag-api` | `apps/eval-worker` |
 | Ingestion queues | `file_manager:jobs`, `ingestion:pipeline:jobs`, `ingestion:sync:jobs`, `ingestion:webscrape:jobs`, `pathway_sync_queue` | `shared/queue/client.py` | `apps/worker`, `apps/pathway_worker` |
 

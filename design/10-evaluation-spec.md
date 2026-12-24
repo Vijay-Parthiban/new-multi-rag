@@ -165,7 +165,9 @@ Grafana Cloud). Rows are independent and run through `ThreadPoolExecutor` at
 `config.row_concurrency or settings.eval_row_concurrency` (`4` by default; `1` = sequential).
 A paired run adds a second same-kind dataset's items, each with `benchmark_scope` `core` or
 `strategy`; the page can filter and compare the two profile scopes. `structured` is evaluable
-through the normal pipeline path; `image_vision` remains rejected.
+through the normal pipeline path; `image_vision` remains rejected. The Offline Evaluation page
+mirrors the route: `structured` pipelines are selectable and not frozen; only `image_vision` is
+blocked by the strategy gate (a missing Core/strategy profile shows the profile-required warning).
 Each row's asyncio event loop gets its own `AsyncOpenAI` judge client and closes it when the
 loop ends, so concurrent worker threads do not share one httpx pool across loops. The run
 completes with `aggregate_run_metrics`, or fails with the error text.

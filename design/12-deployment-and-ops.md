@@ -133,6 +133,7 @@ Reads `backend/.env` then `backend/.env.local`. `.env` holds container hostnames
 | `qdrant_url`, `qdrant_api_key`, `qdrant_collection`, `qdrant_kp_url` | `http://qdrant:6333` (host `localhost:6333`), `qdrant`, `scrape_embeddings`, `""` falls back to `qdrant_url` |
 | `opensearch_url`, `opensearch_username`, `opensearch_password` | `http://localhost:9200`, `""`, `""` |
 | `ingestion_service_url`, `ingestion_database_url` | `http://localhost:8007` (container `host.docker.internal:8007`), `postgresql://ingestion:ingestion@localhost:5432/ingestion` |
+| `ingestion_cache_ttl_s`, `ingestion_http_timeout_s` | `5.0`, `15.0` (pipeline-by-slug lookup uses 10 s); metadata cache TTL 0 disables it; retrieval result cache uses the same Redis and fails open |
 | `guardrails_url`, `guardrails_timeout_s`, `guardrails_golden_dataset_path` | `http://localhost:18000`, `15.0` (`.env` `40.0`), `../../golden/guardrails-dataset.json` |
 | `pipeline_base_url`, `rag_api_key` | `http://127.0.0.1:8001`, `""` |
 | `litellm_base_url`, `openai_api_key` | `http://host.docker.internal:4000` (host `localhost:4000`), `sk-bot` |

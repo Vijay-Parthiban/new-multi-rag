@@ -1,6 +1,6 @@
 # new-multi-rag — Documentation Index
 
-**Last updated:** 2026-12-23
+**Last updated:** 2026-12-24
 
 This folder is the canonical documentation set for the `new-multi-rag` platform. Each project
 folder holds one document per frontend page plus one overall document. Service READMEs point here
@@ -60,7 +60,7 @@ rather than duplicating architecture content at the repository root.
 | LiteLLM proxy | 4000 | external (`~/CursorProjects/docker-services/litellm`) |
 | Postgres, Redis, Qdrant, MinIO, OpenSearch, OTel collector | 5432, 6379, 6333, 9000, 9200, 4317 | ingestion compose |
 
-## Current model facts (2026-12-23)
+## Current model facts (2026-12-24)
 
 - Embeddings: `nvidia-embed-nemo3.5-1B-multimodal` (2048 dimensions) for both `text_embedding_model` and `image_embedding_model`. The older `nvidia-embed-textonly` and `nvidia-embed-multimodal` reached end of life on 2026-11-23 and are not served by the proxy. Code defaults and `.env.example` use the 2048 model; check any local `.env` override.
 - The corpus collections are 2048-dimensional. The 8B model returns 4096 and needs a rebuilt collection.
@@ -94,6 +94,7 @@ rather than duplicating architecture content at the repository root.
 | Grafana provisioning assets | 2026-12 | `otel/grafana/` ships three dashboards (`rag-platform-overview`, `rag-genai-llm`, `rag-offline-evaluation`), seven alert rules and an idempotent `apply.py`; `outputs/grafana-overview.png` is the applied overview |
 | Prompt libraries | 2026-12 | Prompts are versioned per Knowledge Product in a bare Dulwich Git repo (`prompt_libraries`, `prompt_library_versions`, migration 018); each version is an editable branch/tag snapshot holding multiple templates, activation materializes active `prompt_templates`, the Pipeline dropdown reads only the active version for its Knowledge Product, and chat turns record prompt version/commit |
 | Typed service boundary and result cache | 2026-12 | Retrieval-to-ingestion calls use the pooled validated `IngestionClient` with a short metadata cache; shared contracts define runtime payloads and store fields (`STORE_CONTRACT_VERSION`); retrieval cache entries are versioned by `knowledge:sync:version:{product_id}` and invalidated on fanout changes |
+| End-to-end UI verification | 2026-12-24 | Live browser sweep across all ingestion and retrieval routes with no JS/network errors; Structured RAG chat answered from `csv_orders.csv`; Offline Evaluation showed paired `7/7` coverage and now accepts `structured` pipelines (only `image_vision` remains blocked) |
 
 ## Operations docs
 
@@ -106,3 +107,8 @@ rather than duplicating architecture content at the repository root.
 - `shared-libs/platform-common/` — API key auth, dense and sparse embedding clients, SSRF URL
   validation, Qdrant store helpers, and the retrieval hit/payload contract used by both the
   ingestion fanout and retrieval search.
+- `shared-contracts/` — cross-service wire models (`KnowledgeProductRead`, `PipelineRuntimeRead`)
+  and store contracts (`STORE_CONTRACT_VERSION`, field lists, `STRUCTURED_META_TABLE`,
+  `sync_version_key`), consumed by both backends.
+- `rag-retrieval-chat-manager/backend/libs/shared/src/rag_shared/ingestion_client.py` — pooled,
+  validated ingestion HTTP client with a 5 s metadata TTL cache.

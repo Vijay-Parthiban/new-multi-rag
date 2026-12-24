@@ -12,7 +12,7 @@ new-multi-rag/
   rag-retrieval-chat-manager/ backend (uv workspace: apps + libs) + frontend
   guardrails-service/        FastAPI + NeMo Guardrails + Guardrails AI, runs in Docker
   shared-libs/platform-common/  embeddings, qdrant, auth, contracts shared by both backends
-  shared-contracts/          cross-project schemas (consumed by the retrieval proxy and e2e contract)
+  shared-contracts/          cross-project wire schemas + storage contracts (consumed by both backends)
   otel/                      collector config (Phoenix, Langfuse, Grafana Cloud) and Grafana dashboards/alerts
   otel/grafana/              dashboards/, alerts/rules.json, apply.py, README.md
   golden/                    bundled golden datasets
@@ -54,19 +54,14 @@ Windows: every RQ worker needs `--worker-class rq.worker.SimpleWorker`; the defa
 
 ```bash
 cd rag-retrieval-chat-manager/backend && uv run pytest tests/unit -q
-cd rag-ingestion-manager/backend && uv run pytest -q
+cd rag-ingestion-manager/backend && PYTHONPATH=. uv run --extra dev python -m pytest -q tests
 cd rag-retrieval-chat-manager/frontend && npx tsc -b        # typecheck; build is `npm run build`
 cd rag-ingestion-manager/frontend && npx tsc -b
 ```
 
-Known baseline (measured 2026-12-15): the retrieval unit suite runs **377 passed and 5 failed**
-over 49 unit files. The five failures are pre-existing and unrelated: `test_dataset_upload::test_parse_golden_dataset_json`,
-`test_golden_dataset::test_golden_dataset_file_structure`,
-`test_sparse_client_cache::test_get_sparse_embedding_client_is_cached`, and two in
-`test_stats.py` (`test_chat_stats_returns_metrics`, `test_get_chat_session_messages`). The
-ingestion suite runs **89 passed and 2 failed**; both failures are the async tests
-`test_do_sync.py::test` and `test_sync.py::test` reporting that async functions are not natively
-supported. Do not "fix" these as part of an unrelated change; report them.
+Current baseline (measured 2026-12-24): the retrieval unit suite runs **438 passed**
+over 61 unit files; the ingestion suite runs **89 passed**. Both are green. Keep the rule: no
+new failure; a regression is reported, not hidden by baseline drift.
 `design/13-testing-and-acceptance.md` holds the full matrix.
 
 ## 4. Code rules
@@ -120,6 +115,9 @@ supported. Do not "fix" these as part of an unrelated change; report them.
     source files are trusted ingestion input and execute as scripts in the product schema.
 12. `eval_row_concurrency` defaults to 4 with a per-row judge client; keep one `eval` worker and
     lower concurrency only for a proxy that cannot hold concurrent judge prompts.
+13. Retrieval reads ingestion metadata through `IngestionClient` (typed shared contracts, pooled
+    clients, 5 s TTL cache); retrieval hits are cached only when non-image and only under the
+    current `knowledge:sync:version:<kp>` + `STORE_CONTRACT_VERSION` key.
 
 ## 6. Definition of done
 

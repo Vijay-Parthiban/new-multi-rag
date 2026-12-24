@@ -69,6 +69,8 @@ store.
 
 **Acceptance:** a query returns ranked passages; rerank off by default; a stream emits deltas.
 **Status:** Done; rerank is unusable until a live model replaces the EOL `nvidia-rerank`.
+2026-12-24 UI verification: `Structured RAG Local` answered `699.93 USD` from `csv_orders.csv`;
+the Create Pipeline dialog offers only `Structured RAG` for `Structured RAG KP`.
 
 ## M5 — Chat and assistants
 
@@ -146,7 +148,7 @@ the canonical schema with `reference_contexts`; files land in `dataset-fabric`.
 | Evaluation pages and run detail | `GoldenEvaluationsPage`, `EvalRunDetailPage` |
 
 **Acceptance:** a run reports retrieval, rerank, judge, judge-free context and latency blocks; undefined metrics are absent with reasons (including `no_reference_contexts`, `judge_timeout`, `judge_error`); the aggregate carries `stderr_*`/`ci95_*`, coverage and `judge_failures`/`judge_error_rate`; the coverage preview states per-family status before a run; a multi-turn row replays its turns; retired judge/rerank aliases are recorded when replaced.
-**Status:** Done; metric set as in `design/10-evaluation-spec.md`. Offline runs do not apply a pipeline prompt template or guardrails config (see known gaps).
+**Status:** Done; metric set as in `design/10-evaluation-spec.md`. Offline runs do not apply a pipeline prompt template or guardrails config (see known gaps). The Offline Evaluation page now accepts `structured` (2026-12-24 fix); only `image_vision` is refused.
 
 ## M11 — Guard evaluation
 
@@ -170,8 +172,11 @@ skipped; a rail behind an earlier block is unverified.
 | Docs: `vijay-docs/` per page, `design/` SDD set | both folders |
 | Tests: unit suites, typecheck, smoke scripts | `tests/`, `npx tsc -b` |
 | Known baselines documented | `design/13-testing-and-acceptance.md` |
+| Typed ingestion boundary, store contracts and sync-versioned retrieval result cache | `libs/shared/src/rag_shared/ingestion_client.py`, `shared-contracts/shared_contracts/storage.py`, `libs/rag-core/src/rag_core/result_cache.py` |
+| Live browser verification of all ingestion/retrieval routes and Structured RAG chat | `design/13-testing-and-acceptance.md` §11 |
 
-**Status:** Done for the current scope.
+**Status:** Done for the current scope; verified 2026-12-24 with 438 retrieval unit tests,
+89 ingestion tests, frontend build and a full browser route sweep.
 
 ## Known gaps carried into the next iteration
 
@@ -181,7 +186,7 @@ skipped; a rail behind an earlier block is unverified.
 4. GraphRAG is still not implemented. Adaptive routing and Structured RAG are implemented (ingestion migrations `020`/`021`, `structured_loader.py`, `adaptive.py`, `structured.py`); structured synthetic profiles currently use the `general` preset rather than a specialized generator.
 5. Uploaded dataset re-upload inside a version and dataset/version deletion cascade evaluation runs; synthetic Regenerate is copy-on-write. Prompt and guard configs have Git-backed libraries (migrations `018`/`020`); pipelines and ingestion profiles still have no version history.
 6. Guardrails LLM rails depend on the shared proxy and fail open on provider failures; offline judge failures are recorded and counted (`judge_timeout`/`judge_error`, `judge_failures`, `judge_error_rate`), but the affected scores are still absent.
-7. `shared-contracts` is consumed by the retrieval Knowledge Product proxy and `scripts/e2e_kp_contract.py`, not imported by the ingestion backend; wire compatibility is verified by that manual contract script.
+7. Both ingestion and retrieval import `shared-contracts` for wire/store models; `scripts/e2e_kp_contract.py` remains the HTTP wire-equality check.
 8. `eval_row_concurrency` defaults to 4 with a per-row judge client; the eval worker's stdout must still be drained to a file/supervisor, and the worker restarted after `eval_core` changes.
 9. Structured `.sql` ingestion executes trusted scripts against the product schema; generated Structured RAG SQL is guarded to one read-only SELECT/WITH but its correctness still depends on the chat model and a retry/policy failover is outside this scope.
 
@@ -201,4 +206,5 @@ Each milestone ends with its acceptance check from this file and the matching se
 - [ ] One `eval` worker, output drained to a file/supervisor, `eval_row_concurrency=4`.
 - [ ] Structured RAG and Adaptive RAG acceptance checks pass; prompt/guard libraries activate and materialize their active version.
 - [ ] Coverage preview, reference-context non-LLM metrics, model-catalog resolution and copy-on-write regeneration are in place.
+- [ ] Typed `IngestionClient`, store-contract constants and sync-versioned retrieval cache are in place; the browser smoke record is current.
 - [ ] Known gaps listed and reproduced before they are "fixed".

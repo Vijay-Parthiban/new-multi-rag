@@ -1,6 +1,6 @@
 # Running the complete platform — `two_project_run.md`
 
-**Last updated:** 2026-12-23
+**Last updated:** 2026-12-24
 
 This document is the single run guide for the whole `new-multi-rag` workspace: both backends, both
 frontends, and every dependency. Follow it top to bottom on a new machine. Sections 2 to 4 are
@@ -228,7 +228,7 @@ curl -s -H 'Authorization: Bearer sk-bot' http://localhost:4000/v1/model/info | 
 
 The proxy requires the key. It is the same value the backends send as `OPENAI_API_KEY`.
 
-| Purpose | Setting | Value used today (2026-12-15) |
+| Purpose | Setting | Value used today (2026-12-24) |
 |---|---|---|
 | Dense embeddings | `EMBEDDING_MODEL` | `nvidia-embed-nemo3.5-1B-multimodal` — 2048 dimensions, the size the existing collections carry; code default and `.env.example` match (check a local `.env` override) |
 | Page-image embeddings | `MULTIMODAL_EMBEDDING_MODEL` | `nvidia-embed-nemo3.5-1B-multimodal` — one rendered page image on a `text_images` profile |
@@ -244,7 +244,7 @@ collection. The 8B nemotron model returns 4096 dimensions, so it needs a new col
 existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every role; a local
 `.env` file can override the code defaults.
 
-### 3.5 Current state (2026-12-15)
+### 3.5 Current state (2026-12-24)
 
 - Guard evaluation runs are queued on the `eval` queue, not executed in the request: a run stores
   `mode` (`service` or `pipeline`) and `pipeline_slug`, and the page polls it. The page's `Both`
@@ -265,6 +265,8 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
   replaces the previous dataset and its runs.
 - Offline runs apply the pipeline's retrieval strategy, stores, models and session memory, but not
   its prompt template or guardrails config; guardrails are measured live and by Guard Evaluation.
+  `structured` is evaluable and the Offline Evaluation page accepts it; only `image_vision` is
+  refused.
   Judge/rerank aliases are resolved against LiteLLM `/v1/model/info` at run creation and
   replacements are stored (`judge_model_replaced`, `rerank_model_replaced`); judge failures are
   recorded as `judge_timeout`/`judge_error` and counted (`judge_failures`, `judge_error_rate`);
@@ -279,6 +281,13 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
   Cloud, and chat-turn spans go to rag-api for Dataset Validator. Credentials live in gitignored
   `otel/.env`; dashboards and alert rules live in `otel/grafana/` and are applied with
   `python otel/grafana/apply.py` (Grafana service-account token + Prometheus/Mimir datasource).
+- Retrieval-to-ingestion metadata reads use the pooled validated `IngestionClient` with a 5 s TTL
+  cache; non-image retrieval hits use Redis `{cache_prefix}:ragcache:v1:{kp}:{sync_version}:{digest}`,
+  invalidated by `knowledge:sync:version:{product_id}` increments on fanout file changes.
+- Live browser verification on 2026-12-24 loaded all ingestion/retrieval routes without JS or
+  network errors; `Structured RAG Local` answered from `csv_orders.csv`, the Create Pipeline dialog
+  exposed only `Structured RAG` for `Structured RAG KP`, and the Offline Evaluation paired coverage
+  card showed 7/7 sources, reference contexts and answers.
 - Drain the eval worker's stdout to a file/supervisor (a stalled pipe can block a run) and restart
   it after a change to `eval_core`.
 - The web scraper is optional for this documentation set: it feeds the legacy scrape collection,
@@ -499,6 +508,8 @@ The variables, and why each one matters:
 | `QDRANT_KP_URL` | The same Qdrant on 6333 | **Every assistant returns no chunks** |
 | `OPENSEARCH_URL` | OpenSearch on 9200 | The `lexical` strategy and `hybrid` fail |
 | `INGESTION_SERVICE_URL` | The ingestion API on 8007 | Assistant resolution returns 503 |
+| `INGESTION_CACHE_TTL_S` | Metadata cache TTL in seconds (default `5`; `0` disables) | Higher TTL reduces ingestion reads but delays schema/pipeline updates; cache is cleared on KP writes and expires |
+| `INGESTION_HTTP_TIMEOUT_S` | Pooled ingestion HTTP timeout (default `15`; by-slug resolution uses 10 s) | Too low returns 503/ingestion errors; assistant resolution and dataset profile lookups fail |
 | `GUARDRAILS_URL` | The guardrails service on 18000 | Guardrails silently pass every request |
 | `LITELLM_BASE_URL` | The LiteLLM proxy on 4000 | No answer, no embedding |
 | `EMBEDDING_MODEL` | A model the proxy serves | Vector search returns nothing, or the fanout fails |
@@ -1294,7 +1305,7 @@ Then run the two check suites.
 
 ```bash
 cd rag-ingestion-manager/backend
-uv run pytest tests -q                       # 91 tests: baseline 89 passed, 2 async-plugin failures
+PYTHONPATH=. uv run --extra dev python -m pytest -q tests   # 89 tests: all passed
 uv run python scripts/e2e_knowledge_fanout.py       # 21 checks
 uv run python scripts/e2e_knowledge_pause.py        # 14 checks
 uv run python scripts/e2e_ingestion_profiles.py     # 50 checks

@@ -36,6 +36,15 @@ Repository layout:
 | otel-collector | container | `4317` / `4318` | OTLP gRPC/HTTP; full traces to Phoenix and Langfuse, a redacted trace copy plus metrics and logs to Grafana Cloud, chat-turn spans to rag-api; Grafana assets under `otel/grafana/` |
 | web-scraper API | external | `8000` | Ingestion side; this service does not call it |
 
+The retrieval side reaches ingestion only through `rag_shared.ingestion_client.IngestionClient`:
+pooled sync/async `httpx` clients, `X-API-Key`, Pydantic validation against shared wire contracts,
+and a 5 s metadata TTL cache (`INGESTION_CACHE_TTL_S`; `INGESTION_HTTP_TIMEOUT_S` default 15 s).
+The resolved pipeline snapshot travels into trace and session-close, so a turn does not issue
+repeated metadata reads. Non-image retrieval hits are cached in Redis under
+`{cache_prefix}:ragcache:v1:{knowledge_product_id}:{sync_version}:{digest}`; the key includes
+`STORE_CONTRACT_VERSION` and `knowledge:sync:version:{product_id}`, which ingestion increments on
+file add/update/delete. Generation, guardrails and session memory always run per turn.
+
 The frontend's two API bases:
 
 ```
@@ -89,7 +98,7 @@ Routes without a sidebar entry:
 Browser ── POST /api/assistants/{slug}/chat/stream ──▶ rag-api :8001
                                                          │
   1. verify_api_key (no-op when API_KEY is empty)        │
-  2. resolve slug ── GET {ingestion}/api/pipelines/by-slug/{slug}
+  2. resolve slug ── GET {ingestion}/api/pipelines/by-slug/{slug} through pooled, validated `IngestionClient` (5 s metadata cache)
   3. resolve stores from the Knowledge Product destinations
   4. input guardrails  ── POST {guardrails}/validate (phase=input)
   5. rewrite a follow-up (when session memory has history)
@@ -311,8 +320,8 @@ cd ../frontend && node node_modules/vite/bin/vite.js --force --host 0.0.0.0 --po
   `reference_contexts`. Synthetic rows do not emit `question_type`/`category` metadata, so the
   per-category aggregate is empty unless `additional_metadata` supplies a label.
 - The knowledge-products proxy (`routes/knowledge.py`) is reachable but unused: the frontend calls
-  the ingestion API directly. `shared-contracts` is not imported by the ingestion backend; wire
-  compatibility is checked by `scripts/e2e_kp_contract.py`.
+  the ingestion API directly. Both backends import `shared-contracts`; wire compatibility is still
+  checked by `scripts/e2e_kp_contract.py`.
 
 ## 11. Related documentation
 

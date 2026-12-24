@@ -79,7 +79,7 @@ Two gates freeze the run button, each with an `alert alert-warn` that states the
 
 | Gate | Condition | Copy summary |
 |---|---|---|
-| Strategy | `rag_strategy` is `image_vision` | Image Vision RAG cannot be evaluated offline; scoring reads text passages. `structured` is evaluable and scores its returned rows/citations through the same pipeline path |
+| Strategy | `rag_strategy` is `image_vision` | Image Vision RAG cannot be evaluated offline; scoring reads text passages. `structured` is evaluable and scores its returned rows/citations through the same pipeline path; the page gate matches the route and does not freeze `structured` |
 | Memory | multi-turn dataset and the pipeline has no session memory | Enable a Redis destination on its Knowledge Product, or pick a single-turn dataset |
 
 The run panel's **Retrieval** line reads the selected pipeline's chunk count, rerank switch,
