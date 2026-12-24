@@ -55,13 +55,14 @@ const EVALUABLE_STRATEGIES: readonly string[] = [
   "self_rag",
   "corrective",
   "adaptive",
+  "structured",
 ];
 
 // Named once, so the check and the message can never disagree about which strategy it is.
 const VISION_STRATEGY = "image_vision";
 
 const VISION_BLOCK_MESSAGE =
-  "Image Vision RAG cannot be evaluated offline. Retrieval-to-generation scoring reads text passages, and this pipeline answers from page images. Pick a vector, keyword, hybrid, self-reflective, corrective or adaptive pipeline.";
+  "Image Vision RAG cannot be evaluated offline. Retrieval-to-generation scoring reads text passages, and this pipeline answers from page images. Pick a vector, keyword, hybrid, self-reflective, corrective, adaptive or structured pipeline.";
 
 // The two radios the page offers. A kind the selected profile does not hold is frozen,
 // not hidden, so the page says which dataset is missing.
@@ -891,7 +892,7 @@ export default function GoldenEvaluationsPage() {
   const blockMessage = strategyBlocked
     ? strategy === VISION_STRATEGY
       ? VISION_BLOCK_MESSAGE
-      : `This page cannot evaluate the '${strategy}' strategy. Pick a vector, keyword, hybrid, self-reflective, corrective or adaptive pipeline.`
+      : `This page cannot evaluate the '${strategy}' strategy. Pick a vector, keyword, hybrid, self-reflective, corrective, adaptive or structured pipeline.`
     : datasetBlocked
       ? MEMORY_BLOCK_MESSAGE
       : selectedPipeline && !selectedCoreProfile
