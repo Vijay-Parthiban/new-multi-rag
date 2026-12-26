@@ -1,4 +1,4 @@
-'''vision client for image generation using groq-vision model'''
+'''vision client for image generation using the served vision model'''
 
 from __future__ import annotations
 
@@ -12,14 +12,14 @@ logger = logging.getLogger(__name__)
 
 
 class VisionClient:
-    """Simple wrapper around OpenAI client for the groq-vision model.
+    """Simple wrapper around the served vision model.
 
     The client expects an image as raw bytes, encodes it as a data URI, and sends a
     chat completion request to the model. The response content is returned as a
     string.
     """
 
-    def __init__(self, *, base_url: str, api_key: str, model: str = "groq-vision") -> None:
+    def __init__(self, *, base_url: str, api_key: str, model: str = "og-muse-ember-1.1-vision") -> None:
         # Litellm proxy or direct OpenAI endpoint
         self._client = OpenAI(base_url=base_url.rstrip("/"), api_key=api_key)
         self._model = model

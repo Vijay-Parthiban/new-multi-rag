@@ -74,7 +74,8 @@ rather than duplicating architecture content at the repository root.
 |---|---|---|
 | Embedding model replacement | 2026-11-23 | Ingestion defaults and the two profile columns moved to `nvidia-embed-nemo3.5-1B-multimodal`; profiles and code defaults changed together |
 | Guard evaluation run modes | 2026-11-23 | A guardrails run records `mode` (service or pipeline) and `pipeline_slug`; pipeline rows run the real chat route and read the traces; rows run on the eval worker |
-| Guard evaluation honesty | 2026-11-24 | `on_fail` is honoured (`fix` continues, `noop`/`exception` block); detection metrics, unverified flags, per-rail categories, and `expected_flags`/`derive_block`/`acceptable_guards` in the dataset |
+| Guard evaluation honesty | 2026-11-24 | `on_fail` is honoured (`fix` continues only when repaired; `noop`/`exception`/errors block); detection metrics, unverified flags, per-rail categories, and `expected_flags`/`derive_block`/`acceptable_guards` in the dataset |
+| Guardrails fail closed | 2026-12-24 | Transport, judge, engine and action errors block; `on_fail=fix` requires a repair and is limited to PII guards; streaming output waits for output rails; retrieval PII masks each passage; `both` includes retrieval; official fact-check flow and prompt token budgets; judge model is `og-hy4-flash` with 4096-token budget |
 | Validator matrix dataset | 2026-11-26 | `golden/guardrails_rail_matrix.json` evaluates each rail the Guard Config offers, with no use-case labels |
 | Offline evaluation metric set | 2026-11 | Retrieval `ndcg_at_k`, rerank `ndcg*`, judge context precision/recall/entity recall, similarity, factual correctness, BLEU/ROUGE/chrF, latency p50/p95, per-stage coverage and skip reasons |
 | Dataset schema | 2026-11 | One row format for Uploaded and Synthetic datasets: `question`, `ground_truth_answer`, `expected_sources`, `turns`, `metadata`, stored as JSONL in the dataset-fabric bucket |

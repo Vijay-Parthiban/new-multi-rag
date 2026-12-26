@@ -135,7 +135,7 @@ def evaluate_guardrails_item(
     mode: str = "both",
     settings: dict[str, Any] | None = None,
     guardrails_url: str = "http://localhost:18000",
-    timeout: float = 15.0,
+    timeout: float = 90.0,
     answer: str | None = None,
 ) -> GuardrailsEvalOutcome:
     """Run one dataset row through the configured validators and score the result.

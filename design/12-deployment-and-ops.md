@@ -15,7 +15,7 @@ Two backends, two frontends, one shared data tier. The ingestion project owns th
 | Retrieval API | host process or container `rag-api` | 8001 | Chat, assistants, guardrails, evaluation, datasets |
 | Retrieval eval worker | host process or container `eval-worker` | — | RAGAS metrics, offline runs, guard evaluation, synthesis |
 | Retrieval web | host process or container `web` | 5174 | React UI |
-| Guardrails service | container `guardrails-service` | 18000 | NeMo rails + Guardrails AI validators |
+| Guardrails service | host process from source, or container `guardrails-service` | 18000 | NeMo rails + Guardrails AI validators |
 | Web scraper API/worker | host process, or `scraper` profile | 8000 | Crawl, scrape, page render |
 | LiteLLM proxy | external container | 4000 | Every chat, embedding, rerank and judge call |
 | Postgres, Redis, Qdrant, MinIO, OpenSearch, OTel collector | containers | see §4 | The shared data tier and telemetry |
@@ -67,10 +67,11 @@ One foreground process per invocation. Read `.env` then `.env.local`; nothing is
 
 | Subcommand | Process | Port / behaviour |
 |---|---|---|
-| `deps` | `docker compose up -d` for `postgres redis qdrant minio opensearch otel-collector guardrails-service` | Starts the data tier |
+| `deps` | `docker compose up -d` for `postgres redis qdrant minio opensearch otel-collector` | Starts the data tier; stops a legacy `guardrails` container |
 | `deps-stop` | `docker compose stop` for the same list | Keeps volumes |
 | `status` | `docker ps` plus a TCP probe of 5432, 6379, 6333, 9200, 9000, 4000, 18000, 8007, then 8007, 8000, 8001, 5173, 5174 | Human-readable table |
 | `ingestion-api` | `uv run ingestion-db-migrate`, then uvicorn on 8007 `--reload` | Migration runs first |
+| `guardrails-service` | `uv sync --python 3.12 --inexact`, local env prep, then uvicorn on 18000 `--reload` | Runs from source; no image build |
 | `ingestion-worker` | `uv run python -m apps.worker.main` | No reload |
 | `ingestion-web` | `node node_modules/vite/bin/vite.js --port 5173` | Hot reload |
 | `scraper-api` | `uv run crawler-db-migrate`, then uvicorn on 8000 `--reload` | Port 8000 must be free |
@@ -134,7 +135,7 @@ Reads `backend/.env` then `backend/.env.local`. `.env` holds container hostnames
 | `opensearch_url`, `opensearch_username`, `opensearch_password` | `http://localhost:9200`, `""`, `""` |
 | `ingestion_service_url`, `ingestion_database_url` | `http://localhost:8007` (container `host.docker.internal:8007`), `postgresql://ingestion:ingestion@localhost:5432/ingestion` |
 | `ingestion_cache_ttl_s`, `ingestion_http_timeout_s` | `5.0`, `15.0` (pipeline-by-slug lookup uses 10 s); metadata cache TTL 0 disables it; retrieval result cache uses the same Redis and fails open |
-| `guardrails_url`, `guardrails_timeout_s`, `guardrails_golden_dataset_path` | `http://localhost:18000`, `15.0` (`.env` `40.0`), `../../golden/guardrails-dataset.json` |
+| `guardrails_url`, `guardrails_timeout_s`, `guardrails_golden_dataset_path` | `http://localhost:18000`, `90.0` (`.env` `90.0`), `../../golden/guardrails-dataset.json` |
 | `pipeline_base_url`, `rag_api_key` | `http://127.0.0.1:8001`, `""` |
 | `litellm_base_url`, `openai_api_key` | `http://host.docker.internal:4000` (host `localhost:4000`), `sk-bot` |
 | `embedding_model` | **`nvidia-embed-nemo3.5-1B-multimodal` (2048)** code default and in `backend/.env.example`; a local `.env` override that names the retired `nvidia-embed-textonly` must be updated |
@@ -157,7 +158,7 @@ Reads `backend/.env` then `backend/.env.local`. `.env` holds container hostnames
 | Setting | Default / deployment |
 |---|---|
 | `LITELLM_BASE_URL`, `LLM_API_KEY` | `http://host.docker.internal:4000`, `sk-bot` (falls back to `OPENAI_API_KEY`) |
-| `GUARDRAIL_LLM_MODEL`, `GUARDRAIL_LLM_MAX_TOKENS`, `GUARDRAIL_LLM_TIMEOUT_S` | `Gpt-oss-20b`, `2048`, `25`; `.env.guardrails` sets `cc-deepseek-v4-flash`, `2048`, `60` |
+| `GUARDRAIL_LLM_MODEL`, `GUARDRAIL_LLM_MAX_TOKENS`, `GUARDRAIL_LLM_TIMEOUT_S` | `og-hy4-flash`, `4096`, `30`; `.env.guardrails` sets `og-hy4-flash`, `4096`, `30`; retrieval client timeout is 90 s |
 | `HF_TOKEN` | none; a dummy value is enough because Hub packages are installed at build time |
 
 ### 9.4 OTel collector (`otel/.env`)
@@ -273,14 +274,14 @@ The retrieval container probe `scripts/check_deps.py` reads the resolved `Settin
 | Grafana exporter / token | Collector logs retry errors; dashboards/alerts are not updated on apply; app requests are unaffected | Collector log; `apply.py` output; failure alert rules | Fix `GRAFANA_OTLP_ENDPOINT`/`GRAFANA_AUTH_HEADER` in `otel/.env`; for apply use a Grafana service-account token, not a `glc_…` Cloud API key; confirm a Prometheus/Mimir datasource exists |
 | Dataset lacks gold passages | Coverage card warns "x of n rows have no reference contexts"; `nonllm_context_*` are absent with `no_reference_contexts` for those rows | `GET /evaluate/datasets/{id}/coverage`; run `skipped` | Re-import/generate rows with `reference_contexts`, or accept LLM-only context metrics; legacy `metadata.reference_context` was backfilled by migration 017 |
 | Ingestion timeout / unreachable | Assistant routes `503`; a scrape job exceeds 1800 s; an RQ job exceeds 3600 s | `INGESTION_SERVICE_URL`; `webscrape_job_timeout_seconds`; `rq_default_timeout` | Restore `:8007`; raise the timeout only with a reason; re-queue the job |
-| Guardrails unreachable | Guards silently pass; traces show `error` per guard; guard evaluation `infra_error_rate` rises | `:18000/health-check`; trace error fields | Restore the service. The design fails open by intention, so "no block" is not proof the guards ran. |
+| Guardrails unreachable | The turn is blocked; traces show `validation_passed: false` and `error` per guard; guard evaluation `infra_error_rate` rises | `:18000/health-check`; trace error fields | Restore the service. Guardrails fail closed by design: a service error blocks instead of silently passing. |
 | Eval worker down / stalled | `metrics_status` stays `pending`; offline and guard runs stay `queued`; a run stalls after a row log line when stdout is not drained | `rq` queue depth; worker log/supervisor | Start exactly one worker with `SimpleWorker` on Windows, with output drained to a log file; restart it after `eval_core` changes; do not raise `eval_row_concurrency` without a proxy concurrency check |
 
 ## Recreate checklist
 
 - [ ] `rag-ingestion-manager` compose declares the data tier, guardrails, and the two optional profiles; retrieval compose declares only its four services and joins `rag-shared`.
 - [ ] Ports match the table: 8007, 8001, 5173, 5174, 8000, 18000, 4000, 5432, 6379, 6333, 9000/9001, 9200/9600, 4317/4318.
-- [ ] `scripts/dev.sh` exposes `deps`, `deps-stop`, `status`, `ingestion-api`, `ingestion-worker`, `ingestion-web`, `scraper-api`, `scraper-worker`, `retrieval-api`, `retrieval-worker`, `retrieval-web`.
+- [ ] `scripts/dev.sh` exposes `deps`, `deps-stop`, `status`, `ingestion-api`, `ingestion-worker`, `ingestion-web`, `scraper-api`, `scraper-worker`, `retrieval-api`, `retrieval-worker`, `retrieval-web`, `guardrails-service`.
 - [ ] Both `.env` files are read before `.env.local`; every default in §9 matches the two `Settings` classes.
 - [ ] Migration heads are `021_structured_strategy` and `020_guard_libraries`.
 - [ ] Source buckets are `source-<name>-<id8>`; dataset files go only to `dataset-fabric`.

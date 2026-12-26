@@ -201,8 +201,9 @@ page's Guard Config dropdown reads only the active version for that Knowledge Pr
 `routes/chat.py::_run_guardrails(config_id, phase, ...)` reads the materialized
 `guardrails_configs` row and calls `rag_shared.guardrails_client.run_guardrails_phase`, which
 POSTs the whole guard list to `{guardrails_url}/validate` in one request. A failed
-`validation_passed` blocks the turn; a transport or configuration problem is reported as
-`validation_passed: true` plus an error and does not block.
+`validation_passed` blocks the turn; a transport, judge or configuration problem fails closed
+with `validation_passed: false` plus an error and blocks the turn. The streaming route buffers
+tokens until output validation passes.
 
 - Three phases: `input` before generation, `retrieval` on the reranked passages (mask in place or
   block), `output` on the answer with the passages as fact-check evidence.
@@ -210,8 +211,10 @@ POSTs the whole guard list to `{guardrails_url}/validate` in one request. A fail
   `self_check_input`, `jailbreak_heuristics`, `template_scope` (input), `pii_retrieval` (retrieval),
   `self_check_output`, `self_check_facts` (output) as NeMo rails.
 - A pipeline's prompt template becomes the `template_scope` policy even without a config.
-- `on_fail` is `noop`, `exception` or `fix`; only `fix` rewrites text and continues. The guard
-  evaluation's `derive_block` reads the same action to decide whether a row's config blocks at all.
+- `on_fail` is `noop`, `exception` or `fix`; only `fix` rewrites text and continues, and only
+  when the service reports a repair. Only `detect_pii` and `pii_retrieval` support `fix`. The
+  guard evaluation's `derive_block` reads the same action to decide whether a row's config blocks
+  at all.
 - A blocked turn returns `GUARD_BLOCK_COPY`, stores a `route: "blocked"` latency payload and does not
   enqueue metrics.
 

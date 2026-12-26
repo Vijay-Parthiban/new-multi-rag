@@ -96,7 +96,7 @@ docker cp guardrails-service/tests/check_validate_api.py guardrails:/app/check_v
 docker exec guardrails python /app/check_validate_api.py
 ```
 
-`check_nemo_rails.py` asserts config generation, engine caching, blocked-rail mapping, masking, skipped phases and fail-open. `check_validate_api.py` checks the `/validate` contract on `127.0.0.1:8000`; two of its checks spend a judge call, so LiteLLM must be up. Set `GUARDRAILS_BASE=http://127.0.0.1:18000` to run the second from the host instead.
+`check_nemo_rails.py` asserts config generation, engine caching, blocked-rail mapping, per-passage masking, skipped phases, the official fact-check flow and fail-closed action/engine errors. `check_validate_api.py` checks the `/validate` contract on `127.0.0.1:8000`, including `on_fail=exception` and repair rules; judge checks need LiteLLM up with a served judge model. Set `GUARDRAILS_BASE=http://127.0.0.1:18000` to run the second from the host instead.
 
 ## 7. Acceptance matrix — ingestion pages
 

@@ -12,11 +12,13 @@ guard evaluation built on it. Page usage is in
 catalog, coercion, Guard building and judges; `nemo.py` holds NeMo generation and execution.
 
 Environment: `LITELLM_BASE_URL` (default `http://host.docker.internal:4000`), `LLM_API_KEY`
-(falls back to `OPENAI_API_KEY`), `GUARDRAIL_LLM_MODEL` (code default `Gpt-oss-20b`; the deployed
-`rag-ingestion-manager/.env.guardrails` sets `cc-deepseek-v4-flash`), `GUARDRAIL_LLM_TIMEOUT_S`
-(code default 25; `.env.guardrails` sets 60), `GUARDRAIL_LLM_MAX_TOKENS` (2048). `nemoguardrails`
-is imported in a `try`: without it the service still serves the validators and every rail is
-`available: false` with `unavailable_reason`.
+(falls back to `OPENAI_API_KEY`), `GUARDRAIL_LLM_MODEL` (code default `og-hy4-flash`; the deployed
+`rag-ingestion-manager/.env.guardrails` also uses `og-hy4-flash`, the stable proxy judge),
+`GUARDRAIL_LLM_TIMEOUT_S` (code default 30; `.env.guardrails` sets 30),
+`GUARDRAIL_LLM_MAX_TOKENS` (4096). The retrieval client budget is 90 s so a phase with several
+judges can finish before the client times out. `nemoguardrails` is imported in a `try`: without it
+the service still serves the validators, and a rail config fails closed with
+`unavailable_reason` instead of passing.
 
 ## 2. Endpoints
 
@@ -31,11 +33,12 @@ is imported in a `try`: without it the service still serves the validators and e
 non-empty `validators`, `query`, `answer`, `chunks`.
 
 `/validate` answers 422 for a bad list/id/parameter/`on_fail`, 500 for `EngineUnavailable`;
-the client fails open on non-200 so a broken service never blocks every turn. The response
-carries `validation_passed`, `blocked`, `blocked_by` (first failure in configured order),
-`phase`, `results` keyed by catalog id, `chunks` (retrieval repairs) and `text` (output
-repairs), both otherwise `null`, plus `skipped` and `engine_ms`. Each result carries
-`validation_passed`, `error` (transport/configuration, not a verdict), `detail` and `ms`.
+the client fails closed on any transport error, non-200 answer or unreadable body, reporting every
+guard as failed with an `error` and blocking the turn. The response carries `validation_passed`,
+`blocked`, `blocked_by` (first failure in configured order), `phase`, `results` keyed by catalog
+id, `chunks` (retrieval repairs) and `text` (input/output repairs), both otherwise `null`, plus
+`skipped` and `engine_ms`. Each result carries `validation_passed`, `error` (transport or
+configuration failure), `detail`, `repaired` (a repair actually changed the text) and `ms`.
 
 ## 3. Catalog entry
 
@@ -44,7 +47,7 @@ repairs), both otherwise `null`, plus `skipped` and `engine_ms`. Each result car
 | `id` | Stable id stored in `guardrails_configs.guards` |
 | `label`, `description`, `category` | UI text; category is `Content Safety`, `Privacy`, `Topic Control` or `Grounding` |
 | `phase`, `kind` | Phase and `local`/`model`/`llm` |
-| `framework`, `rail` | Display string; `rail: true` for a NeMo rail |
+| `framework`, `rail`, `supports_fix` | Display string; `rail: true` for a NeMo rail; only guards that can return repaired text may use `on_fail=fix` |
 | `params` | `name`, `type`, `label`, `help`, `required`, `default`, optional `min`, `max`, `options` |
 | `available`, `unavailable_reason` | Resolved at startup |
 
@@ -61,11 +64,11 @@ keeps `package` nullable. `template_scope.policy` is marked `runtime_filled: tru
 | `detect_pii` | PII Detection | both | model | Guardrails AI · Presidio | `pii_entities` (list, required) |
 | `toxic_language` | Toxic Language | both | llm | LiteLLM judge | `threshold` (0-1, 0.5), `model` |
 | `self_check_input` | Self Check Input | input | llm | NeMo | `policy` (text), `model` |
-| `jailbreak_heuristics` | Jailbreak Heuristics | input | llm | NeMo · judge | `policy`, `model` |
-| `template_scope` | Template Scope | input | llm | NeMo · judge | `policy` (template-filled), `model` |
+| `jailbreak_heuristics` | Jailbreak Heuristics | input | llm | NeMo · custom action (heuristics + judge) | `policy`, `model` |
+| `template_scope` | Template Scope | input | llm | NeMo · custom action (LiteLLM judge) | `policy` (template-filled), `model` |
 | `pii_retrieval` | PII in Retrieved Chunks | retrieval | model | NeMo · Presidio | `pii_entities`, `score_threshold` (0.2) |
 | `self_check_output` | Self Check Output | output | llm | NeMo | `policy`, `model` |
-| `self_check_facts` | Fact Check Against Sources | output | llm | NeMo · judge | `policy`, `model` |
+| `self_check_facts` | Fact Check Against Sources | output | llm | NeMo | `policy`, `model` |
 
 `PII_ENTITY_OPTIONS` holds the 18 Presidio ids both PII guards offer (email, phone, card, SSN,
 IP, person, location, date/time, URL, domain, passport, driver licence, bank number, ITIN,
@@ -80,20 +83,30 @@ Hub validators are imported at startup so `@register_validator` runs, built thro
 Each config becomes one in-memory NeMo configuration per phase (Colang 1.0); a config with no
 rail takes the legacy `config.run_validators` path and builds no engine.
 
-`self_check_input` and `self_check_output` run the library flows `"self check input"` and
-`"self check output"` with a service-supplied prompt; `pii_retrieval` runs `"detect sensitive
-data on input"` (or `"mask sensitive data on input"` when `on_fail` is `fix`);
-`jailbreak_heuristics`, `self_check_facts` and `template_scope` are generated flows calling
-`check_guard_<id>` on the shared judge.
+`self_check_input`, `self_check_output` and `self_check_facts` run the library flows
+`"self check input"`, `"self check output"` and `"self check facts"` with service-supplied prompts
+and `max_tokens: 4096` for the reasoning judge. `self_check_facts` uses the official output flow,
+with `check_facts=true` and `relevant_chunks` in the context message; `Yes` means supported.
+`pii_retrieval` runs the official Presidio flow per passage over the input slot
+(`"detect sensitive data on input"` or `"mask sensitive data on input"` when `on_fail` is `fix`):
+a check-only call does not trigger the engine's retrieval flows, which are tied to its own bot
+generation, and per-passage masking preserves passage boundaries and blank lines. The retrieval
+phase returns one masked passage per input passage, or `null` when nothing changed.
+`jailbreak_heuristics` and `template_scope` are generated flows calling `check_guard_<id>` on the
+shared judge; `jailbreak_heuristics` also runs deterministic pattern checks (including
+zero-width/Unicode normalization) before the judge. Their catalog `framework` labels say
+`custom action` rather than implying an official NeMo library rail.
 
-All judge rails score 0-1 and block above `_RAIL_THRESHOLD` (0.5); defaults live in
+Judge rails score 0-1 and block above `_RAIL_THRESHOLD` (0.5); defaults live in
 `INPUT_POLICY_LINES`, `OUTPUT_POLICY_LINES`, `JAILBREAK_RUBRIC`, `FACTS_RUBRIC`,
 `SCOPE_RUBRIC` and reach the page through `RAIL_DEFAULT_POLICIES`.
 
-Every phase runs as input rails over the text under check, because the engine fires output
-rails only for a message it generated. The output phase sends the question as user, the
-application's answer as assistant, and `relevant_chunks` / `check_facts` in a `context`
-message — which must come first or no rail runs.
+Input and retrieval checks use the input slot over the text under check. The output phase uses
+the official output slot: question as user, application answer as assistant, and
+`relevant_chunks` / `check_facts` in a `context` message that must come first or no rail runs.
+The `both` phase runs input, retrieval (when passages are supplied and a retrieval rail is
+configured), and output, merging results without letting a later clean phase overwrite an
+earlier failure.
 
 `template_guardrails(template, guards, settings)` adds `template_scope` when a template exists
 and its policy is unset, filling `policy` with the template text; an explicit policy wins. The
@@ -102,29 +115,39 @@ two self checks are deliberately not template-governed.
 `self_check_facts` without passages reports `"skipped: no retrieval context"`. A rail behind a
 block reports `"not run: an earlier rail blocked the turn"`. A guard with no place in the
 phase reports `"not run: this guard has no place in this phase"` and is never a miss. An empty
-phase returns `skipped: true`. Rail timings come from the engine's activated-rail log; a judge
-action that raised becomes `error` on that rail and the rail fails open.
+phase returns `skipped: true`. Rail timings come from the engine's activated-rail log. A judge
+action, transport or engine failure is fail-closed: it becomes `error` on that rail, marks the
+guard failed and blocks the turn.
 
 ## 6. `on_fail`
 
-`noop` stops the turn (default), `exception` stops it by raising instead of returning, and
-`fix` repairs the value (mask PII, rewrite the answer) and continues. The service reports per-rail verdicts; the turn decision lives in
+`noop` stops the turn (default), `exception` stops it by raising inside Guardrails AI (the
+service converts that `ValidationError` into a failed verdict, not an HTTP 500), and `fix`
+repairs the value (mask PII, rewrite the answer) and continues only when a repair actually
+changed the text. `fix` is accepted only for guards with `supports_fix` (`detect_pii` and
+`pii_retrieval`); save-time validation rejects it for every other guard. The service reports
+per-rail verdicts; the turn decision lives in
 `rag_shared.guardrails_client.check_blocked(results, settings)`:
 
 ```python
 actions = upgrade_settings(settings, list(results))
 for guard, res in results.items():
-    if res.get("validation_passed", True):
+    if res.get("validation_passed") is True and not res.get("error"):
         continue
-    if (actions.get(guard) or {}).get("on_fail") == "fix":
+    if res.get("error"):
+        return True, guard
+    if (actions.get(guard) or {}).get("on_fail") == "fix" and res.get("repaired") is True:
         continue
     return True, guard
 return False, None
 ```
 
-So a failed `fix` guard does not block; a missing settings entry takes `noop` and blocks;
-`noop` and `exception` are indistinguishable to the caller; and a repair's value is read from
-the service's `text` / `chunks`, not from `validation_passed`.
+So an error, a missing verdict, or a failed `fix` without a repair blocks; a missing settings
+entry takes `noop` and blocks; `noop` and `exception` both block; and a repair's value is read
+from the service's `text` / `chunks`, not from `validation_passed`. The chat route applies an
+input repair to the query before retrieval and an output repair to the answer before it is shown.
+The streaming route buffers generated tokens until the output phase passes, so unsafe or
+unrepaired text is never sent to the user.
 
 ## 7. Config rows and guard libraries
 
@@ -232,12 +255,14 @@ Skip rules, in order: config mode excludes the row's phase; the service reports 
 
 ### 9.2 Label rules
 
-- `fix`/`noop` rails report a pass when they act as configured, so detection is checked by
-  `expected_flags`, not `expected_blocked`.
+- A `fix` rail still reports `validation_passed: false` when it detects a violation, with
+  `repaired: true` when it changed the text. Detection is checked by `expected_flags`, not
+  `expected_blocked`; a `fix` without a repair blocks.
 - PII masking is checked by `expected_masked` plus returned `chunks`/`text`; a leak is a
   case-insensitive substring still present, and no returned text counts as a leak.
 - `derive_block` computes expected block as `any(on_fail != "fix" for flagged rails)`; a rail
-  reported `not run` is **unverified**, never a miss.
+  reported `not run` is **unverified**, never a miss. A `fix` rail that returned no repair is a
+  block at runtime.
 
 ## 10. Metrics (skipped rows stay out; an undefined ratio is `None`, never 0)
 

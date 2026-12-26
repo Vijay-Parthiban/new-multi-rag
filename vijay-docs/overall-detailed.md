@@ -91,12 +91,13 @@ backends and the Grafana provisioning assets are containers declared by the inge
   `guardrails_configs`. The Pipeline Guard Config dropdown reads only the active version for
   the selected Knowledge Product.
 - A config has a guard list, a mode (`input`/`output`/`both`) and per-guard settings including
-  `on_fail`. `fix` repairs the text and the turn continues; `noop` and `exception` stop it.
+  `on_fail`. `fix` continues only when the service reports a repair; `noop`, `exception`, an
+  error or a failed repair stop it. Only `detect_pii` and `pii_retrieval` support `fix`.
 - Every checked phase writes a `guardrails_traces` row: query, response, blocked flag, blocking
   guard, phase, and the per-guard results. The trace is the audit record and the input to
   pipeline-mode evaluation.
-- The service fails open on transport errors: each guard reports `error`, the turn continues, and
-  the trace shows it.
+- The service fails closed on transport errors: each guard reports `error`, the turn is blocked,
+  and the trace shows it.
 
 ## 5. Evaluation stack
 
@@ -178,7 +179,7 @@ called out separately. The page's `Both` choice creates two sequential runs (`se
 - The LiteLLM proxy serves a fixed model list and enforces provider quotas. The guardrails service
   and offline judge metrics depend on the same proxy; judge failures are recorded as
   `judge_timeout`/`judge_error` and counted (`judge_failures`, `judge_error_rate`). Guardrails
-  rails fail open on transport errors.
+  rails fail closed on transport errors and block the turn.
 - `ragas_context_entity_recall_enabled` defaults to false (slow/expensive); the judge-free
   `nonllm_context_recall`/`nonllm_context_precision` pair scores `reference_contexts` without the
   judge. `eval_row_concurrency` defaults to 4.

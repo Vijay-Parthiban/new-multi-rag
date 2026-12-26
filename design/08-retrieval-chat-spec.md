@@ -201,7 +201,7 @@ Rules:
 - A blocked phase answers with `GUARD_BLOCK_COPY[guard][phase]` (fallback `"{Phase} blocked by guardrail: <guard>."`), writes `latency_ms = {route:"blocked", blocked:true, blocked_by_guard, blocked_on}`, persists the turn with `save_trace=True` and `enqueue_metrics=False`, and writes one `guardrails_traces` row.
 - An output `fix` replaces the answer with the repaired text; a block replaces it with the blocked copy.
 - A blocked turn is not appended to session memory; replaying the canned block would poison the conversation.
-- A transport or configuration failure is recorded as `validation_passed: true` plus `error` and does not block.
+- A transport, judge or configuration failure is recorded as `validation_passed: false` plus `error` and blocks the turn. Input and output repairs are applied before retrieval or display; streaming output is buffered until output validation passes.
 
 ## 8. Session memory and query rewrite
 

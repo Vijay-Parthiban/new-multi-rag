@@ -162,8 +162,11 @@ stale copy rather than breaking the page.
 
 Chat resolves `guardrails_config_id` to a materialized row and runs `input`, `retrieval` and
 `output` phases through `guardrails-service` `/validate`. The configured `on_fail` controls
-blocking: only `fix` repairs text and continues; `noop` and `exception` stop the turn. A pipeline
-prompt template still supplies the `template_scope` policy even when no guard config is attached.
+blocking: only `fix` repairs text and continues, and only when the service reports a repair;
+`noop`, `exception`, an error or a failed repair stop the turn. Only `detect_pii` and
+`pii_retrieval` support `fix`. The streaming chat route buffers tokens until output validation
+passes. A pipeline prompt template still supplies the `template_scope` policy even when no guard
+config is attached.
 
 ## 5. Data and configuration touched
 
@@ -182,19 +185,20 @@ guard that accepts it.
 Deployment: the guardrails service is built from `../guardrails-service`, maps host port `18000`
 to container `8000`, reads `rag-ingestion-manager/.env.guardrails`, and uses
 `extra_hosts: host.docker.internal:host-gateway` so the judge reaches LiteLLM. `guardrails_url`
-defaults to `http://localhost:18000`; timeout default is `15.0` (`.env` `40.0`).
+defaults to `http://localhost:18000`; timeout default is `90.0` (`.env` `90.0`), covering a phase
+with several 30 s judge calls.
 
 ## 6. Limits and notes
 
-- A failing guard blocks the turn and replaces the answer with `GUARD_BLOCK_COPY`; a transport or
-  configuration failure fails open with `validation_passed: true` plus an error on the trace.
+- A failing guard blocks the turn and replaces the answer with `GUARD_BLOCK_COPY`; a transport,
+  judge or configuration failure fails closed with `validation_passed: false` plus an error on
+  the trace.
 - Guards are phase-scoped: input and output honour the config `mode`; the retrieval phase runs
   whenever a retrieval rail is selected, regardless of `mode`.
-- Judge models are reasoning-model sensitive. `Gpt-oss-20b`-class judges with a 512-token budget
-  answer in 1–3 s; a 160-token budget returns an empty body, and `Gpt-oss-120b` times out. The
-  deployed `.env.guardrails` uses `cc-deepseek-v4-flash`, `GUARDRAIL_LLM_MAX_TOKENS=2048` and
-  `GUARDRAIL_LLM_TIMEOUT_S=60`; an empty Judge model dropdown leaves each rail on that service
-  default.
+- Judge models are reasoning-model sensitive. The deployed `.env.guardrails` uses the stable
+  proxy judge `og-hy4-flash`, `GUARDRAIL_LLM_MAX_TOKENS=4096` and `GUARDRAIL_LLM_TIMEOUT_S=30`;
+  an empty Judge model dropdown leaves each rail on that service default. `Gpt-oss-20b` is
+  fast but its Groq deployment has a small daily request quota.
 - `template_scope` is runtime-filled and not editable. A removed validator still renders from old
   versions/traces via `LEGACY_GUARD_IDS`/readable slug.
 - One library per Knowledge Product; one active version per library. Pipelines hold the config

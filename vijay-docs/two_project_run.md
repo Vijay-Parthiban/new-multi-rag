@@ -127,30 +127,20 @@ cd rag-ingestion-manager
 docker compose up -d postgres redis qdrant minio opensearch otel-collector
 ```
 
-Wait for the health checks, then start the guardrails service. It is published on host port 18000.
+Wait for the health checks, then start the guardrails service. For local development, run it from
+source on host port 18000 (no image build):
 
 ```bash
-docker compose up -d --no-recreate guardrails-service
+cd .. && sh scripts/dev.sh guardrails-service
 ```
 
-`--no-recreate` matters. Without it compose rebuilds the shared PostgreSQL, Redis and Qdrant containers
-that the running stack already uses.
-
-The guardrails image needs network access the first time it is built. It installs the NeMo Guardrails
-engine, 13 real Guardrails Hub validators from public PyPI, and the `en_core_web_sm` spaCy model from
-GitHub releases. The build also patches two library files that pin the large `en_core_web_lg` model:
-Presidio's `conf/default.yaml`, and NeMo's `library/sensitive_data_detection/actions.py`. Both patches
-fail the build if the file changes shape. The build takes about 13 minutes from cold; later builds reuse
-the pip layer and take seconds. Rebuild it whenever `guardrails-service/pyproject.toml`, `config.py`,
-`nemo.py` or `server.py` changes:
-
-```bash
-docker compose build guardrails-service && docker compose up -d guardrails-service
-```
+`scripts/dev.sh guardrails-service` installs the Python 3.12 environment, prepares spaCy/NLTK data,
+rewrites `host.docker.internal` to localhost, and runs uvicorn with reload. A container
+`guardrails-service` remains available for deployments, but local development does not build it.
 
 The service imports its validator modules at start, so give it about 15 seconds before the first
-request. The LLM judge validator also needs LiteLLM on port 4000; the compose entry sets
-`extra_hosts: host.docker.internal:host-gateway` so the container can reach it.
+request. The LLM judge validator also needs LiteLLM on port 4000; the host command rewrites
+`host.docker.internal` to `localhost`, while the compose entry sets `extra_hosts` for containers.
 
 OpenSearch takes the longest to become healthy. Check all of them:
 
@@ -235,7 +225,7 @@ The proxy requires the key. It is the same value the backends send as `OPENAI_AP
 | Rerank | `RERANKER_MODEL` | `nvidia-nemotron-3.5-rerank-8b` — live proxy alias (code default, `.env.example` and `backend/.env`); a retired `nvidia-rerank` fails chat and is replaced by offline run creation from `/v1/model/info`, recording `rerank_model_replaced` |
 | Chat | the pipeline's `chat_model` | code default and local `.env`: `og-hy4-flash`; the pipeline may override another served model |
 | Evaluation judge | `RAGAS_JUDGE_MODEL` | `og-hy4-flash`; resolved via `GET /v1/model/info` when creating a run, replacement stored in `judge_model_replaced`; `RAGAS_CONTEXT_ENTITY_RECALL_ENABLED=false`, `EVAL_ROW_CONCURRENCY=4` |
-| Guardrail judge | `GUARDRAIL_LLM_MODEL` | `cc-deepseek-v4-flash`; `GUARDRAIL_LLM_MAX_TOKENS=2048`, `GUARDRAIL_LLM_TIMEOUT_S=60`; the Guard Config page's shared Judge model dropdown writes each model-taking guard's `model` |
+| Guardrail judge | `GUARDRAIL_LLM_MODEL` | `og-hy4-flash`; `GUARDRAIL_LLM_MAX_TOKENS=4096`, `GUARDRAIL_LLM_TIMEOUT_S=30`; the Guard Config page's shared Judge model dropdown writes each model-taking guard's `model` |
 
 The old names `nvidia-embed-textonly` and `nvidia-embed-multimodal` reached end of life on
 2026-11-23 and are no longer served. Do not set `EMBEDDING_MODEL` to `nvidia-embed-passage`
@@ -251,10 +241,10 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
   choice creates two sequential runs (`service`, then `pipeline`); only those two modes are stored.
   Run exactly one `retrieval-worker`; two workers with different code versions produce inconsistent
   numbers.
-- Guardrails judge: `.env.guardrails` sets `GUARDRAIL_LLM_MODEL=cc-deepseek-v4-flash`,
-  `GUARDRAIL_LLM_MAX_TOKENS=2048` and `GUARDRAIL_LLM_TIMEOUT_S=60`. The Guard Config page's one
-  Judge model dropdown writes `model` into each selected guard that accepts it. Guard Config
-  manages per-KP Git libraries.
+- Guardrails judge: `.env.guardrails` sets `GUARDRAIL_LLM_MODEL=og-hy4-flash`,
+  `GUARDRAIL_LLM_MAX_TOKENS=4096` and `GUARDRAIL_LLM_TIMEOUT_S=30`; the retrieval client budget is
+  90 s. The Guard Config page's one Judge model dropdown writes `model` into each selected guard
+  that accepts it. Guard Config manages per-KP Git libraries.
 - Datasets (uploaded, synthetic, validator output) live in the `dataset-fabric` bucket and never in
   a source bucket; the ingestion fanout never reads them. Every row carries the canonical
   `reference_contexts` column (migration `017`), and the judge-free
@@ -298,15 +288,16 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
 ## 4. Run the apps on the host, their dependencies in Docker
 
 **This is the mode to use while you change code.** The processes run from source with hot reload, so an
-edit takes effect on save and nothing is rebuilt. Postgres, Redis, Qdrant, MinIO, OpenSearch and the
-guardrails service stay in containers, because those are not files you edit. The scraper runs here too
-(section 4.7), so its code changes the same way.
+edit takes effect on save and nothing is rebuilt. Postgres, Redis, Qdrant, MinIO and OpenSearch stay in
+containers, because those are not files you edit. The guardrails service and scraper run here too, so
+their code changes the same way.
 
 Use one terminal per process. Each command below runs in the foreground, so its log stays readable and
 Ctrl-C stops only that one.
 
 ```bash
 sh scripts/dev.sh deps              # start every dependency container
+sh scripts/dev.sh guardrails-service # :18000, from source, no image build
 sh scripts/dev.sh ingestion-api     # :8007, with --reload
 sh scripts/dev.sh ingestion-worker
 sh scripts/dev.sh ingestion-web     # :5173
@@ -510,7 +501,7 @@ The variables, and why each one matters:
 | `INGESTION_SERVICE_URL` | The ingestion API on 8007 | Assistant resolution returns 503 |
 | `INGESTION_CACHE_TTL_S` | Metadata cache TTL in seconds (default `5`; `0` disables) | Higher TTL reduces ingestion reads but delays schema/pipeline updates; cache is cleared on KP writes and expires |
 | `INGESTION_HTTP_TIMEOUT_S` | Pooled ingestion HTTP timeout (default `15`; by-slug resolution uses 10 s) | Too low returns 503/ingestion errors; assistant resolution and dataset profile lookups fail |
-| `GUARDRAILS_URL` | The guardrails service on 18000 | Guardrails silently pass every request |
+| `GUARDRAILS_URL` | The guardrails service on 18000 | Guardrails fail closed and block every governed turn |
 | `LITELLM_BASE_URL` | The LiteLLM proxy on 4000 | No answer, no embedding |
 | `EMBEDDING_MODEL` | A model the proxy serves | Vector search returns nothing, or the fanout fails |
 | `OTEL_TRACING_ENABLED` | `true` on a host run, with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` | `false` turns tracing off silently: no span reaches Phoenix, Langfuse or the redacted Grafana copy, for a `test` turn and a `prod` turn alike, and nothing is logged |
@@ -627,7 +618,7 @@ Start in this order. Each step depends on the one before it.
 1. LiteLLM on 4000 and the LiteLLM database on 5433.
 2. The repository infrastructure: PostgreSQL, Redis, **Qdrant on 6333**, MinIO, OpenSearch, the OTel
    collector.
-3. The guardrails service in Docker, and the web scraper on the host.
+3. The guardrails service from source (`sh scripts/dev.sh guardrails-service`), and the web scraper on the host.
 4. The databases and roles, then the migrations for both backends.
 5. The ingestion API, then its two workers, then its frontend.
 6. The retrieval API, then its evaluation worker, then its frontend.
@@ -640,7 +631,7 @@ cd <external-services-dir> && docker compose up -d    # litellm:4000, postgres:5
 
 # 2. Repository infrastructure.
 cd rag-ingestion-manager && docker compose up -d postgres redis qdrant minio opensearch otel-collector
-cd rag-ingestion-manager && docker compose up -d --no-recreate guardrails-service
+cd .. && sh scripts/dev.sh guardrails-service
 
 # 3. The web scraper, on the host.
 cd web-scrapper-workspace && uv sync --all-packages && uv run playwright install chromium   # once
@@ -1373,7 +1364,7 @@ and Grafana Cloud.
 | 422 `CHAT_MODEL_REQUIRED` | No `chat_model` on the pipeline | Set it in the `Pipelines` page or through `PATCH /api/pipelines/{id}` |
 | The `Hybrid` option is missing from the strategy list | Only one of the Qdrant and OpenSearch destinations is enabled | Enable both on the product |
 | Guardrails never block | `GUARDRAILS_URL` is wrong, or the config selects no validator that can block | Check `GUARDRAILS_URL` on 18000 and `curl -s http://localhost:18000/health-check` |
-| An LLM-backed guard reports `timed out` or `Judge returned no JSON` | Those guards call LiteLLM on the host; a reasoning model can spend the whole budget before it answers | Check `LITELLM_BASE_URL`, `LLM_API_KEY`, `GUARDRAIL_LLM_MODEL`, `GUARDRAIL_LLM_MAX_TOKENS=2048` and `GUARDRAIL_LLM_TIMEOUT_S=60` in `.env.guardrails` |
+| An LLM-backed guard reports `timed out` or `Judge returned no JSON` | Those guards call LiteLLM on the host; a reasoning model can spend the whole budget before it answers | Check `LITELLM_BASE_URL`, `LLM_API_KEY`, `GUARDRAIL_LLM_MODEL=og-hy4-flash`, `GUARDRAIL_LLM_MAX_TOKENS=4096` and `GUARDRAIL_LLM_TIMEOUT_S=30` in `.env.guardrails` |
 | A guard is reported as `is not installed` | The service image is older than `guardrails-service/pyproject.toml` | Rebuild it with `docker compose build guardrails-service`, then `up -d` |
 | `metrics_status` stays `pending` | The RQ worker is not running, or it died on `os.fork()` | Start it, and add `--worker-class rq.worker.SimpleWorker` on Windows |
 | Offline run stalls after the last row log line | Worker stdout pipe is blocked / not drained | Run the worker under a supervisor with output to a file (`> worker.log 2>&1`); keep `EVAL_ROW_CONCURRENCY=1`; restart after `eval_core` changes |

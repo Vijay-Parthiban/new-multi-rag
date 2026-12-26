@@ -468,7 +468,7 @@ def _run_guardrails(
         guards.extend(template_ids)
         guard_settings.update(template_settings)
         # One rail, one generated flow. A repeated id would give the engine two flows with the
-        # same name, which it cannot parse, and the phase would answer 500 and fail open.
+        # same name, which it cannot parse, and the phase would answer 500 and fail closed.
         guards = list(dict.fromkeys(guards))
 
         if not guards:
@@ -535,12 +535,33 @@ def _chunk_texts(chunks: list[Any]) -> list[str]:
     """The passage texts for a guardrail, from chunk objects or from stored dicts.
 
     The streaming route reads its chunks from the pipeline's metadata, which holds them as
-    stored dicts, so the two routes share one conversion here.
+    stored dicts, so the two routes share one conversion here. Each passage keeps its citation
+    number, file and page, grouped by source, so the fact check can tell that pages of one
+    document support one candidate even when the reranker returned them out of order.
     """
-    return [
-        _passage_text(chunk if isinstance(chunk, RerankedChunk) else RerankedChunk.model_validate(chunk))
-        for chunk in chunks or []
-    ]
+    grouped: dict[tuple[str, str], list[str]] = {}
+    order: list[tuple[str, str]] = []
+    for index, raw in enumerate(chunks or [], 1):
+        chunk = raw if isinstance(raw, RerankedChunk) else RerankedChunk.model_validate(raw)
+        metadata = chunk.metadata if isinstance(chunk.metadata, dict) else {}
+        locator = chunk.source_locator or chunk.title or "passage"
+        source_id = str(chunk.source_id or "")
+        page = metadata.get("page_index")
+        label = f"[{index}] {locator}"
+        if isinstance(page, int):
+            label += f", page {page + 1}"
+        if source_id:
+            label += f", source {source_id[:8]}"
+        key = (source_id, locator)
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(f"{label}\n{_passage_text(chunk)}")
+    texts: list[str] = []
+    for source_id, locator in order:
+        header = f"SOURCE: {locator}" + (f" (source {source_id[:8]})" if source_id else "")
+        texts.append(header + "\n\n" + "\n\n".join(grouped[(source_id, locator)]))
+    return texts
 
 
 def _retrieval_guardrail(
@@ -649,7 +670,7 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
     ) as span:
         # ── Guardrails: input validation ─────────────────────────
         if _governed(body):
-            blocked, guard, _, _, _ = _run_guardrails(
+            blocked, guard, _, _, fixed_query = _run_guardrails(
                 settings=settings,
                 config_id=body.guardrails_config_id,
                 template_policy=policy,
@@ -692,6 +713,10 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
                     trace_id=trace_id,
                     metrics_status=metrics_status,
                 )
+            if fixed_query:
+                # A repair-capable input rail rewrote the question; the pipeline and retrieval
+                # must use the repaired text, not the original that failed the rail.
+                body.query = fixed_query
 
         try:
             result = pipeline.chat(
@@ -905,10 +930,11 @@ async def chat_stream(request: Request, body: ChatRequest):
     def _run_stream() -> None:
         token = otel_context.attach(parent_otel_ctx)
         try:
+            governed = _governed(body)
             # ── Guardrails: input validation (stream) ────────────
-            if _governed(body):
+            if governed:
                 _emit(f'data: {json.dumps({"type": "status", "message": "Checking guardrails..."})}\n\n')
-                blocked, guard, _, _, _ = _run_guardrails(
+                blocked, guard, _, _, fixed_query = _run_guardrails(
                     settings=settings,
                     config_id=body.guardrails_config_id,
                     template_policy=policy,
@@ -942,6 +968,8 @@ async def chat_stream(request: Request, body: ChatRequest):
                         f'data: {json.dumps({"type": "session", "session_id": str(sid), "message_id": str(msg_id), "route": "blocked", "metrics_status": "skipped"})}\n\n'
                     )
                     return
+                if fixed_query:
+                    body.query = fixed_query
 
             effective_route = "normal"
 
@@ -987,6 +1015,13 @@ async def chat_stream(request: Request, body: ChatRequest):
                     for event in gen:
                         if event.type == "done":
                             final_metadata = event.metadata or {}
+                            if governed:
+                                continue
+                        if governed and event.type == "token":
+                            # Do not expose generated tokens before the output rails have run.
+                            # The finished answer is validated below and emitted once, after it
+                            # passes (or replaced by the blocked answer).
+                            continue
 
                         payload = {"type": event.type}
                         if event.message:
@@ -1042,7 +1077,7 @@ async def chat_stream(request: Request, body: ChatRequest):
                 out_guard: str | None = None
 
                 # ── Guardrails: output validation (stream) ───────
-                if _governed(body):
+                if governed:
                     out_blocked, out_guard, _, _, out_fixed = _run_guardrails(
                         settings=settings,
                         config_id=body.guardrails_config_id,
@@ -1059,9 +1094,15 @@ async def chat_stream(request: Request, body: ChatRequest):
                         answer = _blocked_answer(out_guard, "output")
                         latency_ms.update(_blocked_latency(out_guard, "output"))
                     elif out_fixed:
-                        # A repair rail masked the answer. The tokens already streamed, so the
-                        # persisted answer and the final frames carry the repaired text.
+                        # The user has not seen any tokens yet; the repaired answer is what is
+                        # emitted and persisted.
                         answer = out_fixed
+
+                if governed and not out_blocked:
+                    if answer:
+                        _emit(f'data: {json.dumps({"type": "token", "content": answer})}\n\n')
+                    done_metadata = {**final_metadata, "answer": answer}
+                    _emit(f'data: {json.dumps({"type": "done", "metadata": done_metadata})}\n\n')
 
                 record_chat(
                     latency_ms=latency_ms,

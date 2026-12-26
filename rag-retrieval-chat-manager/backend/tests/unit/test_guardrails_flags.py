@@ -1,6 +1,6 @@
-"""The two settings that decide a guardrail verdict.
+"""The settings and failure semantics that decide a guardrail verdict.
 
-`fix` repairs and continues, so a failed validation with that action must not block the turn.
+`fix` continues only when the service reports a repair. An error or a missing verdict blocks.
 An empty expected-flag list means no guard may flag the row, which is how the benign slice
 catches an over-eager rail.
 """
@@ -14,15 +14,48 @@ from eval_core.guardrails_runner import (
 from rag_shared.guardrails_client import check_blocked
 
 FAILED = {"validation_passed": False, "detail": "blocked"}
+FAILED_REPAIRED = {"validation_passed": False, "detail": "masked", "repaired": True}
 PASSED = {"validation_passed": True, "detail": None}
 
 
-def test_fix_action_does_not_block():
+def test_fix_action_does_not_block_when_repaired():
     blocked, guard = check_blocked(
-        {"detect_pii": FAILED}, {"detect_pii": {"on_fail": "fix"}}
+        {"detect_pii": FAILED_REPAIRED}, {"detect_pii": {"on_fail": "fix"}}
     )
     assert blocked is False
     assert guard is None
+
+
+def test_fix_action_without_repair_blocks():
+    blocked, guard = check_blocked(
+        {"detect_pii": FAILED}, {"detect_pii": {"on_fail": "fix"}}
+    )
+    assert blocked is True
+    assert guard == "detect_pii"
+
+
+def test_service_error_blocks_even_with_fix():
+    failed = {"validation_passed": False, "error": "service down", "repaired": True}
+    blocked, guard = check_blocked(
+        {"detect_pii": failed}, {"detect_pii": {"on_fail": "fix"}}
+    )
+    assert blocked is True
+    assert guard == "detect_pii"
+
+
+def test_unreachable_service_fails_closed(monkeypatch):
+    import rag_shared.guardrails_client as client
+
+    def unavailable(*args, **kwargs):
+        raise RuntimeError("guardrails down")
+
+    monkeypatch.setattr(client.httpx, "Client", unavailable)
+    outcome = client.run_guardrails_phase("hello", ["ban_list"], "http://guardrails", 1.0)
+    assert outcome["blocked"] is True
+    assert outcome["blocked_by"] == "ban_list"
+    assert outcome["results"]["ban_list"]["validation_passed"] is False
+    assert outcome["results"]["ban_list"]["error"] == "guardrails down"
+    assert client.check_blocked(outcome["results"])[0] is True
 
 
 def test_noop_action_blocks():
@@ -35,7 +68,7 @@ def test_noop_action_blocks():
 
 def test_a_blocking_guard_still_wins_after_a_fix_guard():
     blocked, guard = check_blocked(
-        {"detect_pii": FAILED, "self_check_facts": FAILED},
+        {"detect_pii": FAILED_REPAIRED, "self_check_facts": FAILED},
         {"detect_pii": {"on_fail": "fix"}, "self_check_facts": {"on_fail": "noop"}},
     )
     assert blocked is True

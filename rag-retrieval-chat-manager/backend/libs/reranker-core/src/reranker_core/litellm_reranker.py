@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from functools import lru_cache
 from typing import Any
 
 from openai import OpenAI
@@ -78,6 +79,15 @@ def build_rerank_documents(
     return documents
 
 
+@lru_cache(maxsize=16)
+def _openai_client_for(base_url: str, api_key: str, client_cls: Any) -> Any:
+    return client_cls(base_url=base_url, api_key=api_key)
+
+
+def _openai_client(base_url: str, api_key: str) -> OpenAI:
+    return _openai_client_for(base_url, api_key, OpenAI)
+
+
 class LiteLLMReranker:
     """Rerank via LiteLLM proxy POST /v1/rerank (model alias e.g. nvidia-rerank)."""
 
@@ -88,9 +98,9 @@ class LiteLLMReranker:
     ) -> None:
         self.model_name = model_name
         self._vl = is_vl_rerank_model(model_name)
-        self._client = OpenAI(
-            base_url=settings.litellm_base_url.rstrip("/"),
-            api_key=settings.openai_api_key,
+        self._client = _openai_client(
+            settings.litellm_base_url.rstrip("/"),
+            settings.openai_api_key,
         )
 
     def rerank(

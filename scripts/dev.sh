@@ -3,9 +3,8 @@
 #
 # The apps hot-reload from source, so an edit to a backend or frontend file takes effect
 # without rebuilding an image. The data tier stays in containers, because Postgres, Redis,
-# Qdrant, MinIO, OpenSearch and the guardrails service are not things you edit while
-# working. The scraper moved here too: it is a host process now, so its code changes the
-# same way.
+# Qdrant, MinIO and OpenSearch are not things you edit while working. Guardrails, like
+# the scraper, moved to a host process so source edits take effect without an image build.
 #
 # Every subcommand runs ONE foreground process. Open a terminal per subcommand so each log
 # stays readable and Ctrl-C stops only that process.
@@ -25,6 +24,8 @@
 #   ./scripts/dev.sh retrieval-worker  RAGAS evaluation jobs
 #   ./scripts/dev.sh retrieval-web     :5174
 #
+#   ./scripts/dev.sh guardrails-service  :18000, runs from guardrails-service/ source
+#
 # The scraper reads `web-scrapper-workspace/.env` and then `.env.local`, which holds the
 # localhost values for a host run. It never reads `docker compose` env.
 #
@@ -39,10 +40,11 @@ RETRIEVAL="$ROOT/rag-retrieval-chat-manager"
 SCRAPER="$ROOT/web-scrapper-workspace"
 
 # The dependency containers. The ingestion compose owns the data tier, so it is the file
-# that declares them. `api`, `worker`, `pathway-worker`, `web` and the three scraper
-# services are deliberately absent: those are the host processes this script runs.
+# that declares them. `api`, `worker`, `pathway-worker`, `web`, the three scraper services
+# and `guardrails-service` are deliberately absent: those are host processes this script
+# runs.
 DEP_SERVICES=(
-  postgres redis qdrant minio opensearch otel-collector guardrails-service
+  postgres redis qdrant minio opensearch otel-collector
 )
 
 # The retrieval project reaches three things inside the ingestion stack (Postgres, Redis,
@@ -126,9 +128,14 @@ cmd_deps() {
   require_dir "$INGESTION"
   echo "Starting dependency containers from rag-ingestion-manager/docker-compose.yaml"
   ( cd "$INGESTION" && docker compose up -d "${DEP_SERVICES[@]}" )
+  if docker ps --format '{{.Names}}' | grep -qx guardrails; then
+    echo "Stopping container guardrails; run it on the host with: ./scripts/dev.sh guardrails-service"
+    ( cd "$INGESTION" && docker compose stop guardrails-service )
+  fi
   echo
   echo "LiteLLM is external to this repository. If chat or embeddings fail, start it from"
   echo "its own directory: cd ~/CursorProjects/docker-services/litellm && docker compose up -d"
+  echo "Guardrails runs on the host now: ./scripts/dev.sh guardrails-service"
 }
 
 cmd_deps_stop() {
@@ -238,6 +245,37 @@ cmd_retrieval_web() {
   exec node node_modules/vite/bin/vite.js --host 0.0.0.0 --port 5174
 }
 
+cmd_guardrails_service() {
+  local service_dir="$ROOT/guardrails-service"
+  require_dir "$service_dir"
+  if port_up 18000; then
+    echo "[guardrails-service] Port 18000 is already in use. Stop the container or process first." >&2
+    exit 1
+  fi
+  cd "$service_dir"
+  # Sync from the standalone pyproject; no Docker image is built. --inexact keeps the
+  # spaCy model package installed by prepare_local.py in the same venv.
+  uv sync --python 3.12 --inexact
+  # The container env file points at host.docker.internal; on the host LiteLLM is localhost.
+  # Parse KEY=VALUE lines instead of sourcing: the file uses CRLF line endings.
+  if [ -f "$INGESTION/.env.guardrails" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      case "$line" in ''|'#'*) continue ;; esac
+      key="${line%%=*}"
+      value="${line#*=}"
+      export "$key=$value"
+    done < "$INGESTION/.env.guardrails"
+  fi
+  LITELLM_BASE_URL="${LITELLM_BASE_URL:-http://localhost:4000}"
+  LITELLM_BASE_URL="${LITELLM_BASE_URL//host.docker.internal/localhost}"
+  export LITELLM_BASE_URL
+  export OTEL_SDK_DISABLED=true
+  uv run --no-sync --python 3.12 python prepare_local.py
+  echo "[guardrails-service] Starting uvicorn on http://localhost:18000"
+  exec uv run --no-sync --python 3.12 uvicorn server:app --host 0.0.0.0 --port 18000 --reload
+}
+
 case "${1:-}" in
   deps)              cmd_deps ;;
   deps-stop)         cmd_deps_stop ;;
@@ -250,5 +288,6 @@ case "${1:-}" in
   retrieval-api)     cmd_retrieval_api ;;
   retrieval-worker)  cmd_retrieval_worker ;;
   retrieval-web)     cmd_retrieval_web ;;
+  guardrails-service) cmd_guardrails_service ;;
   *)                 usage ;;
 esac

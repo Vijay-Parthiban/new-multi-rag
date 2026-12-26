@@ -1,5 +1,7 @@
 # syntax=docker/dockerfile:1
-# ── Builder stage ────────────────────────────────────────────────────
+# Single stage: the old builder/runtime split copied the whole Python site-packages tree
+# (~1.5 GB) between stages, which made Windows Docker builds hang for many minutes. The
+# builder adds no compilers or caches that need stripping, so keep one stage.
 # Uses python:3.12-slim because guardrails-ai, Presidio and spaCy need wheels that exist
 # for 3.12. Build-time network access is required: pip pulls the real Hub validators from
 # public PyPI, and spaCy pulls its English model from GitHub releases.
@@ -67,21 +69,8 @@ RUN mkdir -p "${NLTK_DATA}" \
 RUN touch /root/.guardrailsrc \
     && printf 'enable_metrics=false\nuse_remote_inferencing=false\n' > /root/.guardrailsrc
 
-# ── Runtime stage ────────────────────────────────────────────────────
-FROM python:3.12-slim
-
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
-ENV NLTK_DATA=/usr/local/share/nltk_data
 # Span export to the collector is not configured inside this container, so silence it.
 ENV OTEL_SDK_DISABLED=true
-
-WORKDIR /app
-
-COPY --from=builder /usr/local/lib/python3.12 /usr/local/lib/python3.12
-COPY --from=builder /usr/local/share/nltk_data /usr/local/share/nltk_data
-COPY --from=builder /usr/local/bin /usr/local/bin
-COPY --from=builder /root/.guardrailsrc /root/.guardrailsrc
 
 COPY ./config.py ./config.py
 COPY ./nemo.py ./nemo.py

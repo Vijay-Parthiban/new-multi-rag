@@ -2316,6 +2316,8 @@ export interface GuardOption {
   kind?: string;
   /** Which framework implements it, e.g. "NeMo Guardrails · LiteLLM judge". */
   framework?: string;
+  /** True when the guard can return repaired text and support on_fail=fix. */
+  supports_fix?: boolean;
   available?: boolean;
   unavailable_reason?: string | null;
   params?: GuardParam[];

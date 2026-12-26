@@ -67,6 +67,18 @@ def build_validator_specs(guards: list[str], settings: dict[str, Any] | None) ->
 TEMPLATE_RAIL_IDS: tuple[str, ...] = ("template_scope",)
 
 
+_http_clients: dict[float, Any] = {}
+
+
+def _client_for(timeout_s: float) -> Any:
+    """One pooled client per timeout: a fresh httpx client reloads the CA bundle each turn."""
+    client = _http_clients.get(timeout_s)
+    if client is None:
+        client = httpx.Client(timeout=timeout_s)
+        _http_clients[timeout_s] = client
+    return client
+
+
 def template_guardrails(
     template: str | None,
     guards: list[str],
@@ -109,7 +121,7 @@ def run_guardrails_phase(
     text: str,
     guards: list[str],
     guardrails_url: str = "http://localhost:18000",
-    timeout_s: float = 15.0,
+    timeout_s: float = 90.0,
     settings: dict[str, Any] | None = None,
     *,
     phase: str = "both",
@@ -124,9 +136,9 @@ def run_guardrails_phase(
     text, from the retrieval phase, else None), `text` (the answer with masked text, from an
     output phase whose rail repairs, else None) and `skipped` (the phase had nothing to run).
 
-    A transport failure or a rejected configuration reports every guard as passed with a
-    non-null `error`, so a misconfigured guard never blocks every chat turn. The trace records
-    the error.
+    A transport failure, a non-200 answer or an unreadable body reports every guard as failed
+    and blocks the turn. Security checks fail closed: no verdict from the service is not a pass.
+    The trace records the error so the cause is visible.
     """
     if not guards:
         return {
@@ -158,25 +170,24 @@ def run_guardrails_phase(
     def _fail(**extra: Any) -> dict[str, Any]:
         return {
             "results": {guard: {**extra} for guard in guards},
-            "blocked": False,
-            "blocked_by": None,
+            "blocked": True,
+            "blocked_by": guards[0],
             "chunks": None,
             "text": None,
             "skipped": False,
         }
 
     try:
-        with httpx.Client(timeout=timeout_s) as client:
-            resp = client.post(f"{base_url}/validate", json=payload)
+        resp = _client_for(timeout_s).post(f"{base_url}/validate", json=payload)
     except Exception as exc:
         logger.error("Guardrails service is unreachable at %s: %s", base_url, exc)
-        return _fail(validation_passed=True, error=str(exc), detail=None)
+        return _fail(validation_passed=False, error=str(exc), detail=None)
 
     if resp.status_code != 200:
         detail = resp.text[:500]
         logger.error("Guardrails service returned HTTP %s: %s", resp.status_code, detail)
         return _fail(
-            validation_passed=True,
+            validation_passed=False,
             error=f"HTTP {resp.status_code}",
             detail=detail,
         )
@@ -186,13 +197,13 @@ def run_guardrails_phase(
         results = body.get("results") or {}
     except Exception as exc:
         logger.error("Guardrails service returned an unreadable body: %s", exc)
-        return _fail(validation_passed=True, error=str(exc), detail=None)
+        return _fail(validation_passed=False, error=str(exc), detail=None)
 
-    # Report a missing validator rather than silently treating it as passed.
+    # A missing validator is not a pass; report it as a failed guard with the reason.
     for guard in guards:
         results.setdefault(
             guard,
-            {"validation_passed": True, "error": "validator missing from the response", "detail": None},
+            {"validation_passed": False, "error": "validator missing from the response", "detail": None},
         )
 
     return {
@@ -209,15 +220,14 @@ def run_guardrails_check(
     text: str,
     guards: list[str],
     guardrails_url: str = "http://localhost:18000",
-    timeout_s: float = 15.0,
+    timeout_s: float = 90.0,
     settings: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Validate text against guardrails-service for the given validator ids.
 
     Returns one entry per validator id with `validation_passed`, `error` and `detail`.
-    A transport failure or a rejected configuration reports `validation_passed: True` with a
-    non-null `error`, so a misconfigured guard never blocks every chat turn. The trace records
-    the error.
+    A transport failure or a rejected configuration reports `validation_passed: False` with a
+    non-null `error`, so the caller blocks the turn. The trace records the error.
     """
     return run_guardrails_phase(text, guards, guardrails_url, timeout_s, settings)["results"]
 
@@ -228,15 +238,21 @@ def check_blocked(
 ) -> tuple[bool, str | None]:
     """Check if any guard blocked the text.
 
-    A failed validation stops the turn, except when its action is `fix`: that action repairs
-    the value (masked PII, for example) and the turn continues. `noop` and `exception` both
-    stop it, which is what the guard catalogue says they do.
+    A failed validation stops the turn. A `fix` guard continues only when the service reports
+    that it actually repaired the text (`repaired: true`); an error, a missing verdict, or a
+    `fix` that returned no repair blocks. `noop` and `exception` both block.
     """
     actions = upgrade_settings(settings, list(results))
     for guard, res in results.items():
-        if res.get("validation_passed", True):
+        if res.get("validation_passed") is True and not res.get("error"):
             continue
-        if (actions.get(guard) or {}).get("on_fail") == "fix":
+        if res.get("error"):
+            return True, guard
+        if (
+            res.get("validation_passed") is False
+            and (actions.get(guard) or {}).get("on_fail") == "fix"
+            and res.get("repaired") is True
+        ):
             continue
         return True, guard
     return False, None

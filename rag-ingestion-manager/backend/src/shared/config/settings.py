@@ -92,10 +92,10 @@ class Settings(BaseSettings):
     # Vision model the model picker offers for a figure caption or a vision chat.
     # The ingestion path no longer captions anything: text_images embeds page
     # images instead.
-    caption_model: str = "groq-vision"
+    caption_model: str = "og-muse-ember-1.1-vision"
     # Chat model used for RedisVL RAPTOR summaries. Must be a model the proxy
     # serves and should be the cheap fast variant, because it runs per file.
-    summary_model: str = "Gpt-oss-20b"
+    summary_model: str = "og-muse-ember-1.1"
 
     @property
     def embedding_model_options(self) -> list[str]:

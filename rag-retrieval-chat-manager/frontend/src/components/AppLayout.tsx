@@ -41,9 +41,9 @@ const NAV: { to: string; label: string; icon: typeof IconHome; end?: boolean }[]
 ];
 
 /**
- * Persistent page wrapper: pages are always mounted, only the active
- * one is visible. This preserves component state (running pipelines,
- * in-progress uploads, form fields) across navigation.
+ * Persistent page wrapper: once a page is first visited it stays mounted, but hidden
+ * pages are not mounted at all. That keeps form state across navigation without making
+ * every page fetch its data on initial load.
  */
 function PersistentPage({
   visible,
@@ -60,6 +60,17 @@ function PersistentPage({
       {children}
     </div>
   );
+}
+
+function useMountedPages(activePage: string | null): Set<string> {
+  const [mounted, setMounted] = useState<Set<string>>(
+    () => new Set(activePage ? [activePage] : []),
+  );
+  useEffect(() => {
+    if (!activePage) return;
+    setMounted((prev) => (prev.has(activePage) ? prev : new Set(prev).add(activePage)));
+  }, [activePage]);
+  return mounted;
 }
 
 /** Extract route params from pathname since pages aren't inside <Route> */
@@ -157,6 +168,43 @@ export default function AppLayout() {
   const isViewer = params.type === "viewer";
   const isSourceDetail = params.type === "source-detail";
   const isKnowledgeProduct = params.type === "knowledge-product";
+  const activePage = isHome
+    ? "home"
+    : isBrowseExact
+      ? "browse"
+      : isSourcesExact
+        ? "sources"
+        : isKnowledgeStore
+          ? "knowledge-store"
+          : isUpload
+            ? "upload"
+            : isPipelines
+              ? "pipelines"
+              : isChat
+                ? "chat"
+                : isPrompts
+                  ? "prompts"
+                  : isEvaluations
+                    ? "evaluations"
+                    : isDatasetValidator
+                      ? "dataset-validator"
+                      : isUploadedDatasets
+                        ? "uploaded-datasets"
+                        : isSyntheticDatasets
+                          ? "synthetic-datasets"
+                          : isGoldenEvaluations
+                            ? "golden-evaluations"
+                            : isEvalRunDetail
+                              ? "eval-run-detail"
+                              : isGuardrailsConfig
+                                ? "guardrails-config"
+                                : isGuardrailsTraces
+                                  ? "guardrails-traces"
+                                  : isGuardrailsEvaluation
+                                    ? "guardrails-evaluation"
+                                    : null;
+  const mounted = useMountedPages(activePage);
+  const show = (key: string) => mounted.has(key) || activePage === key;
 
   return (
     <div className={`shell${collapsed ? " shell--collapsed" : ""}`}>
@@ -213,74 +261,107 @@ export default function AppLayout() {
       </aside>
 
       <div className="shell-body">
-        {/* ── Persistent top-level pages ── */}
-        <PersistentPage visible={isHome}>
-          <HomePage />
-        </PersistentPage>
+        {/* ── Persistent top-level pages (mounted on first visit) ── */}
+        {show("home") && (
+          <PersistentPage visible={isHome}>
+            <HomePage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isBrowseExact}>
-          <BrowsePage />
-        </PersistentPage>
-        <PersistentPage visible={isSourcesExact}>
-          <SourcesPage />
-        </PersistentPage>
+        {show("browse") && (
+          <PersistentPage visible={isBrowseExact}>
+            <BrowsePage />
+          </PersistentPage>
+        )}
+        {show("sources") && (
+          <PersistentPage visible={isSourcesExact}>
+            <SourcesPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isKnowledgeStore}>
-          <KnowledgeStorePage />
-        </PersistentPage>
+        {show("knowledge-store") && (
+          <PersistentPage visible={isKnowledgeStore}>
+            <KnowledgeStorePage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isUpload}>
-          <UploadPage />
-        </PersistentPage>
+        {show("upload") && (
+          <PersistentPage visible={isUpload}>
+            <UploadPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isPipelines}>
-          <PipelinesPage />
-        </PersistentPage>
+        {show("pipelines") && (
+          <PersistentPage visible={isPipelines}>
+            <PipelinesPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isChat}>
-          <ChatPage />
-        </PersistentPage>
+        {show("chat") && (
+          <PersistentPage visible={isChat}>
+            <ChatPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isPrompts}>
-          <PromptsPage />
-        </PersistentPage>
+        {show("prompts") && (
+          <PersistentPage visible={isPrompts}>
+            <PromptsPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isEvaluations}>
-          <EvaluationsPage />
-        </PersistentPage>
+        {show("evaluations") && (
+          <PersistentPage visible={isEvaluations}>
+            <EvaluationsPage />
+          </PersistentPage>
+        )}
 
+        {show("dataset-validator") && (
+          <PersistentPage visible={isDatasetValidator}>
+            <DatasetValidatorPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isDatasetValidator}>
-          <DatasetValidatorPage />
-        </PersistentPage>
+        {show("uploaded-datasets") && (
+          <PersistentPage visible={isUploadedDatasets}>
+            <UploadedDatasetsPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isUploadedDatasets}>
-          <UploadedDatasetsPage />
-        </PersistentPage>
+        {show("synthetic-datasets") && (
+          <PersistentPage visible={isSyntheticDatasets}>
+            <SyntheticDatasetPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isSyntheticDatasets}>
-          <SyntheticDatasetPage />
-        </PersistentPage>
+        {show("golden-evaluations") && (
+          <PersistentPage visible={isGoldenEvaluations}>
+            <GoldenEvaluationsPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isGoldenEvaluations}>
-          <GoldenEvaluationsPage />
-        </PersistentPage>
+        {show("eval-run-detail") && (
+          <PersistentPage visible={isEvalRunDetail}>
+            <EvalRunDetailPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isEvalRunDetail}>
-          <EvalRunDetailPage />
-        </PersistentPage>
+        {show("guardrails-config") && (
+          <PersistentPage visible={isGuardrailsConfig}>
+            <GuardrailsConfigPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isGuardrailsConfig}>
-          <GuardrailsConfigPage />
-        </PersistentPage>
+        {show("guardrails-traces") && (
+          <PersistentPage visible={isGuardrailsTraces}>
+            <GuardrailsTracesPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isGuardrailsTraces}>
-          <GuardrailsTracesPage />
-        </PersistentPage>
-
-        <PersistentPage visible={isGuardrailsEvaluation}>
-          <GuardrailsEvaluationPage />
-        </PersistentPage>
+        {show("guardrails-evaluation") && (
+          <PersistentPage visible={isGuardrailsEvaluation}>
+            <GuardrailsEvaluationPage />
+          </PersistentPage>
+        )}
 
         {/* Dynamic-param pages: re-mount when params change via key */}
         {isDirectory && params.name && (

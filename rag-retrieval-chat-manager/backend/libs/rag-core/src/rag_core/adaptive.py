@@ -15,6 +15,8 @@ import logging
 import re
 from typing import Any
 
+from functools import lru_cache
+
 from openai import OpenAI
 from rag_shared.config import Settings
 
@@ -52,8 +54,13 @@ The query must be a short standalone search query, not an answer or explanation.
 _ROUTE_RE = re.compile(r'"route"\s*:\s*"([a-z_]+)"', re.IGNORECASE)
 
 
+@lru_cache(maxsize=16)
+def _openai_client_for(base_url: str, api_key: str, client_cls: object) -> OpenAI:
+    return client_cls(base_url=base_url, api_key=api_key)
+
+
 def _client(settings: Settings) -> OpenAI:
-    return OpenAI(base_url=settings.litellm_base_url, api_key=settings.openai_api_key)
+    return _openai_client_for(settings.litellm_base_url, settings.openai_api_key, OpenAI)
 
 
 def _parse_json_object(text: str) -> dict[str, Any]:

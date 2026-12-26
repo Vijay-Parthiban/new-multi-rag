@@ -57,9 +57,10 @@ class Settings(BaseSettings):
     pipeline_base_url: str = "http://127.0.0.1:8001"
     # Sent as a bearer token on that call when set. The local deployment needs no key.
     rag_api_key: str = ""
-    # The LLM-backed validators need about a second each, so the round trip needs more than
-    # a couple of seconds.
-    guardrails_timeout_s: float = 15.0
+    # One judge call can take up to GUARDRAIL_LLM_TIMEOUT_S (30 s in the service), and a phase
+    # may run several rails sequentially. 90 s gives the service room to return a verdict; a
+    # timeout still fails closed.
+    guardrails_timeout_s: float = 90.0
     # Bundled guardrails golden dataset, resolved against the process working directory.
     # The service also looks in ../golden and ../../golden before it gives up.
     guardrails_golden_dataset_path: str = "../../golden/guardrails-dataset.json"
@@ -82,13 +83,13 @@ class Settings(BaseSettings):
     # nothing. 0.5 sits at the midpoint of the grader's 0 to 1 scale.
     relevance_threshold: float = 0.5
 
-    chat_model: str = "og-hy4-flash"
-    vision_model: str = "groq-vision"
-    fusion_model: str = "llama-3.3-70b-versatile"
+    chat_model: str = "og-muse-ember-1.1"
+    vision_model: str = "og-muse-ember-1.1-vision"
+    fusion_model: str = "og-muse-ember-1.1"
     chat_max_tokens: int = 35000
     chat_temperature: float = 0.2
 
-    ragas_judge_model: str = "og-hy4-flash"
+    ragas_judge_model: str = "og-muse-ember-1.1"
     # RAGAS answer_relevancy/semantic_similarity/answer_correctness need an embedding
     # model. It must be a model the LiteLLM proxy serves; the old NVIDIA embedding
     # function is degraded, so evaluation uses the collab embedding model.

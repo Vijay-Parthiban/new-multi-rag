@@ -170,6 +170,8 @@ class GuardOption(BaseModel):
     kind: str | None = None
     # Which framework implements it: Guardrails AI, NeMo Guardrails, Presidio, the LiteLLM judge.
     framework: str | None = None
+    # Only validators/rails that return repaired text may use on_fail=fix.
+    supports_fix: bool = False
     available: bool = True
     unavailable_reason: str | None = None
     params: list[GuardParamSpec] = []

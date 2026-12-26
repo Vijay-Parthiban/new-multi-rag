@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import psycopg
+from functools import lru_cache
+
 from openai import OpenAI
 from rag_shared.config import Settings
 from rag_shared.types import RerankedChunk
@@ -154,6 +156,15 @@ def _run_read_only(settings: Settings, schema: str, sql: str) -> tuple[list[str]
     return columns, [dict(zip(columns, row)) for row in rows]
 
 
+@lru_cache(maxsize=16)
+def _openai_client_for(base_url: str, api_key: str, client_cls: object) -> OpenAI:
+    return client_cls(base_url=base_url, api_key=api_key)
+
+
+def _openai_client(base_url: str, api_key: str) -> OpenAI:
+    return _openai_client_for(base_url, api_key, OpenAI)
+
+
 def answer_structured(
     settings: Settings,
     *,
@@ -186,9 +197,8 @@ def answer_structured(
 
     t0 = time.perf_counter()
     try:
-        response = OpenAI(
-            base_url=settings.litellm_base_url,
-            api_key=settings.openai_api_key,
+        response = _openai_client(
+            settings.litellm_base_url, settings.openai_api_key
         ).chat.completions.create(
             model=model or settings.chat_model,
             messages=_sql_prompt(query, safe_schema, description),

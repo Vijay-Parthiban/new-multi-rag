@@ -33,6 +33,23 @@ _REWRITE_SLACK_CHARS = 80
 # rewrite text, so a tight cap truncates the rewrite and corrupts retrieval.
 _REWRITE_MAX_TOKENS = 1024
 
+_DEFAULT_CHAT_MODEL = "og-muse-ember-1.1"
+_LEGACY_CHAT_MODELS = {
+    "og-hy4-flash",
+    "relation_extraction",
+    "Gpt-oss-20b",
+    "Gpt-oss-120b",
+}
+
+
+def _resolve_chat_model(model: str | None) -> str:
+    name = str(model or "").strip()
+    return _DEFAULT_CHAT_MODEL if not name or name in _LEGACY_CHAT_MODELS else name
+
+
+def _model_candidates(model: str) -> tuple[str, ...]:
+    return (_resolve_chat_model(model),)
+
 
 class Generator:
     def __init__(self, settings: Settings) -> None:
@@ -92,7 +109,7 @@ class Generator:
             return question
         try:
             response = self._client.chat.completions.create(
-                model=model or self._settings.chat_model,
+                model=_resolve_chat_model(model or self._settings.chat_model),
                 messages=build_query_rewrite_prompt(question, history),
                 max_tokens=_REWRITE_MAX_TOKENS,
                 temperature=0.0,
@@ -144,19 +161,34 @@ class Generator:
             if direct
             else build_rag_prompt(query, chunks, system_prompt=system_prompt, history=history)
         )
-        model_name = model or self._settings.chat_model
+        model_name = _resolve_chat_model(model or self._settings.chat_model)
         # One CLIENT span per completion, on the OTel GenAI conventions, so Grafana's AI
         # Observability panels show model, tokens and latency per call.
+        candidates = _model_candidates(model_name)
         with llm_span(
             model=model_name, base_url=self._settings.litellm_base_url
         ) as span:
-            response = self._client.chat.completions.create(
-                model=model_name,
-                messages=messages,
-                **self._sampling(
-                    max_tokens=max_tokens, temperature=temperature, top_p=top_p, top_k=top_k
-                ),
-            )
+            response = None
+            used_model = model_name
+            for candidate in candidates:
+                try:
+                    response = self._client.chat.completions.create(
+                        model=candidate,
+                        messages=messages,
+                        **self._sampling(
+                            max_tokens=max_tokens, temperature=temperature, top_p=top_p, top_k=top_k
+                        ),
+                    )
+                    used_model = candidate
+                    break
+                except Exception as exc:  # noqa: BLE001 - only rate-limited fast models have fallbacks
+                    if candidate == candidates[-1]:
+                        raise
+                    logger.warning(
+                        "chat model failed model=%s error=%s; trying fallback", candidate, exc
+                    )
+            if response is None:
+                raise RuntimeError("No chat model candidate returned a response")
             choice = response.choices[0]
             content = choice.message.content or ""
             response_usage = getattr(response, "usage", None)
@@ -177,7 +209,7 @@ class Generator:
             if isinstance(reasoning_tokens, int):
                 span.set_attribute("gen_ai.usage.reasoning.output_tokens", reasoning_tokens)
             record_genai_tokens(
-                model=model_name,
+                model=used_model,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
             )
@@ -238,7 +270,7 @@ class Generator:
             vision_answer=vision_answer,
         )
         response = self._client.chat.completions.create(
-            model=model or self._settings.fusion_model,
+            model=_resolve_chat_model(model or self._settings.fusion_model),
             messages=messages,
             **self._sampling(
                 max_tokens=max_tokens, temperature=temperature, top_p=top_p, top_k=top_k
@@ -305,15 +337,39 @@ class Generator:
         messages = build_rag_prompt(
             query, text_chunks, system_prompt=system_prompt, history=history
         )
-        stream = self._client.chat.completions.create(
-            model=model or self._settings.chat_model,
-            messages=messages,
-            **self._sampling(
-                max_tokens=max_tokens, temperature=temperature, top_p=top_p, top_k=top_k
-            ),
-            stream=True,
-        )
-        for chunk in stream:
+        model_name = _resolve_chat_model(model or self._settings.chat_model)
+        candidates = _model_candidates(model_name)
+        stream = None
+        first = None
+        iterator = None
+        for candidate in candidates:
+            try:
+                stream = self._client.chat.completions.create(
+                    model=candidate,
+                    messages=messages,
+                    **self._sampling(
+                        max_tokens=max_tokens, temperature=temperature, top_p=top_p, top_k=top_k
+                    ),
+                    stream=True,
+                )
+                iterator = iter(stream)
+                first = next(iterator, None)
+                break
+            except Exception as exc:  # noqa: BLE001 - only rate-limited fast models have fallbacks
+                if candidate == candidates[-1]:
+                    raise
+                logger.warning(
+                    "chat stream model failed model=%s error=%s; trying fallback", candidate, exc
+                )
+        if iterator is None:
+            return
+
+        def _chunks():
+            if first is not None:
+                yield first
+            yield from iterator
+
+        for chunk in _chunks():
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta

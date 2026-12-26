@@ -22,6 +22,7 @@ import urllib.request
 BASE = os.environ.get("GUARDRAILS_BASE", "http://127.0.0.1:8000")
 
 BAN = {"id": "ban_list", "params": {"banned_words": ["classified"]}, "on_fail": "noop"}
+BAN_EXCEPTION = {**BAN, "on_fail": "exception"}
 FACTS = {"id": "self_check_facts", "params": {}, "on_fail": "noop"}
 PII_FIX = {"id": "pii_retrieval", "params": {"pii_entities": ["EMAIL_ADDRESS"]}, "on_fail": "fix"}
 PII_BLOCK = {"id": "pii_retrieval", "params": {"pii_entities": ["EMAIL_ADDRESS"]}, "on_fail": "noop"}
@@ -60,6 +61,20 @@ def main() -> int:
     check("the old path blocks on the validator", body.get("blocked") is True and body.get("blocked_by") == "ban_list", str(body)[:300])
     check("the old path reports no passages", body.get("chunks") is None, str(body)[:200])
     check("the old path is not skipped", body.get("skipped") is False, str(body)[:200])
+
+    # 1b. on_fail=exception is a block verdict, not an HTTP 500.
+    status, body = post({"text": "the classified material", "phase": "input", "validators": [BAN_EXCEPTION]})
+    check(
+        "on_fail=exception answers 200 and blocks",
+        status == 200 and body.get("blocked") is True and body.get("blocked_by") == "ban_list",
+        str(body)[:300],
+    )
+    status, body = post({"validators": [{**BAN, "on_fail": "fix"}]}, "/validate-config")
+    check(
+        "fix is rejected for a validator that cannot repair",
+        status == 200 and body.get("valid") is False,
+        str(body)[:300],
+    )
 
     # 2. An output rail that the project never had: the answer against the passages.
     status, body = post(
@@ -116,6 +131,24 @@ def main() -> int:
     masked = (body.get("chunks") or [""])[0]
     check("a masked passage comes back masked", status == 200 and "rohan@example.com" not in masked, str(body)[:400])
     check("a masked passage does not block", body.get("blocked") is False, str(body)[:300])
+
+    multi = [
+        "First line.\n\nSecond line with rohan@example.com.\n\nOther passage.",
+        "Another passage with second@example.com.",
+    ]
+    status, body = post(
+        {"text": "\n\n".join(multi), "phase": "retrieval", "query": "Who?", "chunks": multi, "validators": [PII_FIX]}
+    )
+    masked_chunks = body.get("chunks") or []
+    check(
+        "masking keeps one output per passage and preserves blank lines",
+        status == 200
+        and len(masked_chunks) == 2
+        and "rohan@example.com" not in masked_chunks[0]
+        and "second@example.com" not in masked_chunks[1]
+        and "First line.\n\nSecond line" in masked_chunks[0],
+        str(body)[:400],
+    )
 
     status, body = post(
         {"text": passage, "phase": "retrieval", "query": "Who?", "chunks": [passage], "validators": [PII_BLOCK]}

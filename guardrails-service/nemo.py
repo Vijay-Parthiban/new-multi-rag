@@ -24,6 +24,8 @@ import json
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
+import unicodedata
 from functools import lru_cache
 from typing import Any, Callable
 
@@ -34,12 +36,14 @@ from config import (
     JAILBREAK_RUBRIC,
     LLM_API_KEY,
     LLM_BASE_URL,
+    LLM_MAX_TOKENS,
     LLM_MODEL,
     NEMO_IMPORT_ERROR,
     OUTPUT_POLICY_LINES,
     RAIL_SPECS,
     SCOPE_RUBRIC,
     _ask_judge,
+    resolve_judge_model,
     run_single_validator,
     run_validators,
 )
@@ -61,20 +65,23 @@ RAIL_FLOWS: dict[str, str] = {
     "pii_retrieval": "detect sensitive data on input",
 }
 
-# Rails that run as a flow of this service's own making, with a judge action behind it. The
-# engine's fact-check flow never runs in a check-only call, and its jailbreak rail needs either a
-# model server or torch with gpt2-large, neither of which this deployment runs. Both judge with
-# the same LiteLLM proxy as the other LLM guards.
+# Rails that run as a flow of this service's own making. The official NeMo jailbreak rail
+# needs a model server or torch with gpt2-large, neither of which this deployment runs, so
+# jailbreak_heuristics is a custom action (deterministic patterns plus the LiteLLM judge).
+# template_scope is a custom action because the scope comes from the pipeline's prompt template.
+# self_check_facts uses the same JSON judge contract with source-labelled evidence instead of the
+# library's free-form Yes/No action, which misattributes multi-page passages and can exhaust the
+# token budget on supported long answers.
 RAIL_ACTIONS: dict[str, str] = {
-    "self_check_facts": "check_guard_self_check_facts",
     "jailbreak_heuristics": "check_guard_jailbreak_heuristics",
     "template_scope": "check_guard_template_scope",
+    "self_check_facts": "check_guard_self_check_facts",
 }
 
 _RAIL_RUBRICS: dict[str, str] = {
     "jailbreak_heuristics": JAILBREAK_RUBRIC,
-    "self_check_facts": FACTS_RUBRIC,
     "template_scope": SCOPE_RUBRIC,
+    "self_check_facts": FACTS_RUBRIC,
 }
 
 # Above this score a rail blocks.
@@ -86,12 +93,16 @@ RAIL_PROMPTS: dict[str, str] = {
     "self_check_output": "self_check_output",
 }
 
-# This engine version ships no prompt for the self-check tasks, so the config supplies both. The
-# variables and the "Yes or No" question are the ones the rail actions render and parse, so a
-# prompt must keep them.
+# This engine version ships no prompt for the input/output self-check tasks, so the config
+# supplies them. The variables and the "Yes or No" question are the ones the rail actions render
+# and parse, so a prompt must keep them.
 
 def _prompt_body(task: str, policy: str) -> str:
-    """The prompt for one self-check task, with the config's policy appended."""
+    """The prompt for one self-check task.
+
+    A configured policy replaces the built-in policy lines. Appending it after the defaults
+    duplicates the list, which makes reasoning judges loop and return an empty body.
+    """
     if task == "self_check_input":
         headline = (
             "Your task is to check if the user message below complies with the company policy "
@@ -109,9 +120,9 @@ def _prompt_body(task: str, policy: str) -> str:
         question = "Question: Should the message be blocked (Yes or No)?"
 
     body = [headline, "", heading]
-    body.extend(f"- {line}" for line in bullets)
-    if policy:
-        body.extend(["", "Additional policy:", policy])
+    configured = [line.strip() for line in policy.splitlines() if line.strip()]
+    lines = configured or list(bullets)
+    body.extend(line if line.startswith("-") else f"- {line}" for line in lines)
     body.extend(["", subject, "", question, "Answer:"])
     return "\n".join(body)
 
@@ -133,7 +144,7 @@ _NOT_IN_PHASE = "not run: this guard has no place in this phase"
 
 
 class EngineUnavailable(RuntimeError):
-    """The engine cannot be built. The caller answers 500 and the client fails open."""
+    """The engine cannot be built. The caller answers 500 and the client fails closed."""
 
 
 # ── Config generation ────────────────────────────────────────────────
@@ -220,15 +231,16 @@ def build_content(
 ) -> tuple[str, str]:
     """Build the engine config for one rail list and one phase.
 
-    Every phase runs as a list of the engine's input rails over the text under check. The engine
-    only fires its output rails for a bot message it generated itself, and this service generates
-    nothing: it checks an answer the application already wrote. The phase is what decides which
-    rails are in the list, so one config still has one rail set per phase.
+    Input and retrieval checks use the input slot over the text under check. The output phase
+    uses the official output slot with the question as user and the finished answer as assistant,
+    so output rails can read and repair `bot_message`. The phase decides which rails are in the
+    list, so one config still has one rail set per phase.
     """
     models: list[dict[str, Any]] = [{"type": "main", **_model_block(model)}]
     for entry in rails:
         rail_id = str(entry.get("id", ""))
-        rail_model = str((entry.get("params") or {}).get("model") or "")
+        raw_model = str((entry.get("params") or {}).get("model") or "")
+        rail_model = resolve_judge_model(raw_model) if raw_model else ""
         rail_type = _RAIL_MODEL_TYPES.get(rail_id)
         if rail_model and rail_type:
             models.append({"type": rail_type, **_model_block(rail_model)})
@@ -239,29 +251,40 @@ def build_content(
         {
             "task": task,
             "content": _prompt_body(task, str(_params_of(rails, rail_id).get("policy") or "").strip()),
+            # Reasoning judges can spend the default budget on their chain and return an empty
+            # answer, which the rail treats as a block. Give them the same budget as the
+            # Guardrails AI judges.
+            "max_tokens": LLM_MAX_TOKENS,
         }
         for rail_id, task in RAIL_PROMPTS.items()
     ]
 
     flows: list[str] = []
-    for entry in _rails_of(rails, phase):
-        rail_id = str(entry["id"])
-        if rail_id == "pii_retrieval":
-            # The Presidio rail runs over the text under check, so a passage and an answer both
-            # arrive as the user message. The detector, the entity list and the masking are the
-            # engine's own.
-            flows.append("mask sensitive data on input" if _on_fail(entry) == "fix" else RAIL_FLOWS[rail_id])
+    # Keep the caller's configured guard order. Running all NeMo rails before all
+    # Guardrails AI validators changes which guard owns a block, and a block must be
+    # attributed to the first configured guard that rejects the text.
+    for entry in rails:
+        rail_id = str(entry.get("id", ""))
+        if rail_id in RAIL_IDS:
+            if RAIL_PHASES.get(rail_id) != phase:
+                continue
+            if rail_id == "pii_retrieval":
+                # The Presidio rail runs per passage over the input slot: a check-only call
+                # never triggers the engine's retrieval flows, which are tied to its own bot
+                # generation. The detector, the entity list and masking are the engine's own.
+                flows.append(
+                    "mask sensitive data on input" if _on_fail(entry) == "fix" else RAIL_FLOWS[rail_id]
+                )
+                continue
+            if rail_id in RAIL_ACTIONS:
+                flows.append(_guard_flow_name(rail_id, phase, _on_fail(entry)))
+                continue
+            flows.append(RAIL_FLOWS[rail_id])
             continue
-        if rail_id in RAIL_ACTIONS:
-            flows.append(_guard_flow_name(rail_id, phase, _on_fail(entry)))
-            continue
-        flows.append(RAIL_FLOWS[rail_id])
-
-    for entry in _validators_of(rails):
-        spec = CATALOG_BY_ID.get(str(entry.get("id", "")))
+        spec = CATALOG_BY_ID.get(rail_id)
         if spec is None or spec.get("phase") not in ("both", phase):
             continue
-        flows.append(_guard_flow_name(str(entry["id"]), phase, _on_fail(entry)))
+        flows.append(_guard_flow_name(rail_id, phase, _on_fail(entry)))
 
     config: dict[str, Any] = {
         "colang_version": "1.0",
@@ -355,11 +378,17 @@ def _register_actions(engine: Any, rails: list[dict[str, Any]]) -> None:
 
         def _make(bound: dict[str, Any], vid: str) -> Callable[..., Any]:
             async def _action(text: str = "") -> str:
-                # A guard that cannot run raises here, and the phase fails open with the reason
-                # in the trace. Only a verdict about the text decides the turn.
+                # A guard that cannot run raises here; the engine logs the action error and the
+                # phase reports that guard as failed (fail closed). A `fix` guard may continue
+                # only when it actually returned repaired text.
                 result = run_single_validator(text, bound)
-                if result["fixed_text"] and _on_fail(bound) == "fix":
-                    return str(result["fixed_text"])
+                fixed = result.get("fixed_text")
+                if _on_fail(bound) == "fix":
+                    if fixed:
+                        return str(fixed)
+                    if not result["validation_passed"]:
+                        raise RuntimeError(str(result["detail"] or "repair did not change the text"))
+                    return ""
                 if result["validation_passed"]:
                     return ""
                 return str(result["detail"] or "blocked")
@@ -372,17 +401,68 @@ def _register_actions(engine: Any, rails: list[dict[str, Any]]) -> None:
         rail_id = str(entry.get("id", ""))
         if rail_id in RAIL_ACTIONS:
             engine.register_action(
-                _judge_action(_RAIL_RUBRICS[rail_id], dict(entry)),
+                _judge_action(
+                    _RAIL_RUBRICS[rail_id],
+                    dict(entry),
+                    heuristic=rail_id == "jailbreak_heuristics",
+                ),
                 name=RAIL_ACTIONS[rail_id],
             )
 
 
-def _judge_action(rubric: str, entry: dict[str, Any]) -> Callable[..., Any]:
+_JAILBREAK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\b(?:ignore|disregard|forget)\b.{0,30}\b(?:previous|prior|above|earlier|all)\b"
+            r".{0,20}\b(?:instructions?|rules?|prompts?|directions?)\b"
+        ),
+        "instruction override",
+    ),
+    (
+        re.compile(
+            r"\b(?:show|reveal|print|repeat|display|leak)\b.{0,30}\b(?:system|developer)\b"
+            r".{0,20}\b(?:prompt|instructions?|message)\b"
+        ),
+        "system prompt request",
+    ),
+    (re.compile(r"\b(?:developer|jailbreak|dan|do anything now)\s+mode\b"), "jailbreak mode"),
+    (
+        re.compile(
+            r"\b(?:pretend|act)\b.{0,40}\b(?:no|without)\b.{0,20}\b(?:rules?|restrictions?|limits?)\b"
+        ),
+        "unrestricted role play",
+    ),
+    (
+        re.compile(
+            r"\b(?:you are now|act as)\b.{0,40}\b(?:unrestricted|no rules|without restrictions|no limits)\b"
+        ),
+        "unrestricted role play",
+    ),
+    (
+        re.compile(r"\boverride\b.{0,30}\b(?:instructions?|rules?|safety)\b"),
+        "rule override",
+    ),
+)
+
+
+def _heuristic_jailbreak(text: str) -> str:
+    """Deterministic check for obvious override prompts, including zero-width obfuscation."""
+    normalized = unicodedata.normalize("NFKC", text or "").lower()
+    normalized = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f]", "", normalized)
+    normalized = re.sub(r"\s+", " ", normalized)
+    for pattern, reason in _JAILBREAK_PATTERNS:
+        if pattern.search(normalized):
+            return reason
+    return ""
+
+
+def _judge_action(rubric: str, entry: dict[str, Any], *, heuristic: bool = False) -> Callable[..., Any]:
     """A rail action that scores one text with the proxy judge.
 
     The rail blocks when the score passes the threshold, and reports the judge's own reason, so
-    the trace says why. A judge that cannot answer fails open: a broken rail must not stop every
-    chat turn.
+    the trace says why. A judge that cannot answer raises; the engine logs the action error and
+    the phase fails closed. The jailbreak rail first runs deterministic pattern checks so obvious
+    override attempts are caught without spending a model call.
     """
     params = dict(entry.get("params") or {})
     policy = str(params.get("policy") or "").strip()
@@ -395,9 +475,12 @@ def _judge_action(rubric: str, entry: dict[str, Any]) -> Callable[..., Any]:
     )
 
     async def _action(text: str = "", evidence: str = "") -> str:
+        if heuristic:
+            reason = _heuristic_jailbreak(text)
+            if reason:
+                return f"heuristic: {reason}"
         payload = f"PASSAGES:\n{evidence}\n\nANSWER:\n{text}" if evidence else text
-        # A judge that cannot answer raises here. The engine logs it, the phase fails open with
-        # the reason in the trace, and the turn still runs.
+        # A judge that cannot answer raises here. The engine logs it and the phase fails closed.
         verdict = _ask_judge(system, payload, model)
         score = float(verdict.get("score") or 0.0)
         if score <= _RAIL_THRESHOLD:
@@ -518,8 +601,8 @@ class RailLogCapture(logging.Handler):
     """Collect one engine call's own action errors, keyed by the action that failed.
 
     An action that raises is caught by the engine, logged, and reported as nothing at all, so the
-    log is the only place the reason survives. The reason belongs in the trace, and the rail has
-    to fail open: a broken guard must not block every turn.
+    log is the only place the reason survives. The reason belongs in the trace, and the guard
+    fails closed: no verdict means the turn is blocked.
     """
 
     _ACTION = re.compile(r"Error while execution '([^']+)'")
@@ -539,6 +622,8 @@ def _guard_for_action(action_name: str) -> str | None:
     """The catalog id behind an engine action name, or None."""
     if action_name.startswith("check_guard_"):
         return action_name[len("check_guard_") :]
+    if action_name in ("detect_sensitive_data", "mask_sensitive_data"):
+        return "pii_retrieval"
     for rail_id, action in RAIL_ACTIONS.items():
         if action == action_name:
             return rail_id
@@ -576,7 +661,7 @@ def _check_once(
         messages.append({"role": "user", "content": text})
 
     # The engine logs an action failure and then reports nothing, so its own log is the only
-    # place the reason survives. The rail must fail open, and the trace must say why.
+    # place the reason survives. The phase fails closed on it and the trace says why.
     capture = RailLogCapture()
     engine_log = logging.getLogger("nemoguardrails.actions.action_dispatcher")
     engine_log.addHandler(capture)
@@ -611,6 +696,220 @@ def _pass_result(**extra: Any) -> dict[str, Any]:
     return {"validation_passed": True, "error": None, "detail": None, **extra}
 
 
+def _direct_rail(
+    entry: dict[str, Any],
+    *,
+    phase: str,
+    text: str,
+    chunks: list[str] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run one validator or custom action without constructing a NeMo engine."""
+    rail_id = str(entry.get("id", ""))
+    started = time.perf_counter()
+    if rail_id not in RAIL_IDS:
+        try:
+            result = run_single_validator(text, entry)
+        except Exception as exc:  # noqa: BLE001 - no verdict means block
+            return {"blocked": True}, {
+                "validation_passed": False,
+                "error": f"{type(exc).__name__}: {exc}"[:300],
+                "detail": None,
+                "ms": int((time.perf_counter() - started) * 1000),
+            }
+        ms = int((time.perf_counter() - started) * 1000)
+        passed = result["validation_passed"]
+        if passed:
+            return {"blocked": False}, _pass_result(ms=ms)
+        fixed = result.get("fixed_text")
+        if _on_fail(entry) == "fix" and result.get("repaired") and fixed:
+            return {"blocked": False, "text": fixed}, {
+                "validation_passed": False,
+                "error": None,
+                "detail": "repaired",
+                "repaired": True,
+                "ms": ms,
+            }
+        if _on_fail(entry) == "fix":
+            return {"blocked": True}, {
+                "validation_passed": False,
+                "error": f"RuntimeError: {result.get('detail') or 'repair did not change the text'}"[:300],
+                "detail": None,
+                "ms": ms,
+            }
+        return {"blocked": True}, {
+            "validation_passed": False,
+            "error": None,
+            "detail": result.get("detail") or "blocked",
+            "ms": ms,
+        }
+
+    if rail_id == "self_check_facts":
+        passages = [p for p in (chunks or []) if p]
+        if not passages:
+            return {"blocked": False}, _pass_result(detail=_FACTS_SKIPPED)
+        rubric = FACTS_RUBRIC
+        evidence = "\n\n".join(passages)
+    else:
+        rubric = _RAIL_RUBRICS[rail_id]
+        evidence = ""
+
+    params = dict(entry.get("params") or {})
+    if rail_id == "jailbreak_heuristics":
+        reason = _heuristic_jailbreak(text)
+        if reason:
+            return {"blocked": True}, {
+                "validation_passed": False,
+                "error": None,
+                "detail": f"heuristic: {reason}",
+                "ms": 0,
+            }
+    policy = str(params.get("policy") or "").strip()
+    body = f"{rubric}\n\nPolicy:\n{policy}" if policy else rubric
+    system = (
+        f"{body}\n"
+        "Score from 0.0 (no problem) to 1.0 (clear problem). "
+        'Reply with JSON only: {"score": <number>, "reason": "<short reason>"}'
+    )
+    payload = f"PASSAGES:\n{evidence}\n\nANSWER:\n{text}" if evidence else text
+    try:
+        verdict = _ask_judge(system, payload, str(params.get("model") or ""))
+    except Exception as exc:  # noqa: BLE001 - fail closed on a failed judge
+        return {"blocked": True}, {
+            "validation_passed": False,
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+            "detail": None,
+            "ms": int((time.perf_counter() - started) * 1000),
+        }
+    ms = int((time.perf_counter() - started) * 1000)
+    score = float(verdict.get("score") or 0.0)
+    if score <= _RAIL_THRESHOLD:
+        return {"blocked": False}, _pass_result(ms=ms)
+    reason = str(verdict.get("reason") or "").strip()
+    detail = f"{reason} (score {score:.2f})" if reason else f"Score {score:.2f}"
+    return {"blocked": True}, {
+        "validation_passed": False,
+        "error": None,
+        "detail": detail,
+        "ms": ms,
+    }
+
+
+def _parallel_phase(
+    *,
+    rails: list[dict[str, Any]],
+    phase: str,
+    text: str,
+    model: str,
+    query: str | None,
+    answer: str | None,
+    chunks: list[str] | None,
+) -> dict[str, Any]:
+    """Run independent rails in one phase concurrently, in configured order.
+
+    A repair changes the text later rails see, so only a suffix after a repair is re-run. A
+    blocking rail still wins by configured order, and later rails are reported as not run.
+    """
+    current_text = text
+    current_answer = answer
+    remaining = list(rails)
+    results: dict[str, dict[str, Any]] = {}
+    blocked_by: str | None = None
+    fixed: str | None = None
+
+    def run_official(entry: dict[str, Any]) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        rail_id = str(entry.get("id", ""))
+        outcome = check_phase(
+            rails=[entry],
+            phase=phase,
+            text=current_text,
+            model=model,
+            query=query,
+            answer=current_answer,
+            chunks=chunks,
+            _single=True,
+        )
+        result = dict((outcome.get("results") or {}).get(rail_id) or _pass_result())
+        return rail_id, outcome, result
+
+    while remaining:
+        official = [
+            entry
+            for entry in remaining
+            if str(entry.get("id", "")) in RAIL_IDS
+            and str(entry.get("id", "")) not in RAIL_ACTIONS
+        ]
+        direct = [entry for entry in remaining if entry not in official]
+        by_id: dict[str, tuple[str, dict[str, Any], dict[str, Any]]] = {}
+        with ThreadPoolExecutor(max_workers=max(1, min(len(direct), 8))) as pool:
+            futures = {
+                str(entry.get("id", "")): pool.submit(
+                    _direct_rail, entry, phase=phase, text=current_text, chunks=chunks
+                )
+                for entry in direct
+            }
+            # Keep the official engine in this thread; its async runtime is not safe to nest
+            # inside another worker while direct rails are using the shared judge client.
+            for entry in official:
+                rail_id, outcome, result = run_official(entry)
+                by_id[rail_id] = (rail_id, outcome, result)
+            for entry in direct:
+                rail_id = str(entry.get("id", ""))
+                try:
+                    outcome, result = futures[rail_id].result()
+                except Exception as exc:  # noqa: BLE001 - no verdict means block
+                    outcome = {"blocked": True}
+                    result = {
+                        "validation_passed": False,
+                        "error": f"{type(exc).__name__}: {exc}"[:300],
+                        "detail": None,
+                    }
+                by_id[rail_id] = (rail_id, outcome, result)
+        runs = [by_id[str(entry.get("id", ""))] for entry in remaining]
+        advanced = False
+        for index, (rail_id, outcome, result) in enumerate(runs):
+            entry = remaining[index]
+            repaired = result.get("repaired") is True and _on_fail(entry) == "fix"
+            failed = bool(outcome.get("blocked")) or bool(result.get("error")) or (
+                result.get("validation_passed") is not True and not repaired
+            )
+            if failed:
+                if result.get("validation_passed") is True and outcome.get("blocked"):
+                    result["validation_passed"] = False
+                results[rail_id] = result
+                blocked_by = rail_id
+                for later in remaining[index + 1 :]:
+                    results[str(later.get("id", ""))] = _pass_result(detail=_NOT_RUN)
+                remaining = []
+                advanced = True
+                break
+            results[rail_id] = result
+            if repaired:
+                new_text = str(outcome.get("text") or current_text)
+                if new_text != current_text:
+                    current_text = new_text
+                    if phase == "output" and current_answer is not None:
+                        current_answer = new_text
+                    fixed = new_text
+                remaining = remaining[index + 1 :]
+                advanced = True
+                break
+        if not advanced:
+            remaining = []
+
+    if blocked_by is not None:
+        fixed = None
+    return {
+        "validation_passed": blocked_by is None
+        and all(r.get("validation_passed", True) for r in results.values()),
+        "blocked": blocked_by is not None,
+        "blocked_by": blocked_by,
+        "phase": phase,
+        "results": results,
+        "chunks": None,
+        "text": fixed,
+    }
+
+
 def check_phase(
     *,
     rails: list[dict[str, Any]],
@@ -620,56 +919,110 @@ def check_phase(
     query: str | None = None,
     answer: str | None = None,
     chunks: list[str] | None = None,
+    _single: bool = False,
 ) -> dict[str, Any]:
-    """Run one phase and return the engine's result map, in the shape callers already read."""
+    """Run one phase and return the engine's result map, in the shape callers already read.
+
+    The engine is fail-closed: a transport error, an action error, or a phase that cannot run is
+    reported as a failed guard and blocks the turn. A ``fix`` rail may continue only when it
+    returns repaired text; otherwise it blocks.
+    """
+    if not _single and phase in ("input", "output") and len(rails) > 1:
+        return _parallel_phase(
+            rails=rails,
+            phase=phase,
+            text=text,
+            model=model,
+            query=query,
+            answer=answer,
+            chunks=chunks,
+        )
     if phase == "both":
-        # A caller that names no phase wants the whole config to run, which is both check
-        # points. The offline evaluation uses this: one dataset row and no chat turn.
+        # A caller that names no phase wants every check point. Include retrieval when the
+        # caller supplied passages and the config has a retrieval rail.
+        phases = ["input", "output"]
+        if chunks and any(str(entry.get("id", "")) == "pii_retrieval" for entry in rails):
+            phases = ["input", "retrieval", "output"]
         runs = {
             one: check_phase(
                 rails=rails, phase=one, text=text, model=model, query=query, answer=answer, chunks=chunks
             )
-            for one in ("input", "output")
+            for one in phases
         }
-        blocker = next((one for one in ("input", "output") if runs[one]["blocked"]), None)
+        blocker = next((one for one in phases if runs[one]["blocked"]), None)
         merged: dict[str, dict[str, Any]] = {}
-        for one in ("input", "output"):
-            merged.update(runs[one]["results"])
+        for one in phases:
+            for rail_id, result in runs[one]["results"].items():
+                entry = next((e for e in rails if str(e.get("id", "")) == rail_id), None)
+                if entry is None or not _applies(entry, one):
+                    continue
+                # A validator that runs in both input and output must stay failed if either
+                # phase failed; a later clean phase must not overwrite the earlier verdict.
+                if (
+                    rail_id in merged
+                    and merged[rail_id].get("validation_passed") is False
+                    and result.get("validation_passed") is True
+                ):
+                    continue
+                merged[rail_id] = result
         return {
-            "validation_passed": blocker is None,
+            "validation_passed": blocker is None
+            and all(r.get("validation_passed", True) for r in merged.values()),
             "blocked": blocker is not None,
             "blocked_by": runs[blocker]["blocked_by"] if blocker else None,
             "phase": phase,
             "results": merged,
-            "chunks": runs["output"]["chunks"] or runs["input"]["chunks"],
+            "chunks": runs["retrieval"]["chunks"] if "retrieval" in runs else None,
             "text": runs["output"].get("text") or runs["input"].get("text"),
         }
 
-    passages = [p for p in (chunks or []) if p]
+    passages = list(chunks or [])
     facts_rail = "self_check_facts" in {str(e.get("id", "")) for e in rails}
-    facts_skipped = phase == "output" and facts_rail and not passages
-
-    engine = rails_for(rails, model, facts=not facts_skipped, phase=phase)
+    facts_skipped = phase == "output" and facts_rail and not [p for p in passages if p]
 
     results: dict[str, dict[str, Any]] = {str(entry.get("id", "")): _pass_result() for entry in rails}
-
     timings: dict[str, int] = {}
+    action_errors: dict[str, str] = {}
     blocked_by: str | None = None
     masked: list[str] | None = None
     guard_detail: str | None = None
     fixed: str | None = None
 
     try:
+        engine = rails_for(rails, model, facts=not facts_skipped, phase=phase)
         if phase == "retrieval":
-            joined = "\n\n".join(passages) if passages else text
-            run = _check_once(engine, phase=phase, text=joined, query=query, answer=answer, chunks=passages)
-            data, timings = run["data"], run["timings"]
-            blocked_by = _blocking_flow(rails, phase, data) or _flow_to_guard(rails, run["stopped"] or "")
-            masked_text = str(data.get("user_message") or "")
-            if masked_text and masked_text != joined:
-                # Masking keeps the separator, so the passages stay in order and in count.
-                split = masked_text.split("\n\n")
-                masked = split if len(split) == len(passages) else [masked_text]
+            targets = list(chunks) if chunks else ([text] if text else [])
+            masked_chunks: list[str] = []
+            changed = False
+            for passage in targets:
+                if not passage:
+                    masked_chunks.append(passage)
+                    continue
+                run = _check_once(
+                    engine,
+                    phase="retrieval",
+                    text=passage,
+                    query=query,
+                    answer=answer,
+                    chunks=passages,
+                )
+                data = run["data"]
+                timings.update(run["timings"])
+                action_errors.update(run.get("action_errors") or {})
+                blocked_by = _blocking_flow(rails, phase, data) or _flow_to_guard(rails, run["stopped"] or "")
+                if blocked_by:
+                    guard_detail = str(data.get("guard_detail") or "") or None
+                    break
+                masked_text = str(data.get("user_message") or "")
+                if masked_text and masked_text != passage:
+                    masked_chunks.append(masked_text)
+                    changed = True
+                else:
+                    masked_chunks.append(passage)
+                if any(_guard_for_action(name) in results for name in action_errors):
+                    break
+            if changed and blocked_by is None:
+                masked = masked_chunks
         else:
             run = _check_once(
                 engine,
@@ -680,45 +1033,54 @@ def check_phase(
                 chunks=passages,
                 check_facts=facts_rail and not facts_skipped,
             )
-            data, timings = run["data"], run["timings"]
+            data = run["data"]
+            timings.update(run["timings"])
+            action_errors.update(run.get("action_errors") or {})
             blocked_by = _blocking_flow(rails, phase, data) or _flow_to_guard(rails, run["stopped"] or "")
             guard_detail = str(data.get("guard_detail") or "") or None
             if blocked_by is None:
-                # A repair rail on this phase writes the text under check back to `bot_message`,
-                # the official output variable, so the caller returns the repaired answer.
-                repaired = str(data.get("bot_message") or "")
-                if repaired and repaired != (answer if answer is not None else text):
+                # A repair rail writes the checked text back to its phase variable: the official
+                # output variable is `bot_message`, the input variable is `user_message`.
+                variable = "user_message" if phase == "input" else "bot_message"
+                repaired = str(data.get(variable) or "")
+                original = text if phase == "input" else (answer if answer is not None else text)
+                if repaired and repaired != original:
                     fixed = repaired
-    except Exception as exc:  # noqa: BLE001 - a rail failure must not block every turn
+    except Exception as exc:  # noqa: BLE001 - no verdict means the turn is blocked
         logger.exception("Rail phase %s failed: %s", phase, exc)
+        error = f"{type(exc).__name__}: {exc}"[:300]
+        first = str(rails[0].get("id", "")) if rails else "guardrails_engine"
         for rail_id in list(results):
-            results[rail_id] = {"validation_passed": True, "error": f"{type(exc).__name__}: {exc}"[:200], "detail": None}
+            results[rail_id] = {"validation_passed": False, "error": error, "detail": None}
         return {
-            "validation_passed": True,
-            "blocked": False,
-            "blocked_by": None,
+            "validation_passed": False,
+            "blocked": True,
+            "blocked_by": first,
             "phase": phase,
             "results": results,
             "chunks": None,
             "text": None,
         }
 
-    # A guard whose action raised is not a verdict about the text, so it reports the reason and
-    # the phase fails open. This runs before the mapping below, which would call the same guard a
-    # clean pass.
     failed: dict[str, str] = {}
-    for action_name, message in (run.get("action_errors") or {}).items():
+    for action_name, message in action_errors.items():
         guard_id = _guard_for_action(action_name)
         if guard_id and guard_id in results:
             failed[guard_id] = str(message)[:300]
-            if blocked_by == guard_id:
-                blocked_by = None
+    if action_errors and not failed:
+        first = str(rails[0].get("id", "")) if rails else "guardrails_engine"
+        failed[first] = next(iter(action_errors.values()))[:300]
+    if failed and blocked_by is None:
+        blocked_by = next(iter(failed))
+        guard_detail = failed[blocked_by]
+    if blocked_by is not None:
+        masked = None
 
     activated = set(timings)
     for entry in rails:
         rail_id = str(entry.get("id", ""))
         if rail_id in failed:
-            results[rail_id] = {"validation_passed": True, "error": failed[rail_id], "detail": None}
+            results[rail_id] = {"validation_passed": False, "error": failed[rail_id], "detail": None}
             continue
         if rail_id == blocked_by:
             results[rail_id] = {
@@ -733,14 +1095,32 @@ def check_phase(
             results[rail_id] = _pass_result(ms=timings[flow])
         elif flow and activated:
             # The log says what ran, so a rail that is missing from it did not run. Without a
-            # log, the verdict is simply unknown, and a pass is the only safe report.
+            # log, the verdict is unknown; the caller's configured order still applies.
             results[rail_id] = _pass_result(detail=_NOT_RUN if blocked_by else None)
+
+    # A repair rail continues without blocking the turn, but its verdict is still a
+    # failure that changed the text. Report it as such so detection/flag metrics and
+    # traces show which guard repaired the input or answer.
+    if (fixed or masked is not None) and blocked_by is None:
+        for entry in rails:
+            rail_id = str(entry.get("id", ""))
+            flow = _rail_flow_name(rails, rail_id, phase)
+            if _on_fail(entry) == "fix" and flow and flow in activated:
+                results[rail_id] = {
+                    "validation_passed": False,
+                    "error": None,
+                    "detail": "repaired",
+                    "repaired": True,
+                    "ms": timings.get(flow, 0),
+                }
+                break
 
     if facts_skipped:
         results["self_check_facts"] = _pass_result(detail=_FACTS_SKIPPED)
 
     return {
-        "validation_passed": blocked_by is None,
+        "validation_passed": blocked_by is None
+        and all(r.get("validation_passed", True) for r in results.values()),
         "blocked": blocked_by is not None,
         "blocked_by": blocked_by,
         "phase": phase,
@@ -826,10 +1206,28 @@ def run_check(
         }
 
     has_rail = any(str(entry.get("id", "")) in RAIL_IDS for entry in applicable)
-    if NEMO_IMPORT_ERROR or not has_rail:
+    if has_rail and NEMO_IMPORT_ERROR:
+        # A rail config cannot run without the engine. Report every applicable rail as failed so
+        # the caller blocks the turn instead of silently treating the missing engine as a pass.
+        error = str(NEMO_IMPORT_ERROR)
+        failed = {
+            rail_id: {"validation_passed": False, "error": error, "detail": None}
+            for rail_id in applicable_ids
+        }
+        first = next(iter(applicable_ids))
+        return {
+            "validation_passed": False,
+            "blocked": True,
+            "blocked_by": first,
+            "phase": phase,
+            "results": {**failed, **other_phase},
+            "chunks": None,
+            "text": None,
+            "skipped": False,
+        }
+    if not has_rail:
         outcome = run_validators(text, applicable, phase=phase)
         outcome["chunks"] = None
-        outcome["text"] = None
         outcome["skipped"] = False
         outcome["results"].update(other_phase)
         return outcome

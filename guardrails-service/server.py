@@ -80,10 +80,11 @@ def validate(body: ValidateRequest) -> dict[str, Any]:
 
     Results are keyed by catalog id. ``blocked`` is true when a rail or a validator failed, and
     ``blocked_by`` names the first one. Each result carries ``validation_passed``, ``error``
-    (a transport or configuration problem), ``detail`` (the failure reason) and ``ms`` (what
-    the rail cost, on the engine path). ``chunks`` comes back only for the retrieval phase:
-    the passages, with any masked text in the same places. ``text`` comes back only for an
-    output phase whose repair rail masked the answer.
+    (a transport or configuration problem), ``detail`` (the failure reason), ``repaired`` (a
+    repair actually changed the text) and ``ms`` (what the rail cost, on the engine path).
+    ``chunks`` comes back only for the retrieval phase: the passages, with any masked text in
+    the same places. ``text`` comes back for an input or output phase whose repair rail changed
+    the text. A rail or engine failure is fail-closed and reports the guard as failed.
     """
     if not body.validators:
         raise HTTPException(status_code=422, detail="At least one validator is required")
@@ -102,7 +103,7 @@ def validate(body: ValidateRequest) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except EngineUnavailable as exc:
         # The rail list needs an engine that this installation cannot build. The client fails
-        # open on a non-200 answer, so the turn still runs.
+        # closed on a non-200 answer, so the turn is blocked.
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Validation failed")

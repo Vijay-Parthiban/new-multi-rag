@@ -26,23 +26,30 @@ import logging
 import re
 from dataclasses import dataclass
 
+from functools import lru_cache
+
 from openai import OpenAI
 from rag_shared.config import Settings
 
 logger = logging.getLogger(__name__)
 
 
+@lru_cache(maxsize=16)
+def _openai_client_for(base_url: str, api_key: str, client_cls: object) -> OpenAI:
+    return client_cls(base_url=base_url, api_key=api_key)
+
+
 def _client(settings: Settings) -> OpenAI:
     """The same OpenAI-compatible client the generator talks to, at the proxy."""
-    return OpenAI(base_url=settings.litellm_base_url, api_key=settings.openai_api_key)
+    return _openai_client_for(settings.litellm_base_url, settings.openai_api_key, OpenAI)
 
 # Both graders are classifications, so their replies are short, but the limit cannot
 # be small: a reasoning model spends the budget on its own preamble before it emits
 # anything, and it returns empty content with finish_reason=length when it runs out.
-# Measured against Gpt-oss-20b and a realistic prompt (two long passages plus a long
-# answer, about 3.1k characters): 256 truncates, 512 answers. A reasoning model such
-# as og-hy4-flash can spend more than 1024 tokens before its verdict, so 8192 keeps
-# the grader from silently truncating to the fail-open path.
+# Measured against the served chat models and a realistic prompt (two long passages plus a long
+# answer, about 3.1k characters): 256 truncates, 512 answers. A reasoning model can spend
+# more than 1024 tokens before its verdict, so 8192 keeps the grader from silently truncating
+# to the fail-open path.
 _GRADE_MAX_TOKENS = 8192
 _GROUNDING_MAX_TOKENS = 8192
 

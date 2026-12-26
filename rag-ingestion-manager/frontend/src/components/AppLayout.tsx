@@ -20,9 +20,9 @@ const NAV: { to: string; label: string; icon: typeof IconHome; end?: boolean }[]
 ];
 
 /**
- * Persistent page wrapper: pages are always mounted, only the active
- * one is visible. This preserves component state (running pipelines,
- * in-progress uploads, form fields) across navigation.
+ * Persistent page wrapper: once a page is first visited it stays mounted, but hidden
+ * pages are not mounted at all. That keeps form state across navigation without making
+ * every page fetch its data on initial load.
  */
 function PersistentPage({
   visible,
@@ -39,6 +39,17 @@ function PersistentPage({
       {children}
     </div>
   );
+}
+
+function useMountedPages(activePage: string | null): Set<string> {
+  const [mounted, setMounted] = useState<Set<string>>(
+    () => new Set(activePage ? [activePage] : []),
+  );
+  useEffect(() => {
+    if (!activePage) return;
+    setMounted((prev) => (prev.has(activePage) ? prev : new Set(prev).add(activePage)));
+  }, [activePage]);
+  return mounted;
 }
 
 /** Extract route params from pathname since pages aren't inside <Route> */
@@ -108,6 +119,19 @@ export default function AppLayout() {
   const isViewer = params.type === "viewer";
   const isSourceDetail = params.type === "source-detail";
   const isKnowledgeProduct = params.type === "knowledge-product";
+  const activePage = isHome
+    ? "home"
+    : isBrowseExact
+      ? "browse"
+      : isSourcesExact
+        ? "sources"
+        : isIngestionProfiles
+          ? "ingestion-profiles"
+          : isKnowledgeStore
+            ? "knowledge-store"
+            : null;
+  const mounted = useMountedPages(activePage);
+  const show = (key: string) => mounted.has(key) || activePage === key;
 
   return (
     <div className="shell">
@@ -142,25 +166,35 @@ export default function AppLayout() {
       </aside>
 
       <div className="shell-body">
-        {/* ── Persistent top-level pages ── */}
-        <PersistentPage visible={isHome}>
-          <HomePage />
-        </PersistentPage>
+        {/* ── Persistent top-level pages (mounted on first visit) ── */}
+        {show("home") && (
+          <PersistentPage visible={isHome}>
+            <HomePage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isBrowseExact}>
-          <BrowsePage />
-        </PersistentPage>
-        <PersistentPage visible={isSourcesExact}>
-          <SourcesPage />
-        </PersistentPage>
+        {show("browse") && (
+          <PersistentPage visible={isBrowseExact}>
+            <BrowsePage />
+          </PersistentPage>
+        )}
+        {show("sources") && (
+          <PersistentPage visible={isSourcesExact}>
+            <SourcesPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isIngestionProfiles}>
-          <IngestionProfilesPage />
-        </PersistentPage>
+        {show("ingestion-profiles") && (
+          <PersistentPage visible={isIngestionProfiles}>
+            <IngestionProfilesPage />
+          </PersistentPage>
+        )}
 
-        <PersistentPage visible={isKnowledgeStore}>
-          <KnowledgeStorePage />
-        </PersistentPage>
+        {show("knowledge-store") && (
+          <PersistentPage visible={isKnowledgeStore}>
+            <KnowledgeStorePage />
+          </PersistentPage>
+        )}
 
         {/* Dynamic-param pages: re-mount when params change via key */}
         {isDirectory && params.name && (

@@ -72,9 +72,10 @@ it is the reason the platform can be audited.
 
 ## 8. Guardrail actions are data
 
-`on_fail` lives in each guard's settings: `fix` repairs and continues, `noop` and `exception` stop
-the turn. The client's `check_blocked(results, settings)` implements exactly that rule, and both
-the chat route and the evaluation use it. A policy change is a config edit, never a code change.
+`on_fail` lives in each guard's settings: `fix` continues only when the service reports a repair
+(`repaired: true`), while `noop`, `exception`, an error or a failed repair stop the turn. The
+client's `check_blocked(results, settings)` implements exactly that rule, and both the chat route
+and the evaluation use it. A policy change is a config edit, never a code change.
 
 ## 9. Two web apps, one stack
 

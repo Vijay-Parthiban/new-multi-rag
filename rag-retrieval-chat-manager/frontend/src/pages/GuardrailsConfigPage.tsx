@@ -42,7 +42,7 @@ const MODES = [
 
 /** The service's judge model. The catalog's help text names the same one, and an empty Judge
  *  model follows it, so the select shows it as the selected default without pinning it. */
-const DEFAULT_JUDGE_MODEL = "Gpt-oss-20b";
+const DEFAULT_JUDGE_MODEL = "og-muse-ember-1.1";
 
 function describeError(err: unknown): string {
     if (err && typeof err === "object" && "code" in err && "message" in err) {
@@ -253,15 +253,22 @@ const FRAMEWORK_FALLBACK: Record<string, string> = {
   detect_pii: "Guardrails AI · Presidio",
   toxic_language: "LiteLLM judge",
   self_check_input: "NeMo Guardrails",
-  jailbreak_heuristics: "NeMo Guardrails · LiteLLM judge",
-  template_scope: "NeMo Guardrails · LiteLLM judge",
+  jailbreak_heuristics: "NeMo Guardrails · custom action (heuristics + judge)",
+  template_scope: "NeMo Guardrails · custom action (LiteLLM judge)",
   pii_retrieval: "NeMo Guardrails · Presidio",
   self_check_output: "NeMo Guardrails",
-  self_check_facts: "NeMo Guardrails · LiteLLM judge",
+  self_check_facts: "NeMo Guardrails",
 };
 
 const frameworkOf = (guard: GuardOption): string =>
   guard.framework || FRAMEWORK_FALLBACK[guard.id] || "";
+
+/** Old service images omit supports_fix; only the two PII guards can repair text. */
+const supportsFix = (guard: GuardOption): boolean =>
+  guard.supports_fix ?? (guard.id === "detect_pii" || guard.id === "pii_retrieval");
+
+const onFailOptionsFor = (guard: GuardOption, options: OnFailOption[]): OnFailOption[] =>
+  options.filter((o) => o.id !== "fix" || supportsFix(guard));
 
 /** One guard's parameter values, keyed by parameter name. `on_fail` sits next to them. */
 type ParamValues = Record<string, unknown>;
@@ -1396,7 +1403,7 @@ export default function GuardrailsConfigPage() {
                                                 value={onFailValue(g.id)}
                                                 onChange={(e) => setParamValue(g.id, "on_fail", e.target.value)}
                                             >
-                                                {onFailOptions.map((o) => (
+                                                {onFailOptionsFor(g, onFailOptions).map((o) => (
                                                     <option key={o.id} value={o.id}>{o.label}</option>
                                                 ))}
                                             </select>
