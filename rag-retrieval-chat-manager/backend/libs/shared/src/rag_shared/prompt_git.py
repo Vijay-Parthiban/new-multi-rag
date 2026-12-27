@@ -16,6 +16,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
+import shutil
 import stat
 import time
 import uuid
@@ -166,6 +167,9 @@ class PromptGitStore:
     def repo_path(self, library_id: uuid.UUID | str) -> Path:
         parsed = uuid.UUID(str(library_id))
         return self.root / f"kp-{parsed.hex}.git"
+
+    def delete_repo(self, library_id: uuid.UUID | str) -> None:
+        shutil.rmtree(self.repo_path(library_id), ignore_errors=True)
 
     def _open(self, library_id: uuid.UUID | str) -> Repo:
         path = self.repo_path(library_id)

@@ -50,6 +50,30 @@ class ChatRepository:
         self._session.flush()
         return session
 
+    def set_session_pipeline(
+        self,
+        session_id: uuid.UUID,
+        pipeline_id: str,
+        pipeline_snapshot: dict | None = None,
+    ) -> bool:
+        """Record a session's pipeline and snapshot without replacing recorded values."""
+        session = self._session.get(ChatSession, session_id)
+        if session is None:
+            return False
+        metadata = dict(session.metadata_ or {})
+        changed = False
+        if not metadata.get("pipeline_id"):
+            metadata["pipeline_id"] = pipeline_id
+            changed = True
+        if pipeline_snapshot and not isinstance(metadata.get("pipeline"), dict):
+            metadata["pipeline"] = pipeline_snapshot
+            changed = True
+        if not changed:
+            return False
+        session.metadata_ = metadata
+        self._session.flush()
+        return True
+
     def add_message(self, session_id: uuid.UUID, role: str, content: str) -> ChatMessage:
         message = ChatMessage(
             session_id=session_id,
@@ -215,7 +239,7 @@ class ChatRepository:
         return [message.id for message in turn]
 
     def list_sessions(
-        self, limit: int = 50
+        self, limit: int = 50, offset: int = 0
     ) -> list[tuple[ChatSession, int, datetime | None, str | None]]:
         from sqlalchemy import func
 
@@ -229,6 +253,7 @@ class ChatRepository:
             .filter(ChatSession.deleted_at.is_(None), ChatMessage.deleted_at.is_(None))
             .group_by(ChatSession.id)
             .order_by(func.max(ChatMessage.created_at).desc())
+            .offset(offset)
             .limit(limit)
             .all()
         )

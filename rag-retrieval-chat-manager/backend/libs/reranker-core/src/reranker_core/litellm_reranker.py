@@ -140,13 +140,12 @@ class LiteLLMReranker:
             len(chunks),
             top_k,
         )
-        return [
-            RerankedChunk(
-                **chunk.model_dump(),
-                rerank_score=float(score),
-            )
-            for chunk, score in ranked
-        ]
+        results: list[RerankedChunk] = []
+        for chunk, score in ranked:
+            payload = chunk.model_dump()
+            payload.pop("rerank_score", None)
+            results.append(RerankedChunk(**payload, rerank_score=float(score)))
+        return results
 
     @staticmethod
     def _parse_scores(response_body: Any, count: int) -> list[float]:

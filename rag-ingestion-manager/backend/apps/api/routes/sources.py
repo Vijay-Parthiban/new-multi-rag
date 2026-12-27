@@ -14,7 +14,7 @@ import stat
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Request, Query, Response
 logger = logging.getLogger(__name__)
 from pydantic import BaseModel, Field
@@ -116,12 +116,60 @@ class LinkPipelineRequest(BaseModel):
 # ── Serialization helpers ─────────────────────────────────────────────────
 
 
+_REDACTED = "***REDACTED***"
+_SECRET_CONFIG_KEYS = {
+    "private_key",
+    "client_secret",
+    "password",
+    "secret",
+    "api_key",
+    "secret_access_key",
+    "access_token",
+    "refresh_token",
+    "token",
+}
+
+
+def _redact_secrets(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: (
+                _REDACTED
+                if str(key).lower() in _SECRET_CONFIG_KEYS and isinstance(item, str)
+                else _redact_secrets(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_secrets(item) for item in value]
+    return value
+
+
+def _preserve_redacted_secrets(incoming: Any, existing: Any) -> Any:
+    """Keep stored secrets when an edit sends back the redacted API response."""
+    if isinstance(incoming, dict) and isinstance(existing, dict):
+        preserved: dict[str, Any] = {}
+        for key, item in incoming.items():
+            previous = existing.get(key)
+            if item == _REDACTED:
+                preserved[key] = previous if previous is not None else item
+            else:
+                preserved[key] = _preserve_redacted_secrets(item, previous)
+        return preserved
+    if isinstance(incoming, list) and isinstance(existing, list):
+        return [
+            _preserve_redacted_secrets(item, existing[index] if index < len(existing) else None)
+            for index, item in enumerate(incoming)
+        ]
+    return incoming
+
+
 def _connector_to_dict(c: SourceConnector) -> dict:
     return {
         "id": str(c.id),
         "source_id": str(c.source_id),
         "connector_type": c.connector_type,
-        "config": c.config or {},
+        "config": _redact_secrets(c.config or {}),
         "monitor_mode": c.monitor_mode.value if c.monitor_mode else "live",
         "sync_interval_minutes": c.sync_interval_minutes,
         "sync_interval_seconds": getattr(c, "sync_interval_seconds", None),
@@ -238,7 +286,7 @@ async def _source_to_dict(s: Source) -> dict:
         "is_local": is_local,
         "local_path": (s.config or {}).get("local_path") if is_local else None,
         "connector_type": s.connector_type,
-        "config": s.config or {},
+        "config": _redact_secrets(s.config or {}),
         "connector_monitor_mode": s.connector_monitor_mode.value if s.connector_monitor_mode else "live",
         "connector_sync_interval_minutes": s.connector_sync_interval_minutes,
         "connector_sync_interval_seconds": getattr(s, "connector_sync_interval_seconds", None),
@@ -442,7 +490,7 @@ async def update_source(
             raise ConflictError("NAME_IN_USE", "Another source already uses this name.")
         source.name = body.name.strip()
     if body.config is not None:
-        source.config = body.config
+        source.config = _preserve_redacted_secrets(body.config, source.config or {})
 
     old_pipeline_mode = source.pipeline_monitor_mode
 
@@ -673,7 +721,7 @@ async def update_source_connector(
         raise NotFoundError("CONNECTOR_NOT_FOUND", "Connector not found.")
 
     if body.config is not None:
-        connector.config = body.config
+        connector.config = _preserve_redacted_secrets(body.config, connector.config or {})
     if body.monitor_mode is not None:
         connector.monitor_mode = SourceMonitorMode(body.monitor_mode)
     if body.sync_interval_minutes is not None:

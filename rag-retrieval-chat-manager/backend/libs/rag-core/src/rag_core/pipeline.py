@@ -4,7 +4,7 @@ import time
 from collections.abc import Callable, Iterator
 
 from generation_core import Generator
-from generation_core.prompt_builder import NO_SOURCES_ANSWER
+from generation_core.prompt_builder import EMPTY_ANSWER, NO_SOURCES_ANSWER
 from rag_shared.config import Settings
 from rag_shared.types import GRADED_STRATEGIES, KpStrategy, RerankedChunk
 from reranker_core import Reranker, build_reranker
@@ -807,7 +807,8 @@ class RAGPipeline:
         yield StreamEvent(
             type="done",
             metadata={
-                "answer": answer or NO_SOURCES_ANSWER,
+                "answer": answer
+                or (NO_SOURCES_ANSWER if not reranked else EMPTY_ANSWER),
                 "sources": [
                     {
                         "source_locator": chunk.source_locator,

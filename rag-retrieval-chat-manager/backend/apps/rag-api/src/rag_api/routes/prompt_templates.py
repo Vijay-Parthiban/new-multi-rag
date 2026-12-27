@@ -80,7 +80,11 @@ def list_prompt_templates(
                 knowledge_product_id
             )
             if libraries is not None:
-                active = PromptLibraryRepository(db).get_active_version(libraries.id)
+                active = (
+                    PromptLibraryRepository(db).get_active_version(libraries.id)
+                    if libraries.archived_at is None
+                    else None
+                )
                 templates = (
                     repo.list_for_knowledge_product(knowledge_product_id) if active else []
                 )

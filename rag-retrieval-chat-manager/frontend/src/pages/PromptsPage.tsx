@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 
+import ArchivedLink from "../components/ArchivedLink";
 import PageHeader from "../components/PageHeader";
 import StatusBadge from "../components/StatusBadge";
 import { IconEdit, IconPlus, IconRefresh, IconTrash } from "../components/Icons";
@@ -457,15 +458,18 @@ export default function PromptsPage() {
             : "A prompt template becomes an assistant's system message. The retrieved passages and the user question are sent separately."
         }
         actions={
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => void refresh()}
-            disabled={busy}
-          >
-            <IconRefresh size={14} />
-            Refresh
-          </button>
+          <>
+            <ArchivedLink section="prompts" />
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => void refresh()}
+              disabled={busy}
+            >
+              <IconRefresh size={14} />
+              Refresh
+            </button>
+          </>
         }
       />
 

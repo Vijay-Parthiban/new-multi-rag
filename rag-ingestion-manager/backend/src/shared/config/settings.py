@@ -18,6 +18,10 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql://ingestion:ingestion@localhost:5432/ingestion"
     redis_url: str = "redis://localhost:6379/0"
+    # Retrieval service that stores prompt/guard libraries and dataset profiles. Deleting a
+    # Knowledge Product archives its linked records there first.
+    retrieval_service_url: str = "http://127.0.0.1:8001"
+    retrieval_api_key: str = ""
     storage_path: str = "./storage"
     file_manager_queue: str = "file_manager:jobs"
     pipeline_queue: str = "ingestion:pipeline:jobs"

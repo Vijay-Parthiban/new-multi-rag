@@ -265,7 +265,8 @@ export const DEFAULT_MODEL_SETTINGS: Required<ModelSettings> = {
   temperature: 0.1,
   top_p: 1.0,
   top_k: 0,
-  max_tokens: 1024,
+  // Leave room for hidden reasoning and a concise grounded answer.
+  max_tokens: 8192,
 };
 
 /** One knob, described once so both pages render it the same way. */
@@ -800,8 +801,36 @@ async function ragFetch<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export interface ChatSessionPipelineSnapshot {
+  id?: string | null;
+  name?: string | null;
+  description?: string | null;
+  slug?: string | null;
+  rag_strategy?: string | null;
+  chat_model?: string | null;
+  embedding_model?: string | null;
+  sparse_embedding_model?: string | null;
+  modality?: string | null;
+  retrieve_limit?: number | null;
+  rerank_enabled?: boolean | null;
+  rerank_top_k?: number | null;
+  rerank_model?: string | null;
+  knowledge_product?: {
+    id?: string | null;
+    name?: string | null;
+    chunk_strategy?: string | null;
+    modality_mode?: string | null;
+  } | null;
+  memory?: {
+    enabled?: boolean;
+    ttl_seconds?: number | null;
+  } | null;
+}
+
 export interface ChatSession {
   session_id: string;
+  pipeline_id?: string | null;
+  pipeline?: ChatSessionPipelineSnapshot | null;
   created_at: string | null;
   last_message_at: string | null;
   preview: string | null;
@@ -815,7 +844,12 @@ export interface ChatMessage {
   created_at: string | null;
   trace?: {
     retrieval_mode: string | null;
+    inferred_strategy?: string | null;
     rerank_enabled: boolean | null;
+    rerank_model?: string | null;
+    retrieve_limit?: number | null;
+    prompt_template_id?: string | null;
+    prompt_version_no?: number | null;
     generation_model: string | null;
     route: string | null;
   } | null;
@@ -823,6 +857,7 @@ export interface ChatMessage {
     source_locator: string;
     chunk_index: number;
     rerank_score: number;
+    page?: number | null;
   }[];
   metrics_status?: string | null;
   blocked?: boolean;
@@ -838,6 +873,7 @@ export interface RAGChatResponse {
     source_locator: string;
     chunk_index: number;
     rerank_score: number;
+    page?: number | null;
   }[];
   trace_id: string;
   metrics_status: string;
@@ -963,8 +999,9 @@ export interface EvalRunResponse {
   diagnosis?: RunDiagnosis | Record<string, never>;
 }
 
-export async function listChatSessions(limit = 50): Promise<ChatSession[]> {
-  const res = await ragFetch<{ items: ChatSession[] }>(`/chat/sessions?limit=${limit}`);
+export async function listChatSessions(limit = 50, offset = 0): Promise<ChatSession[]> {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  const res = await ragFetch<{ items: ChatSession[] }>(`/chat/sessions?${params}`);
   return res.items || [];
 }
 
@@ -1267,6 +1304,7 @@ export interface SyntheticProfile {
   pipeline_name?: string | null;
   pipeline_strategy?: string | null;
   version_count: number;
+  archived_at?: string | null;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -1368,6 +1406,16 @@ export const SYNTHETIC_RAG_SAFE_EVOLUTIONS = [
 
 export async function listSyntheticProfiles(): Promise<SyntheticProfile[]> {
   return ragFetch<SyntheticProfile[]>("/api/synthetic-datasets/profiles");
+}
+
+export async function listArchivedSyntheticProfiles(): Promise<SyntheticProfile[]> {
+  return ragFetch<SyntheticProfile[]>("/api/synthetic-datasets/profiles?archived=true");
+}
+
+export async function deleteArchivedSyntheticProfile(profileId: string): Promise<void> {
+  await ragFetch(`/api/synthetic-datasets/profiles/${profileId}/permanent`, {
+    method: "DELETE",
+  });
 }
 
 export async function createSyntheticProfile(body: {
@@ -1510,6 +1558,16 @@ export type UploadedVersion = SyntheticVersion;
 
 export async function listUploadedProfiles(): Promise<UploadedProfile[]> {
   return ragFetch<UploadedProfile[]>("/api/uploaded-datasets/profiles");
+}
+
+export async function listArchivedUploadedProfiles(): Promise<UploadedProfile[]> {
+  return ragFetch<UploadedProfile[]>("/api/uploaded-datasets/profiles?archived=true");
+}
+
+export async function deleteArchivedUploadedProfile(profileId: string): Promise<void> {
+  await ragFetch(`/api/uploaded-datasets/profiles/${profileId}/permanent`, {
+    method: "DELETE",
+  });
 }
 
 export async function createUploadedProfile(body: {
@@ -2016,6 +2074,7 @@ export interface PromptLibrary {
   active_version_no: number | null;
   active_template_count: number;
   head_version_id: string | null;
+  archived_at?: string | null;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -2067,6 +2126,23 @@ export interface PromptVersionDiff {
 
 export async function listPromptLibraries(): Promise<PromptLibrary[]> {
   return ragFetch<PromptLibrary[]>("/api/prompt-libraries");
+}
+
+export async function listArchivedPromptLibraries(): Promise<PromptLibraryDetail[]> {
+  return ragFetch<PromptLibraryDetail[]>("/api/prompt-libraries/archived");
+}
+
+export async function deletePromptLibrary(libraryId: string): Promise<void> {
+  await ragFetch(`/api/prompt-libraries/${libraryId}`, { method: "DELETE" });
+}
+
+export async function getArchivedPromptLibraryVersion(
+  libraryId: string,
+  versionId: string,
+): Promise<PromptVersionDetail> {
+  return ragFetch<PromptVersionDetail>(
+    `/api/prompt-libraries/archived/${libraryId}/versions/${versionId}`,
+  );
 }
 
 export async function createPromptLibrary(body: {
@@ -2451,6 +2527,7 @@ export interface GuardLibrary {
   active_version_no: number | null;
   active_config_count: number;
   head_version_id: string | null;
+  archived_at?: string | null;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -2517,6 +2594,23 @@ export async function listGuardLibraries(knowledgeProductId?: string): Promise<G
     ? `?knowledge_product_id=${encodeURIComponent(knowledgeProductId)}`
     : "";
   return ragFetch<GuardLibrary[]>(`/api/guard-libraries${query}`);
+}
+
+export async function listArchivedGuardLibraries(): Promise<GuardLibraryDetail[]> {
+  return ragFetch<GuardLibraryDetail[]>("/api/guard-libraries/archived");
+}
+
+export async function deleteGuardLibrary(libraryId: string): Promise<void> {
+  await ragFetch(`/api/guard-libraries/${libraryId}`, { method: "DELETE" });
+}
+
+export async function getArchivedGuardLibraryVersion(
+  libraryId: string,
+  versionId: string,
+): Promise<GuardVersionDetail> {
+  return ragFetch<GuardVersionDetail>(
+    `/api/guard-libraries/archived/${libraryId}/versions/${versionId}`,
+  );
 }
 
 export async function createGuardLibrary(body: {

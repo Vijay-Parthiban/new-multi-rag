@@ -1,0 +1,31 @@
+# Provenance: rag-max-tokens-research.md
+
+- Date: 2026-12-27
+- Skill: deep-research. The named `researcher`, `verifier`, and `reviewer` agents are not available in this harness; work used `web_search`, direct `read` fetches, and local project observations.
+- Search rounds: 4 (7 queries across).
+  - Queries covered OpenAI reasoning/max_output_tokens, Anthropic thinking budget, RAG output-token best practice, OpenAI rate-limit output-limit guidance, Gemini thinking budget, and practical RAG `max_tokens` values.
+  - Several search providers failed or rate-limited (Public Web, Mojeek, Ecosia, DuckDuckGo, Google, Startpage); results used came through the fallback provider and direct URL reads.
+- Sources consulted directly:
+  - OpenAI Reasoning models: https://developers.openai.com/api/docs/guides/reasoning
+  - OpenAI Rate limits: https://developers.openai.com/api/docs/guides/rate-limits
+  - OpenAI Help Center response length: https://help.openai.com/en/articles/5072518-controlling-the-length-of-openai-model-responses
+  - Anthropic Extended thinking reference: https://platform.claude.com/docs/en/build-with-claude/extended-thinking/reference
+  - Anthropic Adaptive thinking / steering: https://platform.claude.com/docs/en/build-with-claude/thinking-steering-and-cost and https://platform.claude.com/docs/en/build-with-claude/thinking/adaptive
+  - Microsoft Learn Azure RAG prompt engineering: https://learn.microsoft.com/en-us/azure/architecture/ai-ml/guide/rag/rag-prompt-engineering
+  - IBM RAG Cookbook Answer Generation: https://www.ibm.com/think/architectures/rag-cookbook/answer-generation
+  - Gemini API Thinking: https://aistudio.google.com/docs/thinking (first 300 lines read)
+- Key quotes used:
+  - OpenAI reasoning guide: reasoning tokens are billed as output tokens and occupy context; `max_output_tokens` caps reasoning + visible output + non-visible formatting; cap exhaustion can return `incomplete` before visible output; recommends reserving at least 25,000 tokens for reasoning and outputs when starting experiments.
+  - OpenAI rate limits: "An output limit that's too high can cause rate limit errors"; match the output token limit to expected response size; allow for reasoning tokens too.
+  - OpenAI length help: max output is a cap, not minimum; examples use caps 120/200; prompt instructions/examples/stop sequences control length; shorter responses return faster and cost less.
+  - Anthropic reference: `max_tokens` is a hard cap on total output (thinking + response); `budget_tokens` minimum 1,024, must be less than `max_tokens`; budget is a target not enforced.
+  - Azure RAG prompt guide: segment context window and reserve output based on expected length; system 200–500 tokens, few-shot 300–800, query/history 200–1,000, context majority; relevance threshold/top-k/dedup/order.
+  - IBM RAG cookbook: low temperature ideal for RAG; `max_tokens` limits response tokens and developers must experiment; "100 is generally good limit for Q&A RAG solutions."
+- Local project observations (from current session):
+  - Frontend chat default was changed from `max_tokens: 1024` to `32768` in `rag-retrieval-chat-manager/frontend/src/api.ts` after `og-muse-ember-1.1` returned empty visible content when hidden reasoning consumed the 1024-token budget.
+  - Observed direct `og-muse-ember-1.1` call on a Whistle-Blower prompt: 870 prompt tokens, 1,859 completion tokens, 1,700 reasoning tokens, 631 visible characters. This was used to justify a 4096–8192 normal default in the brief.
+  - Existing UI/backend defaults: frontend default 32768; backend `chat_max_tokens = 35000`; frontend input max 32768.
+- Unverified / limits:
+  - Gemini's `max_output_tokens` including thought tokens was seen in the search-result snippet for the Gemini thinking page, not located in the first 300 lines read from the page body; treat as lower-confidence vendor detail.
+  - No controlled benchmark of RAG answer quality/rate-limit behavior at different `max_tokens` values was run for this brief; recommendations are synthesis of vendor documentation and observed session data.
+  - `32768` recommendation is specifically for this repo's reasoning-model path, not a universal standard.

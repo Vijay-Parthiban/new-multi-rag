@@ -14,6 +14,7 @@ from rq import Queue
 from retrieval_core import Retriever
 from generation_core import Generator
 from rag_api.routes import (
+    archive,
     assistants,
     chat,
     dataset_validator,
@@ -85,6 +86,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.include_router(health.router)
+    app.include_router(archive.router)
     app.include_router(search.router)
     app.include_router(retrieve.router)
     app.include_router(rerank.router)

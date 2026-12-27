@@ -31,9 +31,16 @@ class PromptLibraryRepository:
         return self._session.scalars(stmt).first()
 
     def list_libraries(
-        self, *, knowledge_product_id: str | None = None
+        self,
+        *,
+        knowledge_product_id: str | None = None,
+        archived: bool = False,
     ) -> list[PromptLibrary]:
         stmt = select(PromptLibrary).order_by(PromptLibrary.created_at.asc())
+        if archived:
+            stmt = stmt.where(PromptLibrary.archived_at.is_not(None))
+        else:
+            stmt = stmt.where(PromptLibrary.archived_at.is_(None))
         if knowledge_product_id:
             stmt = stmt.where(PromptLibrary.knowledge_product_id == knowledge_product_id)
         return list(self._session.scalars(stmt).all())

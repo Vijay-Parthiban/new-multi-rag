@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
+import ArchivedLink from "../components/ArchivedLink";
 import PageHeader from "../components/PageHeader";
 import TriadPanel from "../components/TriadPanel";
 import {
@@ -1292,24 +1293,27 @@ export default function GoldenEvaluationsPage() {
           { label: "Offline Evaluation" },
         ]}
         actions={
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => {
-              // The pipeline list and the profiles both change outside this page, so one
-              // click has to reload both or a newly linked profile never appears.
-              void refresh();
-              void loadProfiles(selectedPipeline ?? null, profileSource);
-              if (selectedPipeline?.slug) {
-                void loadRuns(selectedPipeline.slug, page).catch((err) =>
-                  setError(err instanceof Error ? err.message : "Failed to load runs"),
-                );
-              }
-            }}
-            disabled={busy}
-          >
-            Refresh
-          </button>
+          <>
+            <ArchivedLink section="offline-evaluation" />
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => {
+                // The pipeline list and the profiles both change outside this page, so one
+                // click has to reload both or a newly linked profile never appears.
+                void refresh();
+                void loadProfiles(selectedPipeline ?? null, profileSource);
+                if (selectedPipeline?.slug) {
+                  void loadRuns(selectedPipeline.slug, page).catch((err) =>
+                    setError(err instanceof Error ? err.message : "Failed to load runs"),
+                  );
+                }
+              }}
+              disabled={busy}
+            >
+              Refresh
+            </button>
+          </>
         }
       />
 

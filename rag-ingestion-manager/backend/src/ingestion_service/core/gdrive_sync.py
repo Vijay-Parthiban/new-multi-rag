@@ -107,6 +107,17 @@ def _list_files_in_folder(service, folder_id: str) -> list[dict[str, Any]]:
     return all_files
 
 
+def _remote_filename(file_meta: dict[str, Any]) -> str:
+    """The filename a Drive object lands under in MinIO, without downloading it."""
+    mime = file_meta.get("mimeType", "")
+    name = file_meta.get("name", "untitled")
+    if mime in _EXPORT_MIME_MAP:
+        _export_mime, ext = _EXPORT_MIME_MAP[mime]
+        if not name.lower().endswith(ext):
+            name = f"{name}{ext}"
+    return name
+
+
 def _download_file(service, file_meta: dict[str, Any]) -> tuple[bytes, str]:
     """Download a file from Google Drive. Returns (content_bytes, filename).
 
@@ -114,13 +125,10 @@ def _download_file(service, file_meta: dict[str, Any]) -> tuple[bytes, str]:
     For regular files, downloads the binary content.
     """
     mime = file_meta.get("mimeType", "")
-    name = file_meta.get("name", "untitled")
+    name = _remote_filename(file_meta)
 
     if mime in _EXPORT_MIME_MAP:
-        export_mime, ext = _EXPORT_MIME_MAP[mime]
-        # Ensure filename has the export extension
-        if not name.lower().endswith(ext):
-            name = f"{name}{ext}"
+        export_mime, _ext = _EXPORT_MIME_MAP[mime]
         request = service.files().export_media(fileId=file_meta["id"], mimeType=export_mime)
     else:
         request = service.files().get_media(fileId=file_meta["id"])
@@ -258,14 +266,7 @@ async def sync_google_drive_to_minio(
     for drive_id, file_meta in remote_files_map.items():
         remote_modified = file_meta.get("modifiedTime", "")
         try:
-            content, filename = await asyncio.to_thread(_download_file, service, file_meta)
-            if not content:
-                logger.warning(
-                    "gdrive_empty_file source=%s file=%s name=%s",
-                    source_id, drive_id, filename,
-                )
-                continue
-
+            filename = _remote_filename(file_meta)
             prefix_base = f"connectors/{conn_str}" if conn_str else f"gdrive-sync/{source_id}"
             target_key = f"{prefix_base}/{drive_id}/{filename}"
 
@@ -273,19 +274,43 @@ async def sync_google_drive_to_minio(
             target_obj_exists = any(o.key == target_key for o in existing_objs)
 
             needs_upload = not target_obj_exists
-            is_update = False
-
             if target_obj_exists:
                 head = await head_object(bucket, target_key)
                 meta = (head.get("Metadata") or head.get("metadata") or {}) if head else {}
                 old_modified = meta.get("remote-modified-at") or meta.get("remote_modified_at") or ""
                 old_size = head.get("ContentLength") or head.get("content-length") or 0
+                try:
+                    remote_size = (
+                        int(file_meta["size"])
+                        if file_meta.get("size") not in (None, "")
+                        else None
+                    )
+                except (TypeError, ValueError):
+                    remote_size = None
+                modified_changed = bool(
+                    old_modified and remote_modified and old_modified != remote_modified
+                )
+                size_changed = bool(
+                    remote_size is not None and old_size and remote_size != int(old_size)
+                )
+                needs_upload = modified_changed or size_changed
 
-                # Trigger update if modified timestamp or size changed
-                if (old_modified and remote_modified and old_modified != remote_modified) or (old_size and len(content) != old_size):
-                    needs_upload = True
-                    is_update = True
             if needs_upload:
+                content, downloaded_name = await asyncio.to_thread(
+                    _download_file, service, file_meta
+                )
+                if not content:
+                    logger.warning(
+                        "gdrive_empty_file source=%s file=%s name=%s",
+                        source_id,
+                        drive_id,
+                        downloaded_name,
+                    )
+                    continue
+                if downloaded_name != filename:
+                    filename = downloaded_name
+                    target_key = f"{prefix_base}/{drive_id}/{filename}"
+                is_update = target_obj_exists
                 await put_object(
                     bucket_name=bucket,
                     key=target_key,

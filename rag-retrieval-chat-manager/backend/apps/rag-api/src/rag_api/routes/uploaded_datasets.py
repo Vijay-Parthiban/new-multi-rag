@@ -40,6 +40,7 @@ from rag_api.routes.synthetic_datasets import (
     _dataset_of,
     _error,
     _knowledge_product,
+    _permanent_delete_profile,
     _profile_to_read,
     _resolve_profile_pipeline,
     _session_factory,
@@ -98,7 +99,9 @@ def _manual_version(repo, version_id: uuid.UUID):
 
 @router.get("/profiles", response_model=list[ProfileRead])
 async def list_profiles(
-    request: Request, knowledge_product_id: str | None = None
+    request: Request,
+    knowledge_product_id: str | None = None,
+    archived: bool = False,
 ) -> list[ProfileRead]:
     from rag_db.repositories.synthetic_dataset_repository import SyntheticDatasetRepository
 
@@ -108,7 +111,9 @@ async def list_profiles(
         return [
             _profile_to_read(repo, profile)
             for profile in repo.list_profiles(
-                source=SOURCE, knowledge_product_id=knowledge_product_id
+                source=SOURCE,
+                knowledge_product_id=knowledge_product_id,
+                archived=archived,
             )
         ]
 
@@ -211,6 +216,11 @@ def delete_profile(request: Request, profile_id: uuid.UUID) -> None:
             )
         repo.delete_profile(profile_id)
         db.commit()
+
+
+@router.delete("/profiles/{profile_id}/permanent", status_code=204)
+async def permanently_delete_profile(request: Request, profile_id: uuid.UUID) -> None:
+    await _permanent_delete_profile(_settings(request), profile_id, SOURCE)
 
 
 # ── Versions ───────────────────────────────────────────────────────────────

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import ArchivedLink from "../components/ArchivedLink";
 import PageHeader from "../components/PageHeader";
 import { RAG_API_KEY, RAG_API_URL, listGuardrailsConfigs, listPipelines, type GuardrailsConfig, type PipelineRecord } from "../api";
 import {
@@ -407,6 +408,7 @@ export default function GuardrailsEvaluationPage() {
         actions={
           <div className="gr-eval-actions">
             {/* Secondary here on purpose. The page's primary action is Start evaluation. */}
+            <ArchivedLink section="guard-evaluation" />
             {datasets.length > 0 && (
               <button
                 type="button"

@@ -70,10 +70,67 @@ def _session_memory(settings: Settings, body: ChatRequest) -> SessionMemory | No
     )
 
 
+def _pipeline_snapshot(body: ChatRequest) -> dict[str, Any] | None:
+    """The pipeline details the Chat page needs after the pipeline is deleted."""
+    pipeline = getattr(body, "_pipeline_context", None)
+    if not isinstance(pipeline, dict):
+        return None
+    product = pipeline.get("knowledge_product")
+    product = product if isinstance(product, dict) else {}
+    memory = pipeline.get("_session_memory")
+    memory_enabled = bool(memory)
+    memory_ttl: int | None = None
+    if isinstance(memory, (tuple, list)) and len(memory) > 1:
+        try:
+            memory_ttl = int(memory[1])
+        except (TypeError, ValueError):
+            memory_ttl = None
+    if not memory_enabled:
+        for destination in product.get("destinations") or []:
+            if not isinstance(destination, dict):
+                continue
+            if destination.get("enabled") and destination.get("destination_type") == "cache_redisvl":
+                memory_enabled = True
+                config = destination.get("config")
+                if isinstance(config, dict):
+                    try:
+                        memory_ttl = int(config.get("ttl_seconds"))
+                    except (TypeError, ValueError):
+                        memory_ttl = None
+                break
+    return {
+        "id": pipeline.get("id"),
+        "name": pipeline.get("name"),
+        "description": pipeline.get("description"),
+        "slug": pipeline.get("slug"),
+        "rag_strategy": pipeline.get("rag_strategy"),
+        "chat_model": pipeline.get("chat_model"),
+        "embedding_model": pipeline.get("embedding_model"),
+        "sparse_embedding_model": pipeline.get("sparse_embedding_model"),
+        "modality": pipeline.get("modality"),
+        "retrieve_limit": pipeline.get("retrieve_limit"),
+        "rerank_enabled": pipeline.get("rerank_enabled"),
+        "rerank_top_k": pipeline.get("rerank_top_k"),
+        "rerank_model": pipeline.get("rerank_model"),
+        "knowledge_product": (
+            {
+                "id": product.get("id"),
+                "name": product.get("name"),
+                "chunk_strategy": product.get("chunk_strategy"),
+                "modality_mode": product.get("modality_mode"),
+            }
+            if product
+            else None
+        ),
+        "memory": {"enabled": memory_enabled, "ttl_seconds": memory_ttl},
+    }
+
+
 class SourceCitation(BaseModel):
     source_locator: str
     chunk_index: int
     rerank_score: float
+    page: int | None = None
 
 
 class ChatResponse(BaseModel):
@@ -138,6 +195,8 @@ class ChatStatsResponse(BaseModel):
 
 class ChatSessionItem(BaseModel):
     session_id: uuid.UUID
+    pipeline_id: str | None = None
+    pipeline: dict[str, Any] | None = None
     created_at: str | None = None
     last_message_at: str | None = None
     preview: str | None = None
@@ -150,9 +209,28 @@ class ChatSessionsResponse(BaseModel):
     items: list[ChatSessionItem]
 
 
+def _infer_strategy(latency: dict[str, Any]) -> str | None:
+    if "adaptive_route" in latency:
+        return "adaptive"
+    if any(str(key).startswith("structured_") for key in latency):
+        return "structured"
+    if "generate_vision" in latency:
+        return "image_vision"
+    if "grade" in latency and "grounding" in latency:
+        return "self_rag"
+    if "grade" in latency:
+        return "corrective"
+    return None
+
+
 class MessageTraceInfo(BaseModel):
     retrieval_mode: str | None = None
+    inferred_strategy: str | None = None
     rerank_enabled: bool | None = None
+    rerank_model: str | None = None
+    retrieve_limit: int | None = None
+    prompt_template_id: str | None = None
+    prompt_version_no: int | None = None
     generation_model: str | None = None
     route: str | None = None  # "normal" or "blocked"
 
@@ -269,6 +347,24 @@ class DeleteMessageResponse(BaseModel):
     deleted_message_ids: list[uuid.UUID]
 
 
+def _source_page(metadata: Any) -> int | None:
+    if not isinstance(metadata, dict):
+        return None
+    value = metadata.get("page_index")
+    if value is not None:
+        try:
+            return int(value) + 1
+        except (TypeError, ValueError):
+            pass
+    value = metadata.get("page")
+    if value is not None:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def _sources_from_trace(trace: ChatPipelineTrace | None) -> list[SourceCitation]:
     if trace is None or not trace.reranked_chunks:
         return []
@@ -277,6 +373,7 @@ def _sources_from_trace(trace: ChatPipelineTrace | None) -> list[SourceCitation]
             source_locator=chunk["source_locator"],
             chunk_index=chunk["chunk_index"],
             rerank_score=chunk["rerank_score"],
+            page=_source_page(chunk.get("metadata")),
         )
         for chunk in trace.reranked_chunks
     ]
@@ -323,6 +420,8 @@ def _persist_chat_turn(
     session_id: uuid.UUID | None,
     source_type: str | None,
     source_id: str | None,
+    pipeline_id: str | None = None,
+    pipeline_snapshot: dict[str, Any] | None = None,
     query: str,
     answer: str,
     retrieval_mode: str,
@@ -349,16 +448,25 @@ def _persist_chat_turn(
     session_factory = get_session_factory(settings)
     with session_factory() as db:
         repo = ChatRepository(db)
-        if session_id and repo.get_session(session_id):
-            sid = session_id
+        existing = repo.get_session(session_id) if session_id else None
+        if existing is not None:
+            sid = existing.id
+            if pipeline_id:
+                repo.set_session_pipeline(sid, pipeline_id, pipeline_snapshot)
         else:
             # Keep the caller's id when the row does not exist yet. The session
             # memory is keyed on it, so minting a second id here would split one
             # conversation across two keys.
+            metadata: dict[str, Any] = {}
+            if pipeline_id:
+                metadata["pipeline_id"] = pipeline_id
+            if pipeline_snapshot:
+                metadata["pipeline"] = pipeline_snapshot
             session = repo.create_session(
                 session_id=session_id,
                 source_type=source_type,
                 source_id=source_id,
+                metadata=metadata or None,
             )
             sid = session.id
 
@@ -623,6 +731,7 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
 
     config, source_type, source_id = pipeline.from_request(body)
     generation_model = body.generation_model or settings.chat_model
+    pipeline_snapshot = _pipeline_snapshot(body)
 
     # One id for the whole turn. The memory key and the chat_sessions row are both
     # derived from it, so minting it in two places would split one conversation.
@@ -683,6 +792,8 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
                 answer = _blocked_answer(guard, "input")
                 session_id, message_id, trace_id, metrics_status = _persist_chat_turn(
                     settings=settings,
+                    pipeline_id=body.pipeline_id,
+                    pipeline_snapshot=pipeline_snapshot,
                     queue=queue,
                     session_id=turn_session_id,
                     trace_mode=trace_mode,
@@ -740,6 +851,8 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
             answer = _blocked_answer(exc.guard, "retrieval")
             session_id, message_id, trace_id, metrics_status = _persist_chat_turn(
                 settings=settings,
+                pipeline_id=body.pipeline_id,
+                pipeline_snapshot=pipeline_snapshot,
                 queue=queue,
                 session_id=turn_session_id,
                 trace_mode=trace_mode,
@@ -815,6 +928,8 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
 
         session_id, message_id, trace_id, metrics_status = _persist_chat_turn(
             settings=settings,
+            pipeline_id=body.pipeline_id,
+            pipeline_snapshot=pipeline_snapshot,
             queue=queue,
             session_id=turn_session_id,
             source_type=source_type,
@@ -851,6 +966,7 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
             source_locator=c.source_locator,
             chunk_index=c.chunk_index,
             rerank_score=c.rerank_score,
+            page=_source_page(c.metadata),
         )
         for c in result.reranked_chunks
     ]
@@ -892,6 +1008,7 @@ async def chat_stream(request: Request, body: ChatRequest):
 
     config, source_type, source_id = pipeline.from_request(body)
     generation_model = body.generation_model or settings.chat_model
+    pipeline_snapshot = _pipeline_snapshot(body)
 
     # Same one-id rule as /chat: the memory key and the chat_sessions row agree.
     turn_session_id = body.session_id or uuid.uuid4()
@@ -946,6 +1063,8 @@ async def chat_stream(request: Request, body: ChatRequest):
                     answer = _blocked_answer(guard, "input")
                     sid, msg_id, _, _ = _persist_chat_turn(
                         settings=settings,
+                        pipeline_id=body.pipeline_id,
+                        pipeline_snapshot=pipeline_snapshot,
                         queue=job_queue,
                         session_id=turn_session_id,
                         trace_mode=trace_mode,
@@ -1038,6 +1157,8 @@ async def chat_stream(request: Request, body: ChatRequest):
                     answer = _blocked_answer(exc.guard, "retrieval")
                     sid, msg_id, _, _ = _persist_chat_turn(
                         settings=settings,
+                        pipeline_id=body.pipeline_id,
+                        pipeline_snapshot=pipeline_snapshot,
                         queue=job_queue,
                         session_id=turn_session_id,
                         trace_mode=trace_mode,
@@ -1122,6 +1243,8 @@ async def chat_stream(request: Request, body: ChatRequest):
 
                 sid, msg_id, _, metrics_status = _persist_chat_turn(
                     settings=settings,
+                    pipeline_id=body.pipeline_id,
+                    pipeline_snapshot=pipeline_snapshot,
                     queue=job_queue,
                     session_id=turn_session_id,
                     trace_mode=trace_mode,
@@ -1249,21 +1372,42 @@ def get_chat_stats(
     return ChatStatsResponse(limit=limit, count=len(items), items=items)
 
 
+def _session_pipeline_id(session: Any) -> str | None:
+    metadata = getattr(session, "metadata_", None)
+    if not isinstance(metadata, dict):
+        return None
+    pipeline_id = metadata.get("pipeline_id")
+    return str(pipeline_id) if pipeline_id else None
+
+
+def _session_pipeline_snapshot(session: Any) -> dict[str, Any] | None:
+    metadata = getattr(session, "metadata_", None)
+    if not isinstance(metadata, dict):
+        return None
+    snapshot = metadata.get("pipeline")
+    return snapshot if isinstance(snapshot, dict) else None
+
+
 @router.get("/chat/sessions", response_model=ChatSessionsResponse)
 def list_chat_sessions(
     limit: int = 50,
+    offset: int = 0,
     settings: Settings = Depends(get_settings),
 ) -> ChatSessionsResponse:
     if limit < 1 or limit > 100:
         raise HTTPException(status_code=422, detail="limit must be between 1 and 100")
+    if offset < 0:
+        raise HTTPException(status_code=422, detail="offset must be at least 0")
 
     session_factory = get_session_factory(settings)
     with session_factory() as db:
         repo = ChatRepository(db)
-        rows = repo.list_sessions(limit=limit)
+        rows = repo.list_sessions(limit=limit, offset=offset)
         items = [
             ChatSessionItem(
                 session_id=session.id,
+                pipeline_id=_session_pipeline_id(session),
+                pipeline=_session_pipeline_snapshot(session),
                 created_at=session.created_at.isoformat() if session.created_at else None,
                 last_message_at=last_message_at.isoformat() if last_message_at else None,
                 preview=preview,
@@ -1299,7 +1443,12 @@ def get_chat_session_messages(
                     created_at=message.created_at.isoformat() if message.created_at else None,
                     trace=MessageTraceInfo(
                         retrieval_mode=trace.retrieval_mode,
+                        inferred_strategy=_infer_strategy(latency),
                         rerank_enabled=trace.rerank_enabled,
+                        rerank_model=trace.rerank_model,
+                        retrieve_limit=trace.retrieve_limit,
+                        prompt_template_id=str(trace.prompt_template_id) if trace.prompt_template_id else None,
+                        prompt_version_no=trace.prompt_version_no,
                         generation_model=trace.generation_model,
                         route=latency.get("route"),
                     )

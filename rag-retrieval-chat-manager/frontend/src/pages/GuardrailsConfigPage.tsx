@@ -1,4 +1,5 @@
 import { useEffect, useState, useCallback, useMemo, useRef, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import ArchivedLink from "../components/ArchivedLink";
 import { IconEdit, IconGuardrails, IconPlus, IconRefresh, IconTrash } from "../components/Icons";
 import StatusBadge from "../components/StatusBadge";
 import {
@@ -1008,6 +1009,7 @@ export default function GuardrailsConfigPage() {
                     </div>
                 </div>
                 <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                    <ArchivedLink section="guard-configs" />
                     <button
                         type="button"
                         className="btn btn-secondary btn-sm"

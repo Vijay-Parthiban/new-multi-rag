@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, FormEvent } from "react";
 
+import ArchivedLink from "../components/ArchivedLink";
 import PageHeader from "../components/PageHeader";
 import RowDrawer, { sourceLabel } from "../components/RowDrawer";
 import Pager from "../components/Pager";
@@ -508,15 +509,18 @@ export default function UploadedDatasetsPage() {
           { label: "Uploaded Datasets", to: "/uploaded-datasets" },
         ]}
         actions={
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => void refresh()}
-            disabled={busy}
-          >
-            <IconRefresh size={14} />
-            Refresh
-          </button>
+          <>
+            <ArchivedLink section="uploaded-datasets" />
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => void refresh()}
+              disabled={busy}
+            >
+              <IconRefresh size={14} />
+              Refresh
+            </button>
+          </>
         }
       />
 

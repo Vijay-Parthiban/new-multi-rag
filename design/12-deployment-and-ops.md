@@ -143,7 +143,7 @@ Reads `backend/.env` then `backend/.env.local`. `.env` holds container hostnames
 | `reranker_enabled`, `reranker_model`, `rerank_top_k` | `True`, `nvidia-nemotron-3.5-rerank-8b` (live proxy alias; `.env.example` and `backend/.env` match), `5` |
 | `relevance_threshold` | `0.5` |
 | `chat_model`, `vision_model`, `fusion_model` | code defaults `og-hy4-flash`, `groq-vision`, `llama-3.3-70b-versatile`; the local `.env` uses `og-hy4-flash`, `nemotron-vision-NVIDIA`, `Gpt-oss-120b`; a pipeline may override |
-| `chat_max_tokens`, `chat_temperature` | `35000`, `0.2` |
+| `chat_max_tokens`, `chat_temperature` | `8192`, `0.2` |
 | `ragas_judge_model`, `ragas_context_entity_recall_enabled`, `eval_row_concurrency` | `og-hy4-flash`, `False`, `4` (per-row judge client; lower only when the proxy cannot hold concurrent judge prompts) |
 | `prompt_git_root` | `backend/data/prompt-repos` (bare Git repos shared by prompt and guard libraries) |
 | `ragas_enabled`, `chat_metrics_async`, `eval_worker_concurrency`, `eval_default_k` | `True`, `True`, `2`, `5` |

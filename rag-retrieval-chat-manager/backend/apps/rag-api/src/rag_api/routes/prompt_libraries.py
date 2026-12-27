@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from rag_db.models.prompt import PromptLibrary, PromptLibraryVersion
+from rag_db.models.prompt import PromptLibrary, PromptLibraryVersion, PromptTemplate
 from rag_db.repositories.prompt_library_repository import PromptLibraryRepository
 from rag_db.repositories.prompt_repository import PromptRepository
 from rag_shared.config import Settings
@@ -56,6 +56,7 @@ class PromptLibraryRead(BaseModel):
     active_version_no: int | None = None
     active_template_count: int
     head_version_id: uuid.UUID | None = None
+    archived_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -305,6 +306,7 @@ def _library_read(
         active_version_no=active.version_no if active else None,
         active_template_count=active.template_count if active else 0,
         head_version_id=head.id if head else None,
+        archived_at=library.archived_at,
         created_at=library.created_at,
         updated_at=library.updated_at,
     )
@@ -323,7 +325,7 @@ def _library_detail(
 
 def _library_or_404(repo: PromptLibraryRepository, library_id: uuid.UUID) -> PromptLibrary:
     library = repo.get_library(library_id)
-    if not library:
+    if not library or library.archived_at is not None:
         raise _not_found()
     return library
 
@@ -354,7 +356,7 @@ def _prepare_version_write(
     expected_head: str,
 ) -> tuple[PromptLibrary, PromptLibraryVersion, list[PromptSnapshotTemplate]]:
     library = repo.get_library(library_id)
-    if not library:
+    if not library or library.archived_at is not None:
         raise _not_found()
     repo.lock_library(library_id)
     # A previous commit may have reached Git before its DB row was lost.
@@ -454,6 +456,45 @@ def list_prompt_libraries(
         if reconciled:
             db.commit()
         return reads
+
+
+@router.get("/archived", response_model=list[PromptLibraryDetailRead])
+def list_archived_prompt_libraries(request: Request) -> list[PromptLibraryDetailRead]:
+    settings = _settings(request)
+    with _session_factory(settings)() as db:
+        repo = PromptLibraryRepository(db)
+        return [
+            _library_detail(repo, library)
+            for library in repo.list_libraries(archived=True)
+        ]
+
+
+@router.get(
+    "/archived/{library_id}/versions/{version_id}",
+    response_model=PromptVersionDetailRead,
+)
+def get_archived_prompt_library_version(
+    request: Request, library_id: uuid.UUID, version_id: uuid.UUID
+) -> PromptVersionDetailRead:
+    settings = _settings(request)
+    store = _store(settings)
+    with _session_factory(settings)() as db:
+        repo = PromptLibraryRepository(db)
+        library = repo.get_library(library_id)
+        if not library or library.archived_at is None:
+            raise _not_found()
+        version = _version_or_404(repo, library, version_id)
+        try:
+            snapshot = store.read_snapshot(library.id, version.commit_sha)
+        except PromptGitError as exc:
+            raise _git_error(exc) from exc
+        return PromptVersionDetailRead(
+            version=_version_read(version),
+            templates=[
+                _template_read_from_snapshot(item, library.knowledge_product_id)
+                for item in snapshot
+            ],
+        )
 
 
 @router.post("", response_model=PromptLibraryDetailRead, status_code=201)
@@ -556,6 +597,29 @@ def create_prompt_library(request: Request, body: PromptLibraryCreate) -> Prompt
             raise _error(409, "PROMPT_TEMPLATE_SCOPE_CONFLICT", str(exc)) from exc
         db.commit()
         return _library_detail(repo, library)
+
+
+@router.delete("/{library_id}", status_code=204)
+def delete_archived_prompt_library(request: Request, library_id: uuid.UUID) -> None:
+    settings = _settings(request)
+    store = _store(settings)
+    with _session_factory(settings)() as db:
+        repo = PromptLibraryRepository(db)
+        library = repo.get_library(library_id)
+        if not library:
+            raise _not_found()
+        if library.archived_at is None:
+            raise _error(
+                409,
+                "PROMPT_LIBRARY_NOT_ARCHIVED",
+                "Only archived prompt libraries can be permanently deleted.",
+            )
+        db.query(PromptTemplate).filter(
+            PromptTemplate.knowledge_product_id == library.knowledge_product_id
+        ).delete(synchronize_session=False)
+        db.delete(library)
+        db.commit()
+    store.delete_repo(library_id)
 
 
 @router.get("/{library_id}", response_model=PromptLibraryDetailRead)

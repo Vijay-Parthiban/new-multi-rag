@@ -18,6 +18,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from rag_db.models.guard_library import GuardLibrary, GuardLibraryVersion
+from rag_db.models.guardrails import GuardrailsConfig
 from rag_db.repositories.guard_library_repository import GuardLibraryRepository
 from rag_db.repositories.guardrails_repository import GuardrailsRepository
 from rag_shared.config import Settings
@@ -67,6 +68,7 @@ class GuardLibraryRead(BaseModel):
     active_version_no: int | None = None
     active_config_count: int
     head_version_id: uuid.UUID | None = None
+    archived_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -396,6 +398,7 @@ def _library_read(repo: GuardLibraryRepository, library: GuardLibrary) -> GuardL
         active_version_no=active.version_no if active else None,
         active_config_count=active.config_count if active else 0,
         head_version_id=head.id if head else None,
+        archived_at=library.archived_at,
         created_at=library.created_at,
         updated_at=library.updated_at,
     )
@@ -414,7 +417,7 @@ def _library_detail(
 
 def _library_or_404(repo: GuardLibraryRepository, library_id: uuid.UUID) -> GuardLibrary:
     library = repo.get_library(library_id)
-    if not library:
+    if not library or library.archived_at is not None:
         raise _not_found()
     return library
 
@@ -460,7 +463,7 @@ def _prepare_version_write(
     expected_head: str,
 ) -> tuple[GuardLibrary, GuardLibraryVersion, list[GuardConfigSnapshot]]:
     library = repo.get_library(library_id)
-    if not library:
+    if not library or library.archived_at is not None:
         raise _not_found()
     repo.lock_library(library_id)
     if _reconcile(repo, store, library):
@@ -563,6 +566,39 @@ def list_guard_libraries(
         return reads
 
 
+@router.get("/archived", response_model=list[GuardLibraryDetailRead])
+def list_archived_guard_libraries(request: Request) -> list[GuardLibraryDetailRead]:
+    settings = _settings(request)
+    with _session_factory(settings)() as db:
+        repo = GuardLibraryRepository(db)
+        return [
+            _library_detail(repo, library)
+            for library in repo.list_libraries(archived=True)
+        ]
+
+
+@router.get(
+    "/archived/{library_id}/versions/{version_id}",
+    response_model=GuardVersionDetailRead,
+)
+def get_archived_guard_library_version(
+    request: Request, library_id: uuid.UUID, version_id: uuid.UUID
+) -> GuardVersionDetailRead:
+    settings = _settings(request)
+    store = _store(settings)
+    with _session_factory(settings)() as db:
+        repo = GuardLibraryRepository(db)
+        library = repo.get_library(library_id)
+        if not library or library.archived_at is None:
+            raise _not_found()
+        version = _version_or_404(repo, library, version_id)
+        configs = _snapshot(store, library, version.commit_sha)
+        return GuardVersionDetailRead(
+            version=_version_read(version),
+            configs=[_config_read(c, library.knowledge_product_id) for c in configs],
+        )
+
+
 @router.post("", response_model=GuardLibraryDetailRead, status_code=201)
 def create_guard_library(request: Request, body: GuardLibraryCreate) -> GuardLibraryDetailRead:
     settings = _settings(request)
@@ -662,6 +698,29 @@ def create_guard_library(request: Request, body: GuardLibraryCreate) -> GuardLib
         _materialize(db, library, configs)
         db.commit()
         return _library_detail(repo, library)
+
+
+@router.delete("/{library_id}", status_code=204)
+def delete_archived_guard_library(request: Request, library_id: uuid.UUID) -> None:
+    settings = _settings(request)
+    store = _store(settings)
+    with _session_factory(settings)() as db:
+        repo = GuardLibraryRepository(db)
+        library = repo.get_library(library_id)
+        if not library:
+            raise _not_found()
+        if library.archived_at is None:
+            raise _error(
+                409,
+                "GUARD_LIBRARY_NOT_ARCHIVED",
+                "Only archived guard libraries can be permanently deleted.",
+            )
+        db.query(GuardrailsConfig).filter(
+            GuardrailsConfig.knowledge_product_id == library.knowledge_product_id
+        ).delete(synchronize_session=False)
+        db.delete(library)
+        db.commit()
+    store.delete_repo(library_id)
 
 
 @router.get("/{library_id}", response_model=GuardLibraryDetailRead)

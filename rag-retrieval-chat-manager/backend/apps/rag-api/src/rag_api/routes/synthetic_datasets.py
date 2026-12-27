@@ -65,6 +65,7 @@ class ProfileRead(BaseModel):
     pipeline_name: str | None = None
     pipeline_strategy: str | None = None
     version_count: int = 0
+    archived_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -391,6 +392,7 @@ def _profile_to_read(repo, profile) -> ProfileRead:
         pipeline_name=profile.pipeline_name,
         pipeline_strategy=getattr(profile, "pipeline_strategy", None),
         version_count=repo.count_versions(profile.id),
+        archived_at=getattr(profile, "archived_at", None),
         created_at=profile.created_at,
         updated_at=profile.updated_at,
     )
@@ -558,7 +560,7 @@ def list_strategy_presets() -> list[StrategyPresetRead]:
 
 
 @router.get("/profiles", response_model=list[ProfileRead])
-async def list_profiles(request: Request) -> list[ProfileRead]:
+async def list_profiles(request: Request, archived: bool = False) -> list[ProfileRead]:
     from rag_db.repositories.synthetic_dataset_repository import SyntheticDatasetRepository
 
     settings = _settings(request)
@@ -566,7 +568,7 @@ async def list_profiles(request: Request) -> list[ProfileRead]:
         repo = SyntheticDatasetRepository(db)
         return [
             _profile_to_read(repo, profile)
-            for profile in repo.list_profiles(source="synthetic")
+            for profile in repo.list_profiles(source="synthetic", archived=archived)
         ]
 
 
@@ -721,6 +723,45 @@ async def delete_profile(request: Request, profile_id: uuid.UUID) -> None:
             )
         repo.delete_profile(profile_id)
         db.commit()
+
+
+async def _permanent_delete_profile(
+    settings: Settings, profile_id: uuid.UUID, source: str
+) -> None:
+    from rag_db.repositories.evaluation_repository import EvaluationRepository
+    from rag_db.repositories.synthetic_dataset_repository import SyntheticDatasetRepository
+
+    stored: list[tuple[str, str]] = []
+    with _session_factory(settings)() as db:
+        repo = SyntheticDatasetRepository(db)
+        profile = repo.get_profile(profile_id)
+        if not profile or profile.source != source:
+            raise HTTPException(status_code=404, detail="Dataset profile not found.")
+        if profile.archived_at is None:
+            raise _error(
+                409,
+                "PROFILE_NOT_ARCHIVED",
+                "Only archived profiles can be permanently deleted.",
+            )
+        eval_repo = EvaluationRepository(db)
+        for version in repo.list_versions(profile_id):
+            for dataset in repo.datasets_for_version(version.id):
+                if dataset.storage_bucket and dataset.storage_key:
+                    stored.append((dataset.storage_bucket, dataset.storage_key))
+                eval_repo.delete_dataset(dataset.id)
+            repo.delete_version(version.id)
+        repo.delete_profile(profile_id)
+        db.commit()
+    for bucket, key in stored:
+        try:
+            await delete_stored_file(settings, bucket=bucket, key=key)
+        except DatasetStorageError as exc:
+            logger.warning("dataset object delete failed key=%s error=%s", key, exc)
+
+
+@router.delete("/profiles/{profile_id}/permanent", status_code=204)
+async def permanently_delete_profile(request: Request, profile_id: uuid.UUID) -> None:
+    await _permanent_delete_profile(_settings(request), profile_id, "synthetic")
 
 
 # ── Versions ───────────────────────────────────────────────────────────────

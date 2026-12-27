@@ -104,6 +104,10 @@ def test_list_chat_sessions(mock_session_factory, mock_repo_cls, client):
     mock_session = MagicMock()
     mock_session.id = session_id
     mock_session.created_at = None
+    mock_session.metadata_ = {
+        "pipeline_id": "pipe-1",
+        "pipeline": {"name": "Hybrid pipeline", "rag_strategy": "hybrid"},
+    }
 
     mock_repo = MagicMock()
     mock_repo.list_sessions.return_value = [(mock_session, 4, None, "What is attention?")]
@@ -119,6 +123,8 @@ def test_list_chat_sessions(mock_session_factory, mock_repo_cls, client):
     assert data["items"][0]["session_id"] == str(session_id)
     assert data["items"][0]["preview"] == "What is attention?"
     assert data["items"][0]["message_count"] == 4
+    assert data["items"][0]["pipeline_id"] == "pipe-1"
+    assert data["items"][0]["pipeline"]["name"] == "Hybrid pipeline"
 
 
 def test_list_chat_sessions_limit_validation(client):

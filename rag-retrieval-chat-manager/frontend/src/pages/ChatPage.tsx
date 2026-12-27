@@ -166,12 +166,40 @@ function retrievalModeForPipeline(pipeline: PipelineRecord | null): string {
     return "hybrid";
 }
 
+function sourceFileName(locator: string): string {
+    const clean = (locator || "").split("?")[0];
+    const parts = clean.split(/[\\/]/);
+    return parts[parts.length - 1] || clean || "source";
+}
+
+type SessionGroup = {
+    key: string;
+    preview: string;
+    sessions: ChatSession[];
+};
+
+function groupSessionsByPreview(sessions: ChatSession[]): SessionGroup[] {
+    const groups = new Map<string, SessionGroup>();
+    for (const session of sessions) {
+        const preview = (session.preview || `Session ${session.session_id.substring(0, 8)}`).trim();
+        const key = preview.toLowerCase();
+        const group = groups.get(key);
+        if (group) {
+            group.sessions.push(session);
+        } else {
+            groups.set(key, { key, preview, sessions: [session] });
+        }
+    }
+    return Array.from(groups.values());
+}
+
 export default function ChatPage() {
     const location = useLocation();
     const isChatPage = location.pathname === "/chat";
     const [pipelines, setPipelines] = useState<PipelineRecord[]>([]);
     const [selectedPipeline, setSelectedPipeline] = useState<PipelineRecord | null>(null);
     const [pipelinesLoading, setPipelinesLoading] = useState(false);
+    const [pipelinesLoaded, setPipelinesLoaded] = useState(false);
     const [pipelinesError, setPipelinesError] = useState<string | null>(null);
     const selectedPipelineIdRef = useRef<string | null>(null);
     const pipelinesRequestRef = useRef(0);
@@ -216,10 +244,10 @@ export default function ChatPage() {
     // Bumped by Reset so the seeding effect runs again for the same pipeline.
     const [resetNonce, setResetNonce] = useState(0);
 
-    // Both panels start open. The choice is remembered, so a reload does not
-    // undo it and does not fight the pipeline seeding below.
+    // Settings start collapsed so the conversation gets the vertical space. The
+    // choice is remembered, so opening them survives a reload.
     const [showConfig, setShowConfig] = useState<boolean>(
-        () => localStorage.getItem("chat.configCollapsed") !== "1",
+        () => localStorage.getItem("chat.configCollapsed") === "0",
     );
     const [showAside, setShowAside] = useState<boolean>(
         () => localStorage.getItem("chat.asideCollapsed") !== "1",
@@ -252,8 +280,38 @@ export default function ChatPage() {
     // applies and the Pipelines page shows, read from the Knowledge Product's destinations:
     // an enabled Redis destination is the whole gate.
     const memoryState = sessionMemoryFor(selectedPipeline?.knowledge_product?.destinations);
+    const pipelineIds = new Set(pipelines.map((p) => p.id));
+    const historySessions = pipelinesLoaded
+        ? sessions.filter((s) => Boolean(s.pipeline_id && pipelineIds.has(s.pipeline_id)))
+        : sessions;
+    const archivedSessions = pipelinesLoaded
+        ? sessions.filter((s) => !s.pipeline_id || !pipelineIds.has(s.pipeline_id))
+        : [];
+    const historyGroups = groupSessionsByPreview(historySessions);
+    const archivedGroups = groupSessionsByPreview(archivedSessions);
+    const activeSession = activeSessionId
+        ? sessions.find((s) => s.session_id === activeSessionId) ?? null
+        : null;
+    const activeSessionArchived = Boolean(
+        activeSession &&
+            (!activeSession.pipeline_id || !pipelineIds.has(activeSession.pipeline_id)),
+    );
+    const archivedPipeline = activeSession?.pipeline ?? null;
+    const archivedTrace =
+        messages.find((m) => m.role === "assistant" && m.trace)?.trace ?? null;
+    const archivedSourceDocs = activeSessionArchived
+        ? Array.from(
+              new Set(
+                  messages.flatMap((m) =>
+                      (m.sources || []).map((s) => sourceFileName(s.source_locator)),
+                  ),
+              ),
+          )
+        : [];
     // An open conversation, or one just started, is what makes the composer live.
-    const chatReady = composerReady || Boolean(activeSessionId);
+    // Archived conversations remain readable but read-only.
+    const chatReady =
+        !activeSessionArchived && (composerReady || Boolean(activeSessionId));
 
     // Stats
     const [stats, setStats] = useState<any>(null);
@@ -426,6 +484,7 @@ export default function ChatPage() {
             }
             const previousId = selectedPipelineIdRef.current;
             setPipelines(list);
+            setPipelinesLoaded(true);
             setSelectedPipeline(next);
             selectedPipelineIdRef.current = next?.id ?? null;
             // Keep an active conversation only when the same pipeline is still selected.
@@ -444,6 +503,7 @@ export default function ChatPage() {
             if (requestId !== pipelinesRequestRef.current) return;
             const message = err instanceof Error ? err.message : "Could not load pipelines";
             setPipelinesError(message);
+            setPipelinesLoaded(false);
             console.error("Failed to load pipelines", err);
         } finally {
             if (requestId === pipelinesRequestRef.current) {
@@ -469,13 +529,54 @@ export default function ChatPage() {
         setStreamingAnswer("");
     };
 
+    const selectSession = (session: ChatSession) => {
+        const sessionPipeline = session.pipeline_id
+            ? pipelines.find((p) => p.id === session.pipeline_id) ?? null
+            : null;
+        const archived = !sessionPipeline;
+        if (sessionPipeline && sessionPipeline.id !== selectedPipelineIdRef.current) {
+            selectedPipelineIdRef.current = sessionPipeline.id;
+            localStorage.setItem(SELECTED_PIPELINE_KEY, sessionPipeline.id);
+            setSelectedPipeline(sessionPipeline);
+        }
+        if (!archived) {
+            // Selecting active history shows the pipeline's saved settings, not stale
+            // overrides from the conversation that was open before.
+            setResetNonce((n) => n + 1);
+        }
+        setMessageMetrics({});
+        setPollingMetrics({});
+        setSessionMenuId(null);
+        setMessageMenuId(null);
+        setAgentStatus(null);
+        setStreamingAnswer("");
+        setComposerReady(!archived);
+        if (session.session_id !== activeSessionId) {
+            setMessages([]);
+            setActiveSessionId(session.session_id);
+        } else {
+            void loadMessages(session.session_id);
+        }
+    };
+
     const loadSessions = async () => {
         try {
-            const list = await listChatSessions();
+            const all: ChatSession[] = [];
+            const seen = new Set<string>();
+            let offset = 0;
+            for (;;) {
+                const page = await listChatSessions(100, offset);
+                const fresh = page.filter((s) => !seen.has(s.session_id));
+                if (fresh.length === 0) break;
+                fresh.forEach((s) => seen.add(s.session_id));
+                all.push(...fresh);
+                if (page.length < 100) break;
+                offset += page.length;
+            }
             // The list is refreshed, but no conversation is opened. The chat area starts
             // blank, and a conversation begins only when + New is pressed or a history row
             // is chosen, so the page never lands in the middle of an old session.
-            setSessions(list);
+            setSessions(all);
         } catch (err) {
             console.error("Failed to load sessions", err);
         }
@@ -850,6 +951,20 @@ export default function ChatPage() {
         }
     };
 
+    const formatDateTime = (dateStr: string | null) => {
+        if (!dateStr) return "";
+        try {
+            return new Date(dateStr).toLocaleString([], {
+                month: "short",
+                day: "numeric",
+                hour: "2-digit",
+                minute: "2-digit",
+            });
+        } catch {
+            return "";
+        }
+    };
+
     // What the pipeline saved, for comparing against the working copies.
     const savedSettings = seedModelSettings(selectedPipeline?.model_settings);
     const promptOverridden = overridePromptId !== (selectedPipeline?.prompt_template_id ?? "");
@@ -887,6 +1002,88 @@ export default function ChatPage() {
         return 0;
     });
 
+    const renderSessionItem = (s: ChatSession, archived: boolean) => {
+        const isActive = s.session_id === activeSessionId;
+        const menuOpen = sessionMenuId === s.session_id;
+        return (
+            <div
+                key={s.session_id}
+                className={`chat-session-item ${isActive ? "active" : ""} ${
+                    archived ? "chat-session-item--archived" : ""
+                }`}
+                onClick={() => selectSession(s)}
+            >
+                <div className="chat-session-item-main">
+                    <span className="session-preview">
+                        {s.preview || `Session ${s.session_id.substring(0, 8)}`}
+                    </span>
+                    <span className="session-meta">
+                        {archived ? "archived · " : ""}
+                        {s.message_count} messages
+                        {s.last_message_at && ` · ${formatTime(s.last_message_at)}`}
+                    </span>
+                </div>
+                <div className="chat-menu chat-session-menu">
+                    <button
+                        type="button"
+                        className="chat-menu-trigger"
+                        aria-label="Conversation actions"
+                        aria-expanded={menuOpen}
+                        onClick={(e) => {
+                            e.stopPropagation();
+                            setMessageMenuId(null);
+                            setSessionMenuId(menuOpen ? null : s.session_id);
+                        }}
+                    >
+                        <IconMoreHorizontal size={14} />
+                    </button>
+                    {menuOpen && (
+                        <div className="chat-menu-dropdown" role="menu">
+                            <button
+                                type="button"
+                                className="chat-menu-item chat-menu-item--danger"
+                                role="menuitem"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDeleteSession(s.session_id);
+                                }}
+                            >
+                                Delete conversation
+                            </button>
+                        </div>
+                    )}
+                </div>
+            </div>
+        );
+    };
+
+    const renderSessionGroup = (group: SessionGroup, archived: boolean) => {
+        if (group.sessions.length === 1) {
+            return renderSessionItem(group.sessions[0], archived);
+        }
+        const containsActive = group.sessions.some((s) => s.session_id === activeSessionId);
+        const latest = group.sessions[0];
+        return (
+            <details
+                key={`group-${archived ? "archive" : "history"}-${group.key}`}
+                className="chat-session-group"
+                open={containsActive ? true : undefined}
+            >
+                <summary className="chat-session-group-summary">
+                    <span className="session-preview">{group.preview}</span>
+                    <span className="chat-session-group-count">{group.sessions.length} chats</span>
+                    <span className="session-meta">
+                        {archived ? "archived" : "latest"}
+                        {latest.last_message_at && ` · ${formatTime(latest.last_message_at)}`}
+                    </span>
+                </summary>
+                <div className="chat-session-group-items">
+                    {group.sessions.map((s) => renderSessionItem(s, archived))}
+                </div>
+            </details>
+        );
+    };
+
     return (
         <div className="page" style={{ maxWidth: "100%", padding: "1rem 1rem 0" }}>
             <div className={`chat-layout${showAside ? "" : " chat-layout--aside-collapsed"}`}>
@@ -907,127 +1104,185 @@ export default function ChatPage() {
 
                     {/* Pipeline Selector */}
                     <div className="chat-pipeline-config">
-                        <div className="chat-sidebar-section-title">Pipeline</div>
-                        <select
-                            className="input"
-                            value={selectedPipeline?.id || ""}
-                            disabled={pipelinesLoading && pipelines.length === 0}
-                            aria-busy={pipelinesLoading}
-                            onChange={(e) => {
-                                const found = pipelines.find((p) => p.id === e.target.value);
-                                if (found) selectPipeline(found);
-                            }}
-                        >
-                            {pipelines.length === 0 && (
-                                <option value="">
-                                    {pipelinesLoading ? "Loading pipelines…" : "No pipelines available"}
-                                </option>
-                            )}
-                            {pipelines.map((p) => (
-                                <option key={p.id} value={p.id}>
-                                    {p.name} ({p.rag_strategy})
-                                </option>
-                            ))}
-                        </select>
-                        {pipelinesError && (
-                            <p className="field-hint" role="alert" style={{ color: "var(--danger)" }}>
-                                {pipelinesError}
-                            </p>
-                        )}
-
-                        {selectedPipeline && (
-                            <div className="chat-pipeline-info">
-                                <div><span className="muted">Strategy:</span> <span className="mono">{selectedPipeline.rag_strategy}</span></div>
-                                {selectedPipeline.knowledge_product && (
-                                    <div>
-                                        <span className="muted">Knowledge Product:</span>{" "}
-                                        <span className="mono">{selectedPipeline.knowledge_product.name}</span>
-                                        <span className="muted"> · {selectedPipeline.knowledge_product.chunk_strategy}</span>
-                                    </div>
-                                )}
-                                {selectedPipeline.chat_model && (
-                                    <div><span className="muted">Model:</span> <span className="mono" style={{ wordBreak: "break-all" }}>{selectedPipeline.chat_model}</span></div>
-                                )}
-                                {selectedPipeline.slug && (
-                                    <div><span className="muted">Endpoint:</span> <span className="mono" style={{ wordBreak: "break-all" }}>{selectedPipeline.slug}</span></div>
-                                )}
-                                <div>
-                                    <span className="muted">Memory:</span>{" "}
-                                    <span className={`memory-chip ${memoryState.enabled ? "memory-chip--on" : "memory-chip--off"}`}>
-                                        {memoryState.enabled
-                                            ? `available · ${memoryState.ttlSeconds ? Math.round(memoryState.ttlSeconds / 3600) + "h" : "no"} TTL`
-                                            : "not available"}
-                                    </span>
+                        {activeSessionArchived && activeSession ? (
+                            <div className="chat-archive-details">
+                                <div className="chat-sidebar-section-title">Archived pipeline</div>
+                                <div className="chat-pipeline-info chat-pipeline-info--archived">
+                                    {archivedPipeline ? (
+                                        <>
+                                            <div><span className="muted">Name:</span> <span className="mono">{archivedPipeline.name || "—"}</span></div>
+                                            <div><span className="muted">Endpoint:</span> <span className="mono" style={{ wordBreak: "break-all" }}>{archivedPipeline.slug || "—"}</span></div>
+                                            <div><span className="muted">Strategy:</span> <span className="mono">{archivedPipeline.rag_strategy || "—"}</span></div>
+                                            <div>
+                                                <span className="muted">Knowledge Product:</span>{" "}
+                                                {archivedPipeline.knowledge_product ? (
+                                                    <>
+                                                        <span className="mono">{archivedPipeline.knowledge_product.name}</span>
+                                                        <span className="muted"> · {archivedPipeline.knowledge_product.chunk_strategy}</span>
+                                                    </>
+                                                ) : (
+                                                    <span>Not recorded (deleted)</span>
+                                                )}
+                                            </div>
+                                            <div><span className="muted">Model:</span> <span className="mono" style={{ wordBreak: "break-all" }}>{archivedPipeline.chat_model || "—"}</span></div>
+                                            <div>
+                                                <span className="muted">Embedding:</span>{" "}
+                                                <span className="mono" style={{ wordBreak: "break-all" }}>
+                                                    {archivedPipeline.embedding_model || "—"}
+                                                    {archivedPipeline.sparse_embedding_model ? ` + ${archivedPipeline.sparse_embedding_model}` : ""}
+                                                </span>
+                                            </div>
+                                            <div>
+                                                <span className="muted">Retrieval:</span>{" "}
+                                                <span className="mono">
+                                                    {archivedPipeline.retrieve_limit ?? "—"} chunks · rerank{" "}
+                                                    {archivedPipeline.rerank_enabled ? `on (${archivedPipeline.rerank_top_k ?? "—"})` : "off"}
+                                                    {archivedPipeline.rerank_enabled && archivedPipeline.rerank_model
+                                                        ? ` · ${archivedPipeline.rerank_model}`
+                                                        : ""}
+                                                </span>
+                                            </div>
+                                            <div>
+                                                <span className="muted">Memory:</span>{" "}
+                                                <span className={`memory-chip ${archivedPipeline.memory?.enabled ? "memory-chip--on" : "memory-chip--off"}`}>
+                                                    {!archivedPipeline.memory
+                                                        ? "not recorded"
+                                                        : archivedPipeline.memory.enabled
+                                                          ? `available · ${archivedPipeline.memory.ttl_seconds ? Math.round(archivedPipeline.memory.ttl_seconds / 3600) + "h" : "no"} TTL`
+                                                          : "not available"}
+                                                </span>
+                                            </div>
+                                            {archivedPipeline.description && (
+                                                <div><span className="muted">Description:</span> <span>{archivedPipeline.description}</span></div>
+                                            )}
+                                        </>
+                                    ) : (
+                                        <>
+                                            <div><span className="muted">Name:</span> <span>Deleted pipeline (inferred from archived trace)</span></div>
+                                            <div><span className="muted">Endpoint:</span> <span className="mono">—</span></div>
+                                            <div><span className="muted">Strategy:</span> <span className="mono">{archivedTrace?.inferred_strategy ? `${archivedTrace.inferred_strategy} (inferred)` : "not recorded"}</span></div>
+                                            <div><span className="muted">Retrieval mode:</span> <span className="mono">{archivedTrace?.retrieval_mode || "—"}</span></div>
+                                            <div><span className="muted">Knowledge Product:</span> <span>Not recorded (deleted)</span></div>
+                                            <div><span className="muted">Model:</span> <span className="mono" style={{ wordBreak: "break-all" }}>{archivedTrace?.generation_model || "—"}</span></div>
+                                            <div><span className="muted">Embedding:</span> <span className="mono">—</span></div>
+                                            <div>
+                                                <span className="muted">Retrieval:</span>{" "}
+                                                <span className="mono">
+                                                    {archivedTrace?.retrieve_limit ?? "—"} chunks · rerank{" "}
+                                                    {archivedTrace?.rerank_enabled == null
+                                                        ? "—"
+                                                        : archivedTrace.rerank_enabled
+                                                          ? `on${archivedTrace.rerank_model ? ` (${archivedTrace.rerank_model})` : ""}`
+                                                          : "off"}
+                                                </span>
+                                            </div>
+                                            <div><span className="muted">Prompt template:</span> <span className="mono">{archivedTrace?.prompt_template_id || "—"}{archivedTrace?.prompt_version_no != null ? ` · v${archivedTrace.prompt_version_no}` : ""}</span></div>
+                                            <div><span className="muted">Memory:</span> <span className="memory-chip memory-chip--off">not recorded</span></div>
+                                        </>
+                                    )}
+                                </div>
+                                <div className="chat-sidebar-section-title">Chat details</div>
+                                <div className="chat-pipeline-info chat-pipeline-info--archived">
+                                    <div><span className="muted">Title:</span> <span className="mono" style={{ whiteSpace: "normal" }}>{activeSession.preview || `Session ${activeSession.session_id.substring(0, 8)}`}</span></div>
+                                    <div><span className="muted">Messages:</span> <span className="mono">{activeSession.message_count}</span></div>
+                                    <div><span className="muted">Created:</span> <span className="mono">{formatDateTime(activeSession.created_at) || "—"}</span></div>
+                                    <div><span className="muted">Last message:</span> <span className="mono">{formatDateTime(activeSession.last_message_at) || "—"}</span></div>
+                                    <div><span className="muted">Session:</span> <span className="mono" style={{ wordBreak: "break-all" }}>{activeSession.session_id}</span></div>
+                                    <div><span className="muted">Source documents:</span> <span className="mono" style={{ whiteSpace: "normal" }}>{archivedSourceDocs.length ? archivedSourceDocs.join(", ") : "—"}</span></div>
                                 </div>
                             </div>
+                        ) : (
+                            <>
+                                <div className="chat-sidebar-section-title">Pipeline</div>
+                                <select
+                                    className="input"
+                                    value={selectedPipeline?.id || ""}
+                                    disabled={pipelinesLoading && pipelines.length === 0}
+                                    aria-busy={pipelinesLoading}
+                                    onChange={(e) => {
+                                        const found = pipelines.find((p) => p.id === e.target.value);
+                                        if (found) selectPipeline(found);
+                                    }}
+                                >
+                                    {pipelines.length === 0 && (
+                                        <option value="">
+                                            {pipelinesLoading ? "Loading pipelines…" : "No pipelines available"}
+                                        </option>
+                                    )}
+                                    {pipelines.map((p) => (
+                                        <option key={p.id} value={p.id}>
+                                            {p.name} ({p.rag_strategy})
+                                        </option>
+                                    ))}
+                                </select>
+                                {pipelinesError && (
+                                    <p className="field-hint" role="alert" style={{ color: "var(--danger)" }}>
+                                        {pipelinesError}
+                                    </p>
+                                )}
+
+                                {selectedPipeline && (
+                                    <div className="chat-pipeline-info">
+                                        <div><span className="muted">Strategy:</span> <span className="mono">{selectedPipeline.rag_strategy}</span></div>
+                                        {selectedPipeline.knowledge_product && (
+                                            <div>
+                                                <span className="muted">Knowledge Product:</span>{" "}
+                                                <span className="mono">{selectedPipeline.knowledge_product.name}</span>
+                                                <span className="muted"> · {selectedPipeline.knowledge_product.chunk_strategy}</span>
+                                            </div>
+                                        )}
+                                        {selectedPipeline.chat_model && (
+                                            <div><span className="muted">Model:</span> <span className="mono" style={{ wordBreak: "break-all" }}>{selectedPipeline.chat_model}</span></div>
+                                        )}
+                                        {selectedPipeline.slug && (
+                                            <div><span className="muted">Endpoint:</span> <span className="mono" style={{ wordBreak: "break-all" }}>{selectedPipeline.slug}</span></div>
+                                        )}
+                                        <div>
+                                            <span className="muted">Memory:</span>{" "}
+                                            <span className={`memory-chip ${memoryState.enabled ? "memory-chip--on" : "memory-chip--off"}`}>
+                                                {memoryState.enabled
+                                                    ? `available · ${memoryState.ttlSeconds ? Math.round(memoryState.ttlSeconds / 3600) + "h" : "no"} TTL`
+                                                    : "not available"}
+                                            </span>
+                                        </div>
+                                    </div>
+                                )}
+                            </>
                         )}
                     </div>
 
                     {/* Session List */}
-                    <div className="chat-sidebar-section">
-                        <div className="chat-sidebar-section-title">Chat History</div>
-                    </div>
-                    <div className="chat-sessions-list">
-                        {sessions.length === 0 ? (
-                            <div style={{ padding: "1.5rem 0.5rem", textAlign: "center" }}>
-                                <span className="muted" style={{ fontSize: "0.8rem" }}>No conversations yet</span>
+                    <div className="chat-history-scroll">
+                        <div className="chat-history-section">
+                            <div className="chat-sidebar-section">
+                                <div className="chat-sidebar-section-title">Chat History</div>
                             </div>
-                        ) : (
-                            sessions.map((s) => {
-                                const isActive = s.session_id === activeSessionId;
-                                const menuOpen = sessionMenuId === s.session_id;
-                                return (
-                                    <div
-                                        key={s.session_id}
-                                        className={`chat-session-item ${isActive ? "active" : ""}`}
-                                        onClick={() => {
-                                            setActiveSessionId(s.session_id);
-                                            setComposerReady(true);
-                                        }}
-                                    >
-                                        <div className="chat-session-item-main">
-                                            <span className="session-preview">
-                                                {s.preview || `Session ${s.session_id.substring(0, 8)}`}
-                                            </span>
-                                            <span className="session-meta">
-                                                {s.message_count} messages
-                                                {s.last_message_at && ` · ${formatTime(s.last_message_at)}`}
-                                            </span>
-                                        </div>
-                                        <div className="chat-menu chat-session-menu">
-                                            <button
-                                                type="button"
-                                                className="chat-menu-trigger"
-                                                aria-label="Conversation actions"
-                                                aria-expanded={menuOpen}
-                                                onClick={(e) => {
-                                                    e.stopPropagation();
-                                                    setMessageMenuId(null);
-                                                    setSessionMenuId(menuOpen ? null : s.session_id);
-                                                }}
-                                            >
-                                                <IconMoreHorizontal size={14} />
-                                            </button>
-                                            {menuOpen && (
-                                                <div className="chat-menu-dropdown" role="menu">
-                                                    <button
-                                                        type="button"
-                                                        className="chat-menu-item chat-menu-item--danger"
-                                                        role="menuitem"
-                                                        onClick={(e) => {
-                                                            e.stopPropagation();
-                                                            handleDeleteSession(s.session_id);
-                                                        }}
-                                                    >
-                                                        Delete conversation
-                                                    </button>
-                                                </div>
-                                            )}
-                                        </div>
+                            <div className="chat-sessions-list">
+                                {historyGroups.length === 0 ? (
+                                    <div style={{ padding: "1.5rem 0.5rem", textAlign: "center" }}>
+                                        <span className="muted" style={{ fontSize: "0.8rem" }}>No active conversations</span>
                                     </div>
-                                );
-                            })
-                        )}
+                                ) : (
+                                    historyGroups.map((group) => renderSessionGroup(group, false))
+                                )}
+                            </div>
+
+                            {archivedGroups.length > 0 && (
+                                <details className="chat-archive-card">
+                                    <summary className="chat-archive-summary">
+                                        <span className="chat-archive-chevron" aria-hidden="true">▸</span>
+                                        <span className="chat-archive-title">Archive</span>
+                                        <span className="chat-archive-count">{archivedGroups.length}</span>
+                                        <span className="chat-archive-hint">
+                                            {archivedSessions.length} chats · deleted pipelines
+                                        </span>
+                                    </summary>
+                                    <div className="chat-archive-list">
+                                        {archivedGroups.map((group) => renderSessionGroup(group, true))}
+                                    </div>
+                                </details>
+                            )}
+                        </div>
                     </div>
                 </div>
 
@@ -1053,7 +1308,13 @@ export default function ChatPage() {
 
                             <div className="chat-config-bar-item">
                                 <span className="chat-config-bar-label">Strategy</span>
-                                <span className="mono">{selectedPipeline?.rag_strategy ?? "—"}</span>
+                                <span className="mono">
+                                    {activeSessionArchived
+                                        ? archivedPipeline?.rag_strategy ??
+                                          archivedTrace?.retrieval_mode ??
+                                          "—"
+                                        : selectedPipeline?.rag_strategy ?? "—"}
+                                </span>
                                 <span className="chat-config-lock" title="Fixed by the pipeline">
                                     locked
                                 </span>
@@ -1061,7 +1322,11 @@ export default function ChatPage() {
                             <div className="chat-config-bar-item">
                                 <span className="chat-config-bar-label">Model</span>
                                 <span className="mono" style={{ wordBreak: "break-all" }}>
-                                    {selectedPipeline?.chat_model ?? "—"}
+                                    {activeSessionArchived
+                                        ? archivedPipeline?.chat_model ??
+                                          archivedTrace?.generation_model ??
+                                          "—"
+                                        : selectedPipeline?.chat_model ?? "—"}
                                 </span>
                                 <span className="chat-config-lock" title="Fixed by the pipeline">
                                     locked
@@ -1073,8 +1338,21 @@ export default function ChatPage() {
                             {/* The session the next turn continues. */}
                             <div className="chat-session-indicator">
                                 <div className={`session-dot ${activeSessionId ? "connected" : "new"}`} />
-                                <span className="mono" style={{ color: "var(--text-secondary)" }}>
-                                    {activeSessionId ? activeSessionId.substring(0, 12) + "…" : "New Session"}
+                                <span
+                                    className="mono"
+                                    title={activeSessionId ?? "New Session"}
+                                    style={{
+                                        color: "var(--text-secondary)",
+                                        maxWidth: "240px",
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                    }}
+                                >
+                                    {activeSessionId
+                                        ? sessions.find((s) => s.session_id === activeSessionId)?.preview ||
+                                          activeSessionId.substring(0, 12) + "…"
+                                        : "New Session"}
                                 </span>
                             </div>
 
@@ -1313,6 +1591,13 @@ export default function ChatPage() {
                         )}
                     </div>
 
+                    {activeSessionArchived && (
+                        <div className="chat-archive-banner" role="status">
+                            <strong>Archived conversation</strong>
+                            <span>Its original pipeline was deleted. This chat is read-only; delete it from the Archive list when done.</span>
+                        </div>
+                    )}
+
                     {/* Messages */}
                     <div className="chat-messages">
                         {sortedMessages.length === 0 ? (
@@ -1462,21 +1747,36 @@ export default function ChatPage() {
                                                             )}
                                                         </>
                                                     )}
-                                                    {m.sources && m.sources.length > 0 && (
-                                                        <span className="chat-metric-badge" style={{ background: "var(--bg-inset)", color: "var(--text-secondary)" }}>
-                                                            {m.sources.length} sources
-                                                        </span>
-                                                    )}
                                                 </div>
 
                                                 {m.sources && m.sources.length > 0 && (
-                                                    <div className="chat-sources-list">
-                                                        {m.sources.slice(0, 3).map((src: any, idx: number) => (
-                                                            <div key={idx} className="chat-source-item">
-                                                                📄 {src.source_locator} (Score: {src.rerank_score.toFixed(2)})
-                                                            </div>
-                                                        ))}
-                                                    </div>
+                                                    <details className="chat-sources">
+                                                        <summary className="chat-sources-summary">
+                                                            Sources · {m.sources.length}
+                                                        </summary>
+                                                        <div className="chat-sources-list">
+                                                            {m.sources.map((src: any, idx: number) => (
+                                                                <div
+                                                                    key={`${src.source_locator}-${src.chunk_index}-${idx}`}
+                                                                    className="chat-source-item"
+                                                                    title={src.source_locator}
+                                                                >
+                                                                    <span className="chat-source-index">{idx + 1}</span>
+                                                                    <span className="chat-source-name">
+                                                                        {sourceFileName(src.source_locator)}
+                                                                    </span>
+                                                                    {src.page != null && (
+                                                                        <span className="chat-source-page">
+                                                                            p. {src.page}
+                                                                        </span>
+                                                                    )}
+                                                                    <span className="chat-source-score">
+                                                                        {Number(src.rerank_score).toFixed(2)}
+                                                                    </span>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    </details>
                                                 )}
                                             </div>
                                         )}
@@ -1517,7 +1817,13 @@ export default function ChatPage() {
                                 type="text"
                                 value={inputText}
                                 onChange={(e) => setInputText(e.target.value)}
-                                placeholder={chatReady ? "Ask anything about your documents…" : "Click + New to start chatting"}
+                                placeholder={
+                                    activeSessionArchived
+                                        ? "Archived conversation — read-only"
+                                        : chatReady
+                                          ? "Ask anything about your documents…"
+                                          : "Click + New to start chatting"
+                                }
                                 disabled={chatLoading || !chatReady}
                             />
                             <button

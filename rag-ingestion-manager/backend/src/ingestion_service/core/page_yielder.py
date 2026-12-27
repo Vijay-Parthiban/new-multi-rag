@@ -1,12 +1,17 @@
 import csv
 import json
 import logging
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+# C0/C1 control characters have no retrieval value and PostgreSQL rejects NUL.
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_PAGE_NUMBER_ONLY = re.compile(r"\d{1,4}")
 
 
 @dataclass
@@ -26,11 +31,11 @@ class FilePage:
     parent_ref: str | None = None
 
     def __post_init__(self) -> None:
-        # A PDF can carry a NUL byte in its extracted text. PostgreSQL rejects a
-        # string with 0x00, so psycopg2 fails the whole insert. Strip it here,
-        # once, before any chunker or writer sees the text.
-        if self.text and "\x00" in self.text:
-            self.text = self.text.replace("\x00", "")
+        # A PDF can carry control bytes (NUL included) in its extracted text.
+        # PostgreSQL rejects NUL and control-only blocks are retrieval noise, so
+        # strip them once before any chunker or writer sees the text.
+        if self.text:
+            self.text = _CONTROL_CHARS.sub("", self.text)
 
 
 def iter_file_pages(
@@ -116,16 +121,20 @@ def _layout_text(page: Any) -> str:
     in reading order rather than in content-stream order. PyMuPDF groups a
     wrapped paragraph into one block and keeps a table region separate, so the
     blank line between blocks is the layout boundary the structure-aware chunk
-    strategy splits on.
+    strategy splits on. Control-only and bare page-number blocks are skipped so
+    they do not become one-token chunks.
     """
     blocks: list[str] = []
     for block in page.get_text("blocks", sort=True) or []:
         # (x0, y0, x1, y1, text, block_no, block_type); block_type 0 is text.
         if len(block) < 7 or block[6] != 0:
             continue
-        text = (block[4] or "").strip()
-        if text:
-            blocks.append(text)
+        text = _CONTROL_CHARS.sub("", block[4] or "").strip()
+        if not text or _PAGE_NUMBER_ONLY.fullmatch(text):
+            continue
+        if not any(char.isalnum() for char in text):
+            continue
+        blocks.append(text)
     return "\n\n".join(blocks)
 
 

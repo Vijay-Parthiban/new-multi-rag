@@ -315,7 +315,11 @@ def list_configs(
             library_repo = GuardLibraryRepository(db)
             library = library_repo.get_library_by_knowledge_product(knowledge_product_id)
             if library is not None:
-                active = library_repo.get_active_version(library.id)
+                active = (
+                    library_repo.get_active_version(library.id)
+                    if library.archived_at is None
+                    else None
+                )
                 configs = (
                     repo.list_configs(active_only=True, knowledge_product_id=knowledge_product_id)
                     if active

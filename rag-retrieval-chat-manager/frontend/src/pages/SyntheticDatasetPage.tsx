@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
+import ArchivedLink from "../components/ArchivedLink";
 import PageHeader from "../components/PageHeader";
 import Pager from "../components/Pager";
 import RowDrawer, { KIND_WORD } from "../components/RowDrawer";
@@ -1048,18 +1049,21 @@ export default function SyntheticDatasetPage() {
           { label: "Synthetic Datasets", to: "/synthetic-datasets" },
         ]}
         actions={
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => {
-              void loadProfiles();
-              if (profileId) void loadDetail(profileId);
-              if (versionId) void refreshVersion();
-            }}
-          >
-            <IconRefresh size={14} />
-            Refresh
-          </button>
+          <>
+            <ArchivedLink section="synthetic-datasets" />
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                void loadProfiles();
+                if (profileId) void loadDetail(profileId);
+                if (versionId) void refreshVersion();
+              }}
+            >
+              <IconRefresh size={14} />
+              Refresh
+            </button>
+          </>
         }
       />
 

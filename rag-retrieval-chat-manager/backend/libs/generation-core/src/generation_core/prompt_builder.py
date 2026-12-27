@@ -5,6 +5,9 @@ from rag_shared.types import RerankedChunk
 NO_SOURCES_ANSWER = (
     "I could not find any relevant sources in the knowledge base to answer this question."
 )
+EMPTY_ANSWER = (
+    "I could not generate an answer from the retrieved sources. Please retry."
+)
 
 RAG_SYSTEM_PROMPT = (
     "You are a helpful RAG assistant. Answer the user's question using ONLY the "

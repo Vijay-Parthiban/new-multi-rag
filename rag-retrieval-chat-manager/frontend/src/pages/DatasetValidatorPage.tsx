@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent } from "react";
 
+import ArchivedLink from "../components/ArchivedLink";
 import MarkdownMessage from "../components/MarkdownMessage";
 import PageHeader from "../components/PageHeader";
 import {
@@ -1325,15 +1326,18 @@ export default function DatasetValidatorPage() {
         description="Pick a Knowledge Product, open its Core profile or a synthetic/manual strategy profile, then use Edit dataset to manage the single-turn and multi-turn datasets of the active version."
         breadcrumbs={[{ label: "Overview", to: "/" }, { label: "Dataset Validator" }]}
         actions={
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => void loadAll()}
-            disabled={loading}
-          >
-            <IconRefresh size={14} />
-            Refresh
-          </button>
+          <>
+            <ArchivedLink section="dataset-validator" />
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => void loadAll()}
+              disabled={loading}
+            >
+              <IconRefresh size={14} />
+              Refresh
+            </button>
+          </>
         }
       />
 

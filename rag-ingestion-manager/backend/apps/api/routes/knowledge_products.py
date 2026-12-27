@@ -1093,7 +1093,7 @@ async def resume_all_product_destinations(product_id: uuid.UUID, db: AsyncSessio
 
 @router.delete("/{product_id}")
 async def delete_knowledge_product(product_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
-    """Delete a Knowledge Product and purge its artifacts from every destination."""
+    """Archive linked retrieval records, then delete the product and purge its artifacts."""
     product = await _load_product(db, product_id)
     if not product:
         raise HTTPException(status_code=404, detail=f"Knowledge Product '{product_id}' not found.")
@@ -1101,6 +1101,28 @@ async def delete_knowledge_product(product_id: uuid.UUID, db: AsyncSession = Dep
     from src.ingestion_service.core.knowledge_events import clear
     from src.ingestion_service.core.knowledge_sync import stop_knowledge_poller
     from src.ingestion_service.core.universal_fanout import purge_knowledge_product
+
+    # Fail closed: never remove the product if its prompt/guard/dataset records could not be archived.
+    headers = (
+        {"X-API-Key": settings.retrieval_api_key} if settings.retrieval_api_key else {}
+    )
+    archive_url = (
+        f"{settings.retrieval_service_url.rstrip('/')}"
+        f"/api/internal/knowledge-products/{product_id}/archive"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.post(
+                archive_url,
+                json={"knowledge_product_name": product.name},
+                headers=headers,
+            )
+            response.raise_for_status()
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not archive linked retrieval records: {exc}",
+        ) from exc
 
     purge_summary = await purge_knowledge_product(db, product)
     await db.delete(product)

@@ -18,6 +18,7 @@ import PromptsPage from "../pages/PromptsPage";
 import GuardrailsConfigPage from "../pages/GuardrailsConfigPage";
 import GuardrailsTracesPage from "../pages/GuardrailsTracesPage";
 import GuardrailsEvaluationPage from "../pages/GuardrailsEvaluationPage";
+import ArchivedPage from "../pages/ArchivedPage";
 import SourcesPage from "../pages/SourcesPage";
 import SourceDetailPage from "../pages/SourceDetailPage";
 import KnowledgeStorePage from "../pages/KnowledgeStorePage";
@@ -76,6 +77,9 @@ function useMountedPages(activePage: string | null): Set<string> {
 /** Extract route params from pathname since pages aren't inside <Route> */
 function useRouteParams(path: string) {
   return useMemo(() => {
+    // /archived/:section
+    const archivedMatch = path.match(/^\/archived\/([^/]+)\/?$/);
+    if (archivedMatch) return { section: archivedMatch[1], type: "archived" as const };
     // /browse/:name/view/:fileId
     const viewMatch = path.match(/^\/browse\/([^/]+)\/view\/([^/]+)/);
     if (viewMatch) return { name: viewMatch[1], fileId: viewMatch[2], type: "viewer" as const };
@@ -168,6 +172,7 @@ export default function AppLayout() {
   const isViewer = params.type === "viewer";
   const isSourceDetail = params.type === "source-detail";
   const isKnowledgeProduct = params.type === "knowledge-product";
+  const isArchived = params.type === "archived";
   const activePage = isHome
     ? "home"
     : isBrowseExact
@@ -202,7 +207,9 @@ export default function AppLayout() {
                                   ? "guardrails-traces"
                                   : isGuardrailsEvaluation
                                     ? "guardrails-evaluation"
-                                    : null;
+                                    : isArchived
+                                      ? "archived"
+                                      : null;
   const mounted = useMountedPages(activePage);
   const show = (key: string) => mounted.has(key) || activePage === key;
 
@@ -360,6 +367,12 @@ export default function AppLayout() {
         {show("guardrails-evaluation") && (
           <PersistentPage visible={isGuardrailsEvaluation}>
             <GuardrailsEvaluationPage />
+          </PersistentPage>
+        )}
+
+        {show("archived") && isArchived && params.section && (
+          <PersistentPage visible={isArchived}>
+            <ArchivedPage key={params.section} section={params.section} />
           </PersistentPage>
         )}
 

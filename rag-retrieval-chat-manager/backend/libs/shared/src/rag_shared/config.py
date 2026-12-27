@@ -86,7 +86,7 @@ class Settings(BaseSettings):
     chat_model: str = "og-muse-ember-1.1"
     vision_model: str = "og-muse-ember-1.1-vision"
     fusion_model: str = "og-muse-ember-1.1"
-    chat_max_tokens: int = 35000
+    chat_max_tokens: int = 8192
     chat_temperature: float = 0.2
 
     ragas_judge_model: str = "og-muse-ember-1.1"

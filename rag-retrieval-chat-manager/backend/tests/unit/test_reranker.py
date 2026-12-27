@@ -1,6 +1,8 @@
+from unittest.mock import MagicMock, patch
+
 import pytest
 from reranker_core import NoopReranker
-from rag_shared.types import RetrievedChunk
+from rag_shared.types import RerankedChunk, RetrievedChunk
 
 
 def test_noop_reranker_preserves_order():
@@ -40,3 +42,33 @@ def test_parse_scores_puts_unreturned_documents_below_negative_scores():
     assert scores[1] == float("-inf")
     assert scores[2] == -3.7
     assert scores[3] == float("-inf")
+
+
+@patch("reranker_core.litellm_reranker.OpenAI")
+def test_litellm_reranker_accepts_a_previously_reranked_chunk(mock_openai_cls):
+    from reranker_core.litellm_reranker import LiteLLMReranker
+
+    mock_client = MagicMock()
+    mock_openai_cls.return_value = mock_client
+    mock_client.post.return_value = {"results": [{"index": 0, "relevance_score": 0.9}]}
+
+    settings = MagicMock()
+    settings.litellm_base_url = "http://localhost:4000"
+    settings.openai_api_key = "sk-test"
+
+    chunk = RerankedChunk(
+        id="a",
+        content="passage",
+        source_type="file_ingest",
+        source_id="s",
+        source_locator="file.pdf",
+        chunk_index=0,
+        chunk_type="text",
+        retrieval_score=0.5,
+        rerank_score=0.1,
+    )
+    result = LiteLLMReranker(settings, model_name="collab/Nemotron-3.5-Rerank-1B-BF16").rerank(
+        "query", [chunk], top_k=1
+    )
+
+    assert result[0].rerank_score == 0.9

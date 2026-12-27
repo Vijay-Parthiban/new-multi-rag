@@ -12,6 +12,7 @@ from rag_shared.metrics import record_genai_tokens, record_llm_error
 from rag_shared.types import RerankedChunk
 
 from generation_core.prompt_builder import (
+    EMPTY_ANSWER,
     NO_SOURCES_ANSWER,
     build_direct_prompt,
     build_fusion_prompt,
@@ -369,12 +370,44 @@ class Generator:
                 yield first
             yield from iterator
 
+        yielded = False
+        finish_reason = None
         for chunk in _chunks():
             if not chunk.choices:
                 continue
-            delta = chunk.choices[0].delta
+            choice = chunk.choices[0]
+            if getattr(choice, "finish_reason", None):
+                finish_reason = choice.finish_reason
+            delta = choice.delta
             if delta and delta.content:
+                yielded = True
                 yield delta.content
+
+        if yielded:
+            return
+        record_llm_error(model=model_name, kind="empty_stream")
+        logger.warning(
+            "empty stream model=%s finish_reason=%s max_tokens=%s; retrying non-streaming",
+            model_name,
+            finish_reason,
+            max_tokens,
+        )
+        try:
+            fallback = self._generate_text(
+                query,
+                text_chunks,
+                model=model_name,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                system_prompt=system_prompt,
+                history=history,
+            )
+        except Exception as exc:  # noqa: BLE001 - report an empty answer instead of failing the stream
+            logger.warning("non-stream fallback failed model=%s error=%s", model_name, exc)
+            fallback = ""
+        yield fallback or EMPTY_ANSWER
 
     def answer_direct(
         self,
@@ -485,7 +518,7 @@ class Generator:
         elif vision_answer:
             answer = vision_answer
         else:
-            answer = NO_SOURCES_ANSWER
+            answer = NO_SOURCES_ANSWER if not chunks else EMPTY_ANSWER
 
         latency["generate_total"] = sum(latency.values())
         if usage:

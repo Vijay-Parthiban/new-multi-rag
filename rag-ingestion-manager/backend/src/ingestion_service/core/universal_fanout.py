@@ -14,6 +14,7 @@ Adding a destination means adding one writer and one purger to ``_WRITERS`` and
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import re
 import tempfile
@@ -604,24 +605,28 @@ def _same_dimension(dimension: int | None, vector: list[float], model: str) -> i
 
 
 def _embed_records(records: list[ChunkRecord], *, model: str, settings: Any) -> None:
-    """Fill ``dense_vector`` on every record in place. One embed call per chunk.
+    """Fill ``dense_vector`` on every record in place using batched requests.
 
     Every vector must have the same length. The client falls back to a local model
     when the proxy call fails, and that model has a different dimension, so a
     partial outage inside one batch would otherwise store a mixed set of vectors.
     A disagreement is an error, not something to store.
     """
+    targets = [record for record in records if (record.page.text or "").strip()]
+    if not targets:
+        return
     embedder = EmbeddingClient(
         base_url=settings.litellm_base_url,
         api_key=settings.openai_api_key,
         model=model,
     )
+    vectors = embedder.embed_passages([(record.page.text or "").strip() for record in targets])
+    if len(vectors) != len(targets):
+        raise RuntimeError(
+            f"Embedding batch returned {len(vectors)} vectors for {len(targets)} chunks."
+        )
     dimension: int | None = None
-    for record in records:
-        text = (record.page.text or "").strip()
-        if not text:
-            continue
-        vector = embedder.embed_passage(text)
+    for record, vector in zip(targets, vectors, strict=True):
         dimension = _same_dimension(dimension, vector, model)
         record.dense_vector = vector
 
@@ -887,6 +892,7 @@ async def execute_universal_fanout_sync(
                     await db.commit()
                     continue
 
+                indexed_page_count = len(source_pages)
                 if modality_mode == "text_images":
                     image_pages, text_pages = await _page_image_records(
                         source_pages, bucket=source.minio_bucket, file_key=key
@@ -911,6 +917,20 @@ async def execute_universal_fanout_sync(
                             chunk_config,
                         )
                 else:
+                    # Image-only PDF pages have no text layer; text-only ingestion
+                    # skips those pages and indexes every page that carries text.
+                    chunk_source_pages = [
+                        page for page in source_pages if (page.text or "").strip()
+                    ]
+                    skipped_image_pages = len(source_pages) - len(chunk_source_pages)
+                    if skipped_image_pages:
+                        logger.info(
+                            "fanout_image_only_pages_skipped file=%s skipped=%d total=%d",
+                            key,
+                            skipped_image_pages,
+                            len(source_pages),
+                        )
+                    indexed_page_count = len(chunk_source_pages)
                     # Two strategies block before chunking, and both run in a
                     # thread so the event loop keeps serving the other files.
                     # context_aware embeds the page's sentences to find topic
@@ -920,7 +940,7 @@ async def execute_universal_fanout_sync(
                     if chunk_strategy == "context_aware":
                         similarities = await asyncio.to_thread(
                             _context_similarities,
-                            source_pages,
+                            chunk_source_pages,
                             model=embedding_model,
                             settings=settings,
                         )
@@ -928,7 +948,7 @@ async def execute_universal_fanout_sync(
                     if chunk_strategy == "contextual":
                         contexts = await asyncio.to_thread(
                             _chunk_contexts,
-                            source_pages,
+                            chunk_source_pages,
                             model=context_model,
                             max_tokens=context_max_tokens,
                             chunk_size=chunk_size,
@@ -937,7 +957,7 @@ async def execute_universal_fanout_sync(
                         )
                     pages = await asyncio.to_thread(
                         _chunk_pages,
-                        source_pages,
+                        chunk_source_pages,
                         chunk_size,
                         chunk_overlap,
                         chunk_strategy,
@@ -947,15 +967,22 @@ async def execute_universal_fanout_sync(
                     )
                 pages = _assign_image_chunk_indexes(pages)
                 if not pages:
-                    # Every page was blank. Without this the writers get an empty
-                    # list, write nothing and still report success, which marks the
-                    # destinations synced while the stores hold no documents.
-                    logger.warning("fanout_no_chunks file=%s pages=%d", key, len(source_pages))
+                    # Every page was image-only or blank. Skipping such pages is
+                    # a successful ingestion (no OCR), with a warning in the log.
+                    logger.warning(
+                        "fanout_no_text_pages_skipped file=%s pages=%d",
+                        key,
+                        len(source_pages),
+                    )
                     row.etag = token
                     row.size_bytes = size
-                    row.pages_indexed = len(source_pages)
-                    row.status = "pending" if missing else "synced"
+                    row.content_hash = hashlib.sha256(data).hexdigest()
+                    row.pages_indexed = 0
+                    row.error_message = None
+                    row.destinations_synced = sorted(enabled_types)
+                    row.status = "synced"
                     await db.commit()
+                    publish(product_id, "file_synced", source_id=str(source.id), file_key=key, pages=0)
                     continue
 
                 total_files += 1
@@ -1060,7 +1087,7 @@ async def execute_universal_fanout_sync(
                 row.etag = token
                 row.size_bytes = size
                 row.content_hash = hashlib.sha256(data).hexdigest()
-                row.pages_indexed = len(source_pages)
+                row.pages_indexed = indexed_page_count
                 row.error_message = error_message
                 row.status = "synced" if set(synced) >= enabled_types else "failed" if error_message else "pending"
                 row.last_synced_at = datetime.now(UTC)
@@ -1394,10 +1421,11 @@ def _write_opensearch(
     index_name = dest_config.get("index_name", "knowledge_lexical_index")
     url = _resolve_opensearch_url(dest_config, settings)
     auth = _opensearch_auth(dest_config)
+    batch_docs = 500
     try:
         import httpx
 
-        with httpx.Client(timeout=5.0) as client:
+        with httpx.Client(timeout=30.0) as client:
             index_settings = {
                 "settings": {
                     "index": {
@@ -1407,7 +1435,11 @@ def _write_opensearch(
                     }
                 }
             }
-            client.put(f"{url}/{index_name}", json=index_settings, auth=auth)
+            put_response = client.put(f"{url}/{index_name}", json=index_settings, auth=auth)
+            if put_response.status_code >= 500:
+                put_response.raise_for_status()
+            lines: list[str] = []
+            indexed = 0
             for record in records:
                 page = record.page
                 text = page.text or ""
@@ -1437,14 +1469,53 @@ def _write_opensearch(
                     "bm25_b": dest_config.get("bm25_b"),
                     "store_contract_version": STORE_CONTRACT_VERSION,
                 }
-                client.post(f"{url}/{index_name}/_doc", json=doc, auth=auth)
+                lines.append(json.dumps({"index": {"_index": index_name}}))
+                lines.append(json.dumps(doc, ensure_ascii=False))
+                if len(lines) >= batch_docs * 2:
+                    _bulk_opensearch(client, url, auth, lines, indexed)
+                    indexed += batch_docs
+                    lines = []
+            if lines:
+                count = len(lines) // 2
+                _bulk_opensearch(client, url, auth, lines, indexed)
+                indexed += count
         logger.info(
-            "opensearch_lexical_indexed index=%s file=%s docs=%d", index_name, file_key, len(records)
+            "opensearch_lexical_indexed index=%s file=%s docs=%d",
+            index_name,
+            file_key,
+            indexed,
         )
     except Exception as exc:
         # Re-raise: the fanout records a per-destination failure from it.
         logger.warning("opensearch_indexing_failed index=%s file=%s error=%s", index_name, file_key, exc)
         raise
+
+
+def _bulk_opensearch(
+    client: Any,
+    url: str,
+    auth: tuple[str, str] | None,
+    lines: list[str],
+    offset: int,
+) -> None:
+    body = ("\n".join(lines) + "\n").encode("utf-8")
+    response = client.post(
+        f"{url}/_bulk",
+        content=body,
+        headers={"Content-Type": "application/x-ndjson"},
+        auth=auth,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("errors"):
+        items = payload.get("items") or []
+        first = next(
+            (item for item in items if any("error" in action for action in item.values())),
+            {},
+        )
+        raise RuntimeError(
+            f"OpenSearch bulk indexing failed for batch starting at {offset}: {first}"
+        )
 
 
 def _write_postgres(

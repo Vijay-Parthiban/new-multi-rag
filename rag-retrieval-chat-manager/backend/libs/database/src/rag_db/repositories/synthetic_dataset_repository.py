@@ -23,10 +23,18 @@ class SyntheticDatasetRepository:
     # ── Profiles ───────────────────────────────────────────────────────────
 
     def list_profiles(
-        self, *, source: str | None = None, knowledge_product_id: str | None = None
+        self,
+        *,
+        source: str | None = None,
+        knowledge_product_id: str | None = None,
+        archived: bool = False,
     ) -> list[SyntheticDatasetProfile]:
         """Oldest first: a profile keeps its place in the list as versions are added."""
         query = self._session.query(SyntheticDatasetProfile)
+        if archived:
+            query = query.filter(SyntheticDatasetProfile.archived_at.is_not(None))
+        else:
+            query = query.filter(SyntheticDatasetProfile.archived_at.is_(None))
         if source:
             query = query.filter(SyntheticDatasetProfile.source == source)
         if knowledge_product_id:
@@ -55,13 +63,14 @@ class SyntheticDatasetRepository:
     def get_core_profile(
         self, knowledge_product_id: str, source: str = "synthetic"
     ) -> SyntheticDatasetProfile | None:
-        """The one Core profile of a Knowledge Product for one dataset author."""
+        """The one active Core profile of a Knowledge Product for one dataset author."""
         return (
             self._session.query(SyntheticDatasetProfile)
             .filter(
                 SyntheticDatasetProfile.knowledge_product_id == knowledge_product_id,
                 SyntheticDatasetProfile.source == source,
                 SyntheticDatasetProfile.profile_type == "core",
+                SyntheticDatasetProfile.archived_at.is_(None),
             )
             .first()
         )

@@ -77,6 +77,7 @@ class SyntheticDatasetProfile(Base):
     # The pipeline's RAG strategy, copied when the profile is linked. NULL on legacy rows;
     # the synthesis worker resolves it from the pipeline when needed.
     pipeline_strategy: Mapped[str | None] = mapped_column(String, nullable=True)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
