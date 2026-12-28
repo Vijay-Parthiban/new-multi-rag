@@ -985,7 +985,7 @@ export default function UploadedDatasetsPage() {
               </div>
 
               {rowsKind && (
-                <div className="sd-rows sd-rows--manual">
+                <div className="sd-rows">
                   <div className="sd-rows-head">
                     <h3 className="panel-title">{KIND_LABEL[rowsKind]} rows</h3>
                     <button

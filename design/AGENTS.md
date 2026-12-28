@@ -79,8 +79,8 @@ new failure; a regression is reported, not hidden by baseline drift.
   offline evaluator resolves judge and rerank roles against `GET /v1/model/info` and records any
   replaced alias on the run.
 - Migrations: one Alembic revision per change, linear, with a docstring explaining why. Retrieval
-  heads are under `libs/database/alembic/versions` (head `020_guard_libraries`); ingestion under
-  `alembic/versions` (head `021_structured_strategy`).
+  heads are under `libs/database/alembic/versions` (head `022_guardrails_dataset_versions`);
+  ingestion under `alembic/versions` (head `021_structured_strategy`).
 - A guardrail decision reads the config's `on_fail`. Do not add a second block rule.
 - Observability setup lives in `rag_shared/tracing.py`, `rag_shared/metrics.py`,
   `rag_shared/logs.py` and `rag_shared/genai.py`; both `rag-api` and `eval-worker` initialise

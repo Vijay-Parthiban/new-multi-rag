@@ -1,0 +1,89 @@
+{
+  "__inputs": [
+    {"name": "DS_TEMPO", "label": "Tempo", "type": "datasource", "pluginId": "tempo", "pluginName": "Tempo"}
+  ],
+  "uid": "rag-traces",
+  "title": "RAG Platform · Traces",
+  "tags": ["rag-platform", "traces"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {"from": "now-6h", "to": "now"},
+  "templating": {"list": []},
+  "panels": [
+    {
+      "id": 1,
+      "type": "table",
+      "title": "Recent RAG chat traces",
+      "description": "TraceQL search over chat turns; click a trace ID to open it in Explore. Prompt/answer text is redacted here.",
+      "gridPos": {"h": 10, "w": 12, "x": 0, "y": 0},
+      "datasource": {"type": "tempo", "uid": "${DS_TEMPO}"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "options": {"showHeader": true, "cellHeight": "sm"},
+      "targets": [{"refId": "A", "datasource": {"type": "tempo", "uid": "${DS_TEMPO}"}, "queryType": "traceql", "query": "{ resource.service.name = \"rag-api\" && (name = \"rag.chat\" || name = \"rag.chat.stream\") }", "tableType": "traces", "limit": 25}]
+    },
+    {
+      "id": 2,
+      "type": "table",
+      "title": "LLM model-call traces",
+      "description": "Traces containing chat model spans; token usage and model name remain visible without prompts or answers.",
+      "gridPos": {"h": 10, "w": 12, "x": 12, "y": 0},
+      "datasource": {"type": "tempo", "uid": "${DS_TEMPO}"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "options": {"showHeader": true, "cellHeight": "sm"},
+      "targets": [{"refId": "A", "datasource": {"type": "tempo", "uid": "${DS_TEMPO}"}, "queryType": "traceql", "query": "{ resource.service.name = \"rag-api\" && name =~ \"chat .*\" }", "tableType": "traces", "limit": 25}]
+    },
+    {
+      "id": 3,
+      "type": "table",
+      "title": "Test-mode chat traces",
+      "description": "Chat turns carrying span deployment.environment = test (X-RAG-Trace-Mode: test).",
+      "gridPos": {"h": 10, "w": 12, "x": 0, "y": 10},
+      "datasource": {"type": "tempo", "uid": "${DS_TEMPO}"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "options": {"showHeader": true, "cellHeight": "sm"},
+      "targets": [{"refId": "A", "datasource": {"type": "tempo", "uid": "${DS_TEMPO}"}, "queryType": "traceql", "query": "{ resource.service.name = \"rag-api\" && (name = \"rag.chat\" || name = \"rag.chat.stream\") && span.deployment.environment = \"test\" }", "tableType": "traces", "limit": 25}]
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "Production chat traces",
+      "description": "Chat turns where the request carried no test header.",
+      "gridPos": {"h": 10, "w": 12, "x": 12, "y": 10},
+      "datasource": {"type": "tempo", "uid": "${DS_TEMPO}"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "options": {"showHeader": true, "cellHeight": "sm"},
+      "targets": [{"refId": "A", "datasource": {"type": "tempo", "uid": "${DS_TEMPO}"}, "queryType": "traceql", "query": "{ resource.service.name = \"rag-api\" && (name = \"rag.chat\" || name = \"rag.chat.stream\") && span.deployment.environment = \"prod\" }", "tableType": "traces", "limit": 25}]
+    },
+    {
+      "id": 5,
+      "type": "table",
+      "title": "Slow chat traces (> 10 s)",
+      "description": "Turns slower than 10 seconds, to spot retrieval or generation bottlenecks.",
+      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 20},
+      "datasource": {"type": "tempo", "uid": "${DS_TEMPO}"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "options": {"showHeader": true, "cellHeight": "sm"},
+      "targets": [{"refId": "A", "datasource": {"type": "tempo", "uid": "${DS_TEMPO}"}, "queryType": "traceql", "query": "{ resource.service.name = \"rag-api\" && (name = \"rag.chat\" || name = \"rag.chat.stream\") && duration > 10s }", "tableType": "traces", "limit": 25}]
+    },
+    {
+      "id": 6,
+      "type": "table",
+      "title": "Async pipeline metrics spans",
+      "description": "Worker-emitted rag.pipeline.metrics spans joined to the turn trace; labels follow the turn's trace mode.",
+      "gridPos": {"h": 10, "w": 12, "x": 0, "y": 30},
+      "datasource": {"type": "tempo", "uid": "${DS_TEMPO}"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "options": {"showHeader": true, "cellHeight": "sm"},
+      "targets": [{"refId": "A", "datasource": {"type": "tempo", "uid": "${DS_TEMPO}"}, "queryType": "traceql", "query": "{ resource.service.name = \"rag-api\" && name = \"rag.pipeline.metrics\" }", "tableType": "spans", "limit": 50}]
+    },
+    {
+      "id": 7,
+      "type": "text",
+      "title": "Reading traces",
+      "gridPos": {"h": 10, "w": 12, "x": 12, "y": 30},
+      "options": {"mode": "markdown", "content": "**Grafana trace copy is redacted** — `traces/grafana` deletes `input.value`, `output.value`, Langfuse input/output, `openinference.span.kind` and `rag.session.transcript` before export. Latency, tokens, tags and identifiers remain.\n\n**Still present on spans** — `deployment.environment` (`test`/`prod`), `rag.trace_mode`, `langfuse.trace.tags`, `tag.tags`, `langfuse.session.id`, `gen_ai.request.model`, `gen_ai.usage.*`, `rag.chunks_used`, `eval.*`.\n\n**Full prompt/answer** — open the same trace ID in Arize AX project `rag-platform` or Langfuse. Click a table result's trace ID to view the full redacted trace in Explore."}
+    }
+  ]
+}

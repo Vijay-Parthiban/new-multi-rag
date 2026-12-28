@@ -4,7 +4,7 @@ This folder is the design and implementation specification for the `new-multi-ra
 written so a coding agent can recreate both projects, database schemas, services and frontends
 from these documents plus the repository.
 
-**Last updated:** 2026-12-24. The design follows arc42 for architecture, IEEE 1016 viewpoints for
+**Last updated:** 2026-12-28. The design follows arc42 for architecture, IEEE 1016 viewpoints for
 the design description, ADRs for decisions, and AGENTS.md conventions for agent instructions
 (see `outputs/agent-ready-sdd-brief.md` for why).
 
@@ -87,6 +87,11 @@ These come from the running system and break the platform if ignored.
     store writes carry `STORE_CONTRACT_VERSION`, and ingestion bumps `knowledge:sync:version:<kp>`
     so retrieval result-cache entries become unreachable after file changes. Generation,
     guardrails and session memory are never cached as retrieval hits.
+13. **Profile scope is explicit.** A Core dataset profile covers every pipeline on its Knowledge
+    Product; a strategy profile covers only its linked pipeline. Dataset Validator traces and row
+    edits follow that scope (preview/edit uses the synthetic/manual profile/version when no Fabric
+    profile exists), and Offline Evaluation samples Core and the linked strategy profile together
+    for the chosen source tab, clamping `Rows to test` to the smaller dataset.
 
 ## Relationship to other documentation
 

@@ -55,9 +55,11 @@ re-mounted with a `key` on the route id.
 | `/uploaded-datasets` | Uploaded Datasets | `UploadedDatasetsPage` | `11-uploaded-datasets.md` |
 | `/synthetic-datasets` | Synthetic Datasets | `SyntheticDatasetPage` | `12-synthetic-datasets.md` |
 | `/golden-evaluations`, `/golden-evaluations/runs/:runId` | Offline Evaluation | `GoldenEvaluationsPage`, `EvalRunDetailPage` | `13-offline-evaluation.md` |
+| `/guardrails/dataset` | Guardrails Dataset | `GuardrailsDatasetPage` | `17-guardrails-dataset.md` |
 | `/guardrails/config` | Guard Config | `GuardrailsConfigPage` | `14-guard-config.md` |
 | `/guardrails/traces` | Guard Traces | `GuardrailsTracesPage` | `15-guard-traces.md` |
 | `/guardrails/evaluation` | Guard Evaluation | `GuardrailsEvaluationPage` | `16-guard-evaluation.md` |
+| `/archived/:section` | (not in nav) | `ArchivedPage` | archived profiles/libs for prompts, guard configs, guard evaluation, dataset validator, synthetic/uploaded datasets, offline evaluation |
 | `/knowledge-store/:id` | (detail) | `KnowledgeProductPage` | `02-knowledge-store.md` |
 
 The router must test `/golden-evaluations/runs/<id>` before the exact `/golden-evaluations`
@@ -156,14 +158,16 @@ version/type definitions mirror `/api/prompt-libraries` and `/api/guard-librarie
 | `ChatPage` | Sessions, streaming turn, sources, guard block display, message metrics |
 | `PromptsPage` | Git-backed prompt library per Knowledge Product: versions, template edits/commits, diff, activation |
 | `EvaluationsPage` | Recent turns with online metrics, latency and score columns |
-| `DatasetValidatorPage` | Link a profile to a pipeline, list collected conversations, append graded rows, preview reference contexts (falls back to the `metadata.reference_context` mirror on old rows) |
-| `UploadedDatasetsPage` | Dataset Fabric profiles and versions, manual file upload per kind |
+| `DatasetValidatorPage` | Filter Core and strategy profiles by Synthetic/Manual source; Core profile covers all pipelines of its Knowledge Product while strategy covers only its linked pipeline; preview/edit active-version datasets through the synthetic/manual profile/version scope; append graded rows from KP traces (Core) or linked-pipeline traces (strategy) with reference contexts |
+| `UploadedDatasetsPage` | Manual profiles/versions, one Core per KP per source and pipeline-linked strategy profiles, manual file upload per kind |
 | `SyntheticDatasetPage` | Core and pipeline-linked strategy profiles, version generation with strategy presets, progress, row preview, copy-on-write Regenerate |
-| `GoldenEvaluationsPage` | Select pipeline + Core and strategy profiles, fetch and render the coverage card/warnings, paired run, aggregate KPIs (95% CI under each mean; auxiliary and BLEU/ROUGE/chrF hidden from the grid; judge-failure count), triad, categories |
-| `EvalRunDetailPage` | One run's config, triad, and per-row scores including `nonllm_context_precision` / `nonllm_context_recall`, plus chunk lists |
+| `GoldenEvaluationsPage` | Select pipeline; filter Core and strategy profiles by the Synthetic/Manual source tab and the pipeline's Knowledge Product; list every strategy profile linked to that pipeline; clamp `Rows to test` to `${effectiveRows}` Core + strategy and send it as paired `sample_size`; render coverage, paired single-turn/multi-turn runs, aggregate KPIs (95% CI under each mean; auxiliary and BLEU/ROUGE/chrF hidden from the grid; judge-failure count), triad, categories |
+| `EvalRunDetailPage` | One run's config, triad, full metric scopes (Overall/Core/Strategy × Retrieval/Reranker/Generation with stage/scope filters), Question rows with scope badge, conversation turns for multi-turn, per-row scores including `nonllm_context_precision` / `nonllm_context_recall`, and chunk lists |
+| `GuardrailsDatasetPage` | Guardrails dataset profiles, numbered versions, JSON upload/replace, row preview, activation; independent of Knowledge Products |
+| `ArchivedPage` | `/archived/:section`: archived prompt versions, guard library versions, and synthetic/manual dataset profiles; detail view plus permanent-delete confirmation; source pages link here only after KP deletion |
 | `GuardrailsConfigPage` | Per-Knowledge-Product Git guard library: versions, snapshot config CRUD generated from the catalog, one shared judge dropdown (writes each model-taking guard's `model`), diff and activation |
 | `GuardrailsTracesPage` | Trace table, filters, per-guard stats |
-| `GuardrailsEvaluationPage` | Dataset upload/seed/delete, mode picker (Both = two sequential runs), runs, KPI cards, per-category table |
+| `GuardrailsEvaluationPage` | Versioned guardrails dataset selector, active Guard Config selector for the selected pipeline's KP, mode picker (Both = two sequential runs), random-row `Rows to test` count (default 5), runs, KPI cards, per-category table |
 
 ## 7. State, persistence and polling
 
@@ -261,4 +265,7 @@ Dataset Fabric, `fabric-` for the viewer, `chat-md` for markdown).
 - [ ] Implement `MarkdownMessage` with GFM, remark-math, rehype-katex and the math normalizer.
 - [ ] Port the `:root` / `[data-theme="light"]` token set, the persistent-page classes and the
       feature prefixes.
+- [ ] Include the Guardrails Dataset page (`/guardrails/dataset`), the `/archived/:section`
+      viewer and permanent-delete controls, and the profile-scoped Dataset Validator and paired
+      Offline Evaluation views.
 - [ ] Apply the accessibility conventions above to every interactive element.

@@ -119,7 +119,12 @@ pairs) and truncated at 8000 characters.
 
 ## 3. Offline evaluation run
 
-Trigger: `POST /evaluate/runs` with `dataset_id` and `EvalRunConfig`.
+Trigger: `POST /evaluate/runs` with `dataset_id` and `EvalRunConfig`. The Offline Evaluation
+page first filters the dataset picker to the selected pipeline's Knowledge Product and the active
+Synthetic/Manual source tab (one Core profile plus every same-source strategy profile linked to the
+pipeline), clamps `Rows to test` to the smaller available dataset, and sends that clamped value as
+`sample_size` with the Core dataset in `paired_dataset_id`. Single-turn and multi-turn runs remain
+separate.
 
 ```
 GET /evaluate/datasets/{id}/coverage → preview_coverage(rows)   before a run
@@ -174,8 +179,10 @@ without blocking a run.
 ## 4. Guard evaluation run
 
 Trigger: `POST /guardrails-evaluate/runs` with `dataset_id`, `guardrails_config_id`,
-`mode = service | pipeline`, and `pipeline_slug` for pipeline mode. The page's `Both` choice
-issues one `service` run and then one `pipeline` run; there is no stored `both` mode.
+`mode = service | pipeline`, `pipeline_slug` for pipeline mode, and `sample_size` (the page's
+random-row count, default 5). The page lists versioned datasets from Guardrails Dataset, loads
+active configs from Guard Config for the selected pipeline's Knowledge Product, and its `Both`
+choice issues one `service` run and then one `pipeline` run; there is no stored `both` mode.
 
 ```
 POST /guardrails-evaluate/runs → create_guardrails_eval_run
@@ -240,6 +247,14 @@ Offline Evaluation: GET /evaluate/datasets, POST /evaluate/runs
 Synthetic authoring (scenario 6) writes the same two tables, so the evaluator needs no branch on
 where a dataset came from. Dataset files never enter a source bucket: `resolve_bucket` returns
 `settings.dataset_fabric_bucket`, which no source lists.
+
+**Dataset Validator.** Opening a profile's active version uses the profile/version as scope, not a
+required Fabric profile. Synthetic/Manual tabs filter Core and strategy profiles by source; a Core
+profile resolves every pipeline on its Knowledge Product (ingestion `GET /api/pipelines`) and lists
+or appends traces across all of them, while a strategy profile uses only its linked `pipeline_slug`.
+`append_rows` builds the canonical row, enriches it from the graded turn's `chat_pipeline_traces`
+(`reference_contexts` + page-aware sources), and writes the snapshot at the profile/version key.
+Preview and row edits accept the synthetic/manual profile id or a legacy Fabric profile id.
 
 ## 6. Synthetic generation run
 

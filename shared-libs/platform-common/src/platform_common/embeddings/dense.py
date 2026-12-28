@@ -9,9 +9,9 @@ from openai import OpenAI
 logger = logging.getLogger(__name__)
 
 _MAX_EMBED_CHARS = 16_000
-# NVIDIA NIM refuses a request with more than 256 inputs ("input count 645
-# exceeds maximum allowed batch size"). Larger callers send batches, so split
-# here, in the one client every caller shares.
+# Both NVIDIA NIM and collab-embeddinggemma-2 accept at most 256 inputs per
+# request; a 257-input request returned 503 "GPU queue is full". Larger
+# callers send batches, so split here, in the one client every caller shares.
 _MAX_EMBED_BATCH = 256
 
 

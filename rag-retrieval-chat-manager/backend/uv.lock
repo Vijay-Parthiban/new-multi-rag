@@ -3543,6 +3543,7 @@ version = "0.1.0"
 source = { editable = "libs/shared" }
 dependencies = [
     { name = "dulwich" },
+    { name = "minio" },
     { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp" },
     { name = "opentelemetry-instrumentation-httpx" },
@@ -3556,6 +3557,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "dulwich", specifier = ">=1.2,<2" },
+    { name = "minio", specifier = ">=7.2" },
     { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp" },
     { name = "opentelemetry-instrumentation-httpx" },

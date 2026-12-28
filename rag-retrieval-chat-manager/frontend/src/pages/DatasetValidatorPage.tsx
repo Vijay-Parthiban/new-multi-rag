@@ -530,24 +530,20 @@ export default function DatasetValidatorPage() {
   };
   const strategyTitle = (strategy: string): string =>
     RAG_STRATEGY_LABELS[strategy]?.label ?? strategy.replace(/_/g, " ");
+  const pipelineLabel = (slug: string | null | undefined): string => {
+    if (!slug) return "";
+    return pipelines.find((pipeline) => pipeline.slug === slug)?.name ?? slug;
+  };
   const coreProfilesForProduct = useMemo<ListedProfile[]>(
-    () => [
-      ...synthetic
+    () =>
+      pool
         .filter(
           (item) =>
             item.knowledge_product_id === productId &&
             (item.profile_type ?? "core") === "core",
         )
-        .map((profile) => ({ profile, source: "synthetic" as Source })),
-      ...manual
-        .filter(
-          (item) =>
-            item.knowledge_product_id === productId &&
-            (item.profile_type ?? "core") === "core",
-        )
-        .map((profile) => ({ profile, source: "manual" as Source })),
-    ],
-    [synthetic, manual, productId],
+        .map((profile) => ({ profile, source })),
+    [pool, productId, source],
   );
   const profilesForProduct = useMemo(
     () =>
@@ -561,8 +557,9 @@ export default function DatasetValidatorPage() {
 
   const version = editingDetail?.versions.find((v) => v.is_active) ?? null;
   const dataset = version?.datasets.find((d) => d.kind === kind) ?? null;
-  // The dataset carries its own Fabric profile; the profile-level link is the fallback.
-  const fabricId = dataset?.profile_id ?? editing?.profile.fabric_profile_id ?? null;
+  // Dataset rows are scoped by the synthetic/manual profile (its active version), not by
+  // an optional legacy Fabric profile.
+  const previewProfileId = editing?.profile.id ?? null;
   const pipelineSlug = editing?.profile.pipeline_slug ?? null;
   const isMulti = kind === "multi_turn";
   const refuse = behavior === "refuse_or_abstain";
@@ -656,9 +653,16 @@ export default function DatasetValidatorPage() {
     void loadAll();
   }
 
-  // The collected conversations, newest first, for the selected kind.
+  // The collected conversations, newest first, for the selected kind. A Core profile
+  // covers every pipeline on the Knowledge Product; a strategy profile only its linked one.
   useEffect(() => {
-    if (!editing || !pipelineSlug) {
+    if (!editing) {
+      setItems([]);
+      setTotal(0);
+      return;
+    }
+    const profileType = editing.profile.profile_type ?? "core";
+    if (profileType !== "core" && !editing.profile.pipeline_slug) {
       setItems([]);
       setTotal(0);
       return;
@@ -705,9 +709,9 @@ export default function DatasetValidatorPage() {
   useEffect(() => {
     setPreview(null);
     setPreviewError(null);
-    if (!editing || !dataset || !fabricId) return;
+    if (!editing || !dataset || !previewProfileId) return;
     let live = true;
-    previewProfileDataset(fabricId, dataset.id)
+    previewProfileDataset(previewProfileId, dataset.id)
       .then((p) => live && setPreview(p))
       .catch((err) => {
         if (live) setPreviewError(err instanceof Error ? err.message : "Could not load the rows");
@@ -715,7 +719,7 @@ export default function DatasetValidatorPage() {
     return () => {
       live = false;
     };
-  }, [editing, dataset?.id, fabricId, previewTick]);
+  }, [editing, dataset?.id, previewProfileId, previewTick]);
 
   // The transcript of the selected conversation, and the draft answer it seeds.
   useEffect(() => {
@@ -828,12 +832,16 @@ export default function DatasetValidatorPage() {
     const profile = editing.profile;
     const active = version;
     const isCoreProfile = (profile.profile_type ?? "core") === "core";
-    const showTraces = !isCoreProfile && Boolean(pipelineSlug);
+    const showTraces = isCoreProfile || Boolean(pipelineSlug);
     return (
       <div className="page">
         <PageHeader
           title="Dataset Validator"
-          description="Validate the active version of a dataset profile against the conversations its pipeline collected."
+          description={
+            isCoreProfile
+              ? "Validate the active version against conversations from every pipeline on this Knowledge Product."
+              : "Validate the active version against the conversations its linked pipeline collected."
+          }
           breadcrumbs={[{ label: "Overview", to: "/" }, { label: "Dataset Validator" }]}
           actions={
             <button
@@ -912,6 +920,7 @@ export default function DatasetValidatorPage() {
                   onClick={() => {
                     setKind(entry.kind);
                     setRowItem(null);
+                    setAddedIds(new Set());
                     closeTrace();
                   }}
                 >
@@ -930,11 +939,15 @@ export default function DatasetValidatorPage() {
                 <div className="panel-header">
                   <h3 className="panel-title">Pipeline traces</h3>
                   <span className="fabric-meta">
-                    {pipelineSlug ? `${total} collected` : "Not linked"}
+                    {isCoreProfile
+                      ? `${total} collected · all KP pipelines`
+                      : pipelineSlug
+                        ? `${total} collected`
+                        : "Not linked"}
                   </span>
                 </div>
 
-                {!pipelineSlug ? (
+                {!isCoreProfile && !pipelineSlug ? (
                   <div className="dv-empty">
                     <p className="muted" style={{ margin: 0 }}>
                       No pipeline is linked to this profile, so there are no conversations to
@@ -992,6 +1005,9 @@ export default function DatasetValidatorPage() {
                               <span className="fabric-meta">
                                 {item.turns} {item.turns === 1 ? "turn" : "turns"} ·{" "}
                                 {modeLabel(item.trace_modes)} · {formatRelativeTime(item.first_at)}
+                                {isCoreProfile && item.pipeline_slug
+                                  ? ` · ${pipelineLabel(item.pipeline_slug)}`
+                                  : ""}
                               </span>
                             </span>
                             <span className="dfb-item-q">{item.first_question}</span>
@@ -1002,7 +1018,8 @@ export default function DatasetValidatorPage() {
 
                     {items.length === 0 && !listLoading ? (
                       <p className="muted" style={{ padding: "0 0.75rem" }}>
-                        No {KIND_LABEL[kind].toLowerCase()} conversation from this pipeline yet.
+                        No {KIND_LABEL[kind].toLowerCase()} conversation from{" "}
+                        {isCoreProfile ? "this Knowledge Product's pipelines" : "this pipeline"} yet.
                       </p>
                     ) : null}
 
@@ -1035,11 +1052,7 @@ export default function DatasetValidatorPage() {
 
                 {!preview ? (
                   <p className="muted" style={{ padding: "0 0.9rem 0.9rem" }}>
-                    {previewError
-                      ? ""
-                      : fabricId
-                        ? "Loading the rows..."
-                        : "This dataset is not linked to a profile."}
+                    {previewError ? "" : "Loading the rows..."}
                   </p>
                 ) : preview.items.length === 0 ? (
                   <div className="dv-empty">
@@ -1156,7 +1169,8 @@ export default function DatasetValidatorPage() {
                     Add from a trace
                   </h3>
                   <span className="fabric-meta">
-                    {pipelineSlug} · {KIND_LABEL[kind]}
+                    {pipelineLabel(detail?.pipeline_slug ?? pipelineSlug) || "All pipelines"} ·{" "}
+                    {KIND_LABEL[kind]}
                   </span>
                 </div>
                 <button
@@ -1298,11 +1312,11 @@ export default function DatasetValidatorPage() {
           </div>
         )}
 
-        {rowItem && preview && dataset && fabricId && (
+        {rowItem && preview && dataset && previewProfileId && (
           <RowEditor
             item={rowItem}
             kind={kind}
-            profileId={fabricId}
+            profileId={previewProfileId}
             datasetId={dataset.id}
             onClose={() => setRowItem(null)}
             onSaved={(saved) => {

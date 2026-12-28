@@ -105,14 +105,22 @@ rows replay user turns only; assistant turns are targets in `metadata.expected_t
 | Bundled goldens | `golden/dataset.json` | Seed for local verification |
 
 **Profiles and versions.** `synthetic_dataset_profiles` (`source`, `profile_type`
-`core`/`strategy`, `knowledge_product_id`, `qdrant_collection`, `fabric_profile_id`,
-`pipeline_slug`, `pipeline_name`, `pipeline_strategy`) and `synthetic_dataset_versions`
-(`version_no`, `status`, `config`, `progress`, `is_active`, `row_count_single`,
-`row_count_multi`); `golden_datasets.version_id` links a dataset to its version. One version
-per profile is active, and both authoring pages work on it. A Knowledge Product has at most one
-Core profile per author/source (`uq_synthetic_profile_core`); strategy profiles are linked to a
-same-product pipeline and snapshot its strategy. Strategy profiles prefill from
-`synthesis_strategy` presets (`structured` currently falls back to `general`).
+`core`/`strategy`, `knowledge_product_id`, `qdrant_collection`, optional `fabric_profile_id`,
+`pipeline_slug`, `pipeline_name`, `pipeline_strategy`, `archived_at`) and
+`synthetic_dataset_versions` (`version_no`, `status`, `config`, `progress`, `is_active`,
+`row_count_single`, `row_count_multi`); `golden_datasets.version_id` links a dataset to its
+version. One version per profile is active, and both authoring pages work on it. A Knowledge
+Product has at most one Core profile per author/source (`uq_synthetic_profile_core`); strategy
+profiles are linked to a same-product pipeline and snapshot its strategy, and multiple strategy
+profiles may share one pipeline. Strategy profiles prefill from `synthesis_strategy` presets
+(`structured` currently falls back to `general`).
+
+**Profile consumers.** The Dataset Validator and Offline Evaluation filter by profile type and
+source: the Synthetic/Manual toggle shows that source's single Core profile plus all same-source
+strategy profiles linked to the selected pipeline. A Core profile has no pipeline link and covers
+every pipeline of its Knowledge Product; a strategy profile covers only its linked pipeline. Its
+preview/edit routes accept the synthetic/manual profile id through `golden_datasets.version_id`
+(legacy Fabric profile ids remain accepted when `dataset.profile_id` matches).
 
 Synthetic `Regenerate` is copy-on-write: it creates a new dataset named `<profile> v<n> · <kind>
 · regen <UTC stamp>`, moves the version link to it, and sets the previous dataset's `version_id`
@@ -139,8 +147,20 @@ retrieval settings (`retrieval_mode`, `retrieve_limit`, `rerank_enabled`, `reran
 `eval_core.coverage.preview_coverage` over row dicts and returns counts, predicted per-family
 status and warnings without blocking a run.
 
+**Paired profile selection and sampling.** The Offline Evaluation page knows the selected
+pipeline's Knowledge Product and shows only that KP's Core profile for the active source tab plus
+every same-source strategy profile linked to the selected pipeline. Single-turn and multi-turn
+datasets are distinct runs; changing profile/kind does not merge history. For a paired run the
+page clamps `Rows to test` to the smaller available dataset:
+`effectiveRows = min(requested, strategy rows, Core rows)`. It displays that count for both
+profiles (`2 × effectiveRows` total) and sends `sample_size = effectiveRows`, with the strategy
+dataset as `dataset_id` and the Core dataset as `paired_dataset_id`. The worker samples
+`min(dataset_count, sample_size)` from each dataset with the same seed, so a 5-row pair yields up
+to 5 strategy + 5 Core rows.
+
 The run route rejects `rag_strategy == "image_vision"` with 422 `STRATEGY_NOT_EVALUABLE`,
-resolves the pipeline's retrieval/embedding settings and session-memory namespace, and resolves
+requires a same-kind paired dataset when `paired_dataset_id` is sent, resolves the pipeline's
+retrieval/embedding settings and session-memory namespace, and resolves
 the judge and rerank roles through `eval_core.model_catalog.resolve_model` against LiteLLM
 `GET /v1/model/info` (cached 300 s): a requested alias the proxy does not serve is replaced by a
 live fallback (`og-hy4-flash` for judge, `nvidia-nemotron-3.5-rerank-8b` for rerank) and
@@ -164,10 +184,12 @@ synthetic trace is emitted (traces to Phoenix/Langfuse, a redacted trace copy an
 Grafana Cloud). Rows are independent and run through `ThreadPoolExecutor` at
 `config.row_concurrency or settings.eval_row_concurrency` (`4` by default; `1` = sequential).
 A paired run adds a second same-kind dataset's items, each with `benchmark_scope` `core` or
-`strategy`; the page can filter and compare the two profile scopes. `structured` is evaluable
-through the normal pipeline path; `image_vision` remains rejected. The Offline Evaluation page
-mirrors the route: `structured` pipelines are selectable and not frozen; only `image_vision` is
-blocked by the strategy gate (a missing Core/strategy profile shows the profile-required warning).
+`strategy`; `dataset_scopes` records each dataset id as `strategy` or `core` and the page shows
+each scope separately in metrics and question rows. It samples `sample_size` from each dataset, so
+the frontend sends the clamped per-profile count. `structured` is evaluable through the normal
+pipeline path; `image_vision` remains rejected. The Offline Evaluation page mirrors the route:
+`structured` pipelines are selectable and not frozen; only `image_vision` is blocked by the
+strategy gate (a missing Core/strategy profile shows the profile-required warning).
 Each row's asyncio event loop gets its own `AsyncOpenAI` judge client and closes it when the
 loop ends, so concurrent worker threads do not share one httpx pool across loops. The run
 completes with `aggregate_run_metrics`, or fails with the error text.
@@ -313,19 +335,35 @@ the client sends only a session id and the labels, never question text.
 `expected_sources`, `question_type`, `expected_behavior` (`answer_from_corpus` |
 `refuse_or_abstain`).
 
+**Profile and pipeline scope.** A Core profile covers all pipelines belonging to its Knowledge
+Product; `_profile_pipeline_slugs` loads `GET /api/pipelines` from the ingestion client, filters by
+`knowledge_product_id` (including the embedded `knowledge_product.id` fallback), and de-duplicates
+slugs. A strategy profile covers only its linked `pipeline_slug`; a missing link is
+`409 PROFILE_NOT_LINKED`. Ingestion failures are `503 INGESTION_SERVICE_UNAVAILABLE` or
+`502 INGESTION_SERVICE_ERROR`. The UI's Synthetic/Manual source tab filters both the Core profile
+and the strategy profiles; multiple strategy profiles may share one pipeline. Conversation list,
+conversation detail, and append resolve against this allowed-slug set; the list returns each
+session's `pipeline_slug` and Core transcripts resolve across all allowed pipelines.
+
 `build_item`: a single-turn row needs exactly one stored turn; multi-turn needs at least two
 and replays the first `k` user turns (`k = graded_turn or len(turns)`); `answer_from_corpus`
 needs a non-empty answer; `refuse_or_abstain` keeps no answer or sources. Metadata records
-`expected_behavior`, `source: "dataset_feedback"`, trace ids, `trace_mode`, `added_at`, and the
-question type. Skips: `conversation_not_found`, `already_added`, `wrong_kind`,
-`answer_required`, `invalid_row`. The dataset is created on first add, then rewritten to MinIO
-as one JSONL file.
+`expected_behavior`, `source: "dataset_feedback"`, trace ids, `trace_mode`, `added_at`,
+`source_pipeline_slug` when present, and the question type. Skips: `conversation_not_found`,
+`already_added`, `wrong_kind`, `answer_required`, `invalid_row`. The dataset is created on first
+add, then rewritten to MinIO as one JSONL file.
 
 After `build_item`, `append_rows` enriches each row from the graded turn's stored trace
 (`ChatRepository.get_trace_for_message`): `reference_contexts` gets the `content` of up to 20
 reranked passages, and each `expected_sources` entry gets `page` from the first traced chunk whose
 basename matches (`metadata.page_index + 1`). A missing or unreadable trace leaves the row as
 built.
+
+**Preview and edit scope.** `GET/PATCH /api/dataset-profiles/{profile_id}/datasets/{dataset_id}`
+accepts a legacy Fabric profile id when `golden_datasets.profile_id` matches; otherwise it looks
+up the synthetic/manual profile by path id and requires `dataset.version_id` to belong to one of
+its versions. Row edits rewrite the canonical JSONL object at the profile/version key. This works
+when `fabric_profile_id` is null.
 
 ## 14. Online chat metrics
 

@@ -19,6 +19,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -52,12 +54,31 @@ Context:
 Scenario: {scenario}
 Expected outcome: {expected_outcome}
 
-Write exactly {turns} user turns. Every turn is a question the context answers.
-Each turn builds on the previous one, the way a follow-up does.
-Write the factual answer to every turn, using only the context.
+Write exactly {turns} user turns. Every turn must ask about a substantive policy rule,
+condition, limit, eligibility, responsibility, or procedure stated in the context.
+Do NOT ask about document title, page numbers, page count, update date, version,
+subtitle, or header.
+Each question must be answerable from the context alone, and each answer must answer it
+using only facts stated in the context. Never write "not provided", "cannot determine",
+or say the context lacks the answer.
+Each turn after the first must explicitly refer to and depend on the previous turn.
 
 Reply with JSON only in this shape:
 {{"turns": [{{"question": "...", "answer": "..."}}]}}"""
+
+VERIFY_TURNS_PROMPT = """You audit a synthetic conversation against its source context.
+Context:
+{context}
+
+Conversation (JSON):
+{conversation}
+
+A conversation is supported only when every factual claim in every answer is stated or
+directly entailed by the context. Reject if an answer adds an obligation, condition,
+modality, attribution, or fact not in the context, misreads it, or says the context
+lacks the answer.
+
+Return JSON only: {{"supported": true|false, "reason": "<short reason>"}}"""
 
 
 class SynthesisError(RuntimeError):
@@ -172,7 +193,52 @@ def _int_of(value: Any) -> int:
         return 0
 
 
-def build_contexts(chunks: list[dict], *, chunks_per_context: int) -> list[ContextGroup]:
+def _is_substantive_text(text: str) -> bool:
+    """Skip title pages, page headers/footers and other low-information chunks."""
+    cleaned = text.strip()
+    if len(cleaned) < 100 or len(cleaned.split()) < 15:
+        return False
+    if re.match(r"(?i)^(?:yes|no)\b", cleaned) or cleaned.rstrip().endswith("?"):
+        return False
+    lines = [
+        line.strip()
+        for line in cleaned.splitlines()
+        if line.strip()
+        and not re.fullmatch(r"(?i)(page\s+\d+\s+of\s+\d+|updated\s*:?.*)", line.strip())
+    ]
+    candidate = " ".join(lines)
+    return len(candidate) >= 100 and len(candidate.split()) >= 15
+
+
+def order_context_groups(groups: list[ContextGroup], *, seed: str) -> list[ContextGroup]:
+    """Interleave a seeded file order so one dataset samples across the whole KP."""
+    if not groups:
+        return []
+    by_file: dict[str, list[ContextGroup]] = {}
+    for group in groups:
+        by_file.setdefault(group.file_key, []).append(group)
+    rng = random.Random(seed)
+    files = sorted(by_file)
+    rng.shuffle(files)
+    for file_groups in by_file.values():
+        rng.shuffle(file_groups)
+    ordered: list[ContextGroup] = []
+    depth = 0
+    while len(ordered) < len(groups):
+        for file_key in files:
+            file_groups = by_file[file_key]
+            if depth < len(file_groups):
+                ordered.append(file_groups[depth])
+        depth += 1
+    return ordered
+
+
+def build_contexts(
+    chunks: list[dict],
+    *,
+    chunks_per_context: int,
+    drop_low_information: bool = False,
+) -> list[ContextGroup]:
     """Cut each file's chunks into consecutive runs of `chunks_per_context`.
 
     A parent record holds the whole file and would drown the real chunks, so it is
@@ -185,6 +251,8 @@ def build_contexts(chunks: list[dict], *, chunks_per_context: int) -> list[Conte
             continue
         text = _text_of(chunk)
         if not text:
+            continue
+        if drop_low_information and not _is_substantive_text(text):
             continue
         file_key = str(chunk.get("file_key") or chunk.get("source_locator") or "unknown")
         raw_page = chunk.get("page_index")
@@ -303,6 +371,19 @@ def _json_block(reply: str) -> str:
     return text[start : end + 1] if start >= 0 and end > start else text
 
 
+_METADATA_QUESTION = re.compile(
+    r"(?i)\b(?:page\s+\d+|page\s+count|how many pages|pages?\s+(?:does|is|are)|"
+    r"title|updated|update date|last updated|header|subtitle|version)\b"
+)
+_EVASIVE_ANSWER = re.compile(
+    r"(?i)\b(?:cannot\s+(?:provide|determine|answer)|can't\s+(?:provide|determine|answer)|"
+    r"not\s+provided|not\s+stated|not\s+specified|not\s+mentioned|"
+    r"does\s+not\s+(?:provide|state|specify|mention|include|contain|give)|"
+    r"no\s+(?:information|details|mention)|only\s+(?:contains|gives|provides)|"
+    r"not\s+enough\s+information|not\s+in\s+the\s+(?:excerpt|context|passage))\b"
+)
+
+
 def _valid_turns(payload: Any, turns: int) -> str | None:
     """`None` when the reply is usable, else the reason it is not."""
     if not isinstance(payload, dict):
@@ -315,11 +396,40 @@ def _valid_turns(payload: Any, turns: int) -> str | None:
     for item in items:
         if not isinstance(item, dict):
             return "a turn is not an object"
-        if not str(item.get("question") or "").strip():
+        question = str(item.get("question") or "").strip()
+        answer = str(item.get("answer") or "").strip()
+        if not question:
             return "a turn has no question"
-        if not str(item.get("answer") or "").strip():
+        if not answer:
             return "a turn has no answer"
+        if _METADATA_QUESTION.search(question):
+            return "a turn asks about title, page layout, update date, or version instead of policy content"
+        if _EVASIVE_ANSWER.search(answer):
+            return "a turn says the context lacks the answer instead of answering from it"
     return None
+
+
+def _verify_turns(
+    model: LiteLlmModel,
+    *,
+    context: list[str],
+    qa: list[dict[str, str]],
+) -> tuple[bool, str]:
+    """Return whether every answer is directly supported by the context."""
+    if not qa:
+        return False, "empty conversation"
+    prompt = VERIFY_TURNS_PROMPT.format(
+        context="\n\n".join(context),
+        conversation=json.dumps(qa, ensure_ascii=False),
+    )
+    reply = model.generate(prompt)
+    try:
+        payload = json.loads(_json_block(reply))
+    except Exception as exc:  # noqa: BLE001 - malformed verifier reply is a rejection
+        return False, f"verification reply was not JSON ({exc})"
+    if not isinstance(payload, dict) or not isinstance(payload.get("supported"), bool):
+        return False, "verification reply had no boolean supported field"
+    return payload["supported"], str(payload.get("reason") or "")
 
 
 def _split_turns(
@@ -329,6 +439,7 @@ def _split_turns(
     expected_outcome: str,
     context: list[str],
     turns: int,
+    verify: Callable[[list[dict[str, str]]], tuple[bool, str]] | None = None,
 ) -> list[dict] | None:
     """Ask the model for `turns` dependent user turns and their answers.
 
@@ -351,13 +462,19 @@ def _split_turns(
         else:
             reason = _valid_turns(payload, turns)
             if reason is None:
-                return [
+                qa = [
                     {
                         "question": str(item["question"]).strip(),
                         "answer": str(item["answer"]).strip(),
                     }
                     for item in payload["turns"]
                 ]
+                if verify is None:
+                    return qa
+                supported, detail = verify(qa)
+                if supported:
+                    return qa
+                reason = f"the answers are not supported by the context: {detail}"
         if attempt == 0:
             prompt = f"{prompt}\n\nYour previous reply was invalid: {reason}. Reply with JSON only."
     return None
@@ -555,6 +672,9 @@ def synthesize_multi(
                 expected_outcome=getattr(golden, "expected_outcome", "") or "",
                 context=group.texts,
                 turns=turns,
+                verify=lambda candidate, context=group.texts: _verify_turns(
+                    model, context=context, qa=candidate
+                ),
             )
             if qa is None:
                 skipped += 1
@@ -595,9 +715,11 @@ REFUSAL_MULTI_PROMPT = """You write a test conversation for a retrieval-augmente
 Context excerpt:
 {context}
 
-Write exactly {turns} user turns. The earlier turns must be answerable from the context, and
-each needs a short factual answer. The final user turn must ask for information that is NOT
-provided by the context and must therefore be refused.
+Write exactly {turns} user turns. The earlier turns must ask about substantive policy
+rules, conditions, limits, or procedures in the context (not title, page count, update
+date, header, or version), and each needs a short factual answer from the context.
+The final user turn must ask for information that is NOT provided by the context and must
+therefore be refused.
 
 Reply with JSON only in this shape:
 {{"turns": [{{"question": "...", "answer": "..."}}]}}"""
@@ -750,6 +872,13 @@ def synthesize_refusal_rows(
             for attempt in range(2):
                 reply = model.generate(prompt)
                 qa, reason = _parse_refusal_turns(reply, turns)
+                if qa is not None and len(qa) > 1:
+                    supported, detail = _verify_turns(
+                        model, context=[context], qa=qa[:-1]
+                    )
+                    if not supported:
+                        qa = None
+                        reason = f"earlier answers are not supported by the context: {detail}"
                 if qa is not None:
                     break
                 if attempt == 0:

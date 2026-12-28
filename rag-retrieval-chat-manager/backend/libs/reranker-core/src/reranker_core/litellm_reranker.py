@@ -15,6 +15,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RERANKER_MODEL = "nvidia-rerank"
 
+# Probe result on the live collab/Nemotron-3.5-Rerank-1B-BF16 endpoint:
+# 256 documents returned 200; 257 returned 503 "GPU queue is full".
+_MAX_RERANK_DOCUMENTS = 256
+
 
 def is_vl_rerank_model(model_name: str) -> bool:
     lowered = model_name.lower()
@@ -64,12 +68,11 @@ def build_rerank_documents(
     for chunk in chunks:
         if is_image_chunk(chunk):
             caption = passage_text_for_chunk(chunk)
-            if vl:
-                passage: dict[str, str] = {"text": caption}
-                data_uri = image_data_uri(chunk)
-                if data_uri:
-                    passage["image"] = data_uri
-                documents.append(passage)
+            data_uri = image_data_uri(chunk) if vl else None
+            if data_uri:
+                # Page images stay in MinIO until generation; sending full-page
+                # bytes here made the rerank request tens of megabytes and stalled it.
+                documents.append({"text": caption, "image": data_uri})
             else:
                 documents.append(caption)
         elif vl:
@@ -112,32 +115,37 @@ class LiteLLMReranker:
         if not chunks:
             return []
 
-        documents = build_rerank_documents(chunks, vl=self._vl)
+        scored: list[tuple[RetrievedChunk, float]] = []
+        batches = [
+            chunks[start : start + _MAX_RERANK_DOCUMENTS]
+            for start in range(0, len(chunks), _MAX_RERANK_DOCUMENTS)
+        ]
+        for batch in batches:
+            documents = build_rerank_documents(batch, vl=self._vl)
+            response = self._client.post(
+                path="/v1/rerank",
+                body=build_rerank_request_body(
+                    model_name=self.model_name,
+                    query=query,
+                    documents=documents,
+                    # A batch may be shorter than top_k. The proxy returns every
+                    # document in that case; asking for more than the batch may
+                    # be rejected by the upstream.
+                    top_k=min(top_k, len(batch)),
+                ),
+                cast_to=object,
+            )
+            scores = self._parse_scores(response, len(batch))
+            scored.extend(zip(batch, scores, strict=True))
 
-        response = self._client.post(
-            path="/v1/rerank",
-            body=build_rerank_request_body(
-                model_name=self.model_name,
-                query=query,
-                documents=documents,
-                top_k=top_k,
-            ),
-            cast_to=object,
-        )
-
-        scores = self._parse_scores(response, len(chunks))
-
-        ranked = sorted(
-            zip(chunks, scores, strict=True),
-            key=lambda pair: pair[1],
-            reverse=True,
-        )[:top_k]
+        ranked = sorted(scored, key=lambda pair: pair[1], reverse=True)[:top_k]
 
         logger.info(
-            "rerank_completed model=%s vl=%s chunks=%d top_k=%d",
+            "rerank_completed model=%s vl=%s chunks=%d batches=%d top_k=%d",
             self.model_name,
             self._vl,
             len(chunks),
+            len(batches),
             top_k,
         )
         results: list[RerankedChunk] = []

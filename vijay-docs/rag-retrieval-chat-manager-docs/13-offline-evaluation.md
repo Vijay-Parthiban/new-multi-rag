@@ -13,19 +13,31 @@ sampled count from each profile, records aggregate and per-question scores split
 `core` and `strategy` scopes with a RAG-triad stage diagnosis.
 
 Datasets are authored elsewhere: the Synthetic and Uploaded Datasets pages own profiles and
-versions. After selecting a pipeline configuration, the page shows the related Knowledge Product's
-**Core profile(s)** with their active version and dataset summary. The **Profiles linked to
-<pipeline>** section has a `Synthetic profiles` / `Manual profiles` source filter and lists only
-strategy profiles with that source whose `pipeline_slug` matches the selected pipeline. The
-operator selects one Core profile and one linked strategy profile; both must have the chosen
-dataset kind. A single **Run evaluation** click creates one run configured with
-`paired_dataset_id` (the Core dataset) on the strategy dataset. **Rows to test** applies to each
-profile, so a 7-row setting evaluates 7 Core rows plus 7 strategy rows in one run (14 items total).
-The page uses the newest dataset of the chosen kind in the active version for both profiles.
+versions. After selecting a pipeline configuration, the page knows that pipeline's Knowledge
+Product and shows that Knowledge Product's **Core profile** for the selected source tab plus every
+**strategy profile** of that source whose `pipeline_slug` matches the selected pipeline. Multiple
+strategy profiles may be linked to the same pipeline and all appear. The `Synthetic profiles` /
+`Manual profiles` toggle at the top of the Dataset profile section filters **both** the Core profile
+card and the strategy-profile cards: Synthetic shows Synthetic Core + Synthetic strategy profiles,
+Manual shows Manual Core + Manual strategy profiles. Profiles from another Knowledge Product never
+appear.
+
+The operator selects one Core profile and one linked strategy profile; both must have the chosen
+dataset kind (single-turn or multi-turn). A single **Run evaluation** click creates one run
+configured with `paired_dataset_id` (the Core dataset) on the strategy dataset. **Rows to test**
+is the requested per-profile count: the page clamps it to the smaller available dataset,
+`effectiveRows = min(Rows to test, strategy rows available, Core rows available)`, displays
+`effectiveRows` Core + `effectiveRows` strategy (`2 × effectiveRows` total), and sends that clamped
+value as `sample_size`; the worker samples it from each paired dataset. Changing dataset
+kind or profile does not rewrite completed runs: single-turn and multi-turn runs stay separate runs
+with their own `primary_dataset_name` / `paired_dataset_name`, rows and metrics. The page uses the
+newest dataset of the chosen kind in the active version for both profiles.
 
 `AppLayout.tsx` mounts `GoldenEvaluationsPage` for `path === "/golden-evaluations"` and
 `EvalRunDetailPage` for `/golden-evaluations/runs/<id>`; the detail match is tested before the exact
-match so both do not switch on. Requests go to `RAG_API_URL` (port `8001`).
+match so both do not switch on. Requests go to `RAG_API_URL` (port `8001`). The header `Archived`
+link opens `/archived/offline-evaluation`, where synthetic/manual profiles archived with a deleted
+Knowledge Product can be inspected and permanently deleted.
 
 ## 2. UI layout and sections
 
@@ -34,15 +46,16 @@ match so both do not switch on. Requests go to `RAG_API_URL` (port `8001`).
 | Offline Evaluation                                                                             |
 | "Pick a pipeline configuration, run a random sample of the evaluation set, read the scores"     |
 +-----------------------------------------------------+------------------------------------------+
-| Dataset profiles (filtered to the pipeline)         | Run                                       |
-|  Core profile cards (one selected)                  | Pipeline configuration                    |
+| Dataset profiles (filtered to the pipeline + source)| Run                                       |
+|  Synthetic / Manual source toggle                   | Pipeline configuration                    |
+|  Core profile card for the active source (selected) |                                           |
 |  Strategy profile cards (source filter + pipeline)  |  name · strategy · product                 |
 |  Paired run summary (Core + Strategy)               |  strategy, chat model, sampling            |
 |  (*) Only Single turn  n Core + n strategy rows     |  prompt template, guardrails              |
 |  ( ) Only Multi-Turn   not uploaded for both        |  product, modality                         |
 |  Coverage for Core and Strategy profiles            |  Memory: enabled · 86400 s TTL             |
 |                                                     |  chunking, retrieval, the three stores     |
-|                                                     |  Rows to test [ 3 ] (each profile)         |
+|                                                     |  Rows to test [ 3 ] (clamped per profile)  |
 |                                                     |  Evaluation tier [ Standard — core metrics ] |
 |                                                     |  Parallel rows [ 4 ]                       |
 |                                                     |  LLM-as-a-judge [ Service default ]        |
@@ -71,9 +84,10 @@ a problem. The detail page polls every 5 s while the
 run is live; the list page polls every 2.5 s. Both stop on `completed` or `failed`. The Runs panel
 is scoped to the selected pipeline configuration, not to the selected dataset: it lists every run
 created with that `pipeline_slug` across its single-turn, multi-turn, Core and strategy datasets,
-with a Dataset column showing the primary and paired names. Changing dataset/profile/kind does not
-change the run list; changing pipeline does. Run rows carry `benchmark_scope: "core"` or
-`"strategy"`.
+with a Dataset column showing the primary and paired names. Single-turn and multi-turn runs are
+separate rows/runs with their own dataset names; they are never merged. Changing
+dataset/profile/kind does not change the run list; changing pipeline does. Run rows carry
+`benchmark_scope: "core"` or `"strategy"`.
 
 Two gates freeze the run button, each with an `alert alert-warn` that states the reason:
 
@@ -111,10 +125,13 @@ not apply guardrails; guardrail behavior lives in Guard Evaluation.
 | `GET` | `/evaluate/datasets/{dataset_id}/runs` | Runs of one dataset (including paired Core datasets; API callers) |
 | `GET` | `/evaluate/datasets/{dataset_id}/coverage` | What the dataset's rows can score, before a run |
 | `GET` | `/evaluate/runs/{run_id}/compare?against={baseline_id}` | Paired per-metric comparison with the baseline run on the same dataset |
+| `GET` | `/evaluate/leaderboard?kind={single_turn|multi_turn}&pipeline_slugs={slug}&...` | Runs for one dataset kind across a Knowledge Product's RAG pipelines |
+| `GET` | `/evaluate/leaderboard/compare?run_id={id}&against={baseline_id}` | Cross-pipeline comparison: aggregate metrics plus paired stats on shared dataset rows |
 
-`POST /evaluate/runs` body: `{dataset_id, config}`. The page sends `pipeline_slug`, `sample_size`,
-optional `seed`, `evaluation_tier` (`standard`, `fast`, or `deep`), `row_concurrency`,
-`deep_judge_metrics`, `judge_model`, and only the optional explicit overrides the operator chose
+`POST /evaluate/runs` body: `{dataset_id, config}`. The page sends `pipeline_slug`, `sample_size`
+(the clamped `effectiveRows` per profile), optional `seed`, `evaluation_tier` (`standard`, `fast`,
+or `deep`), `row_concurrency`, `deep_judge_metrics`, `judge_model`, `paired_dataset_id` (Core
+dataset) on the strategy dataset, and only the optional explicit overrides the operator chose
 (`retrieve_limit`, `top_k`, `rerank_enabled`, `prompt_template_id`). The route resolves strategy,
 stores, retrieval settings, models, session memory and active prompt from the pipeline slug
 server-side. A blank seed draws a fresh random sample; a fixed seed reproduces the same rows for
@@ -141,7 +158,7 @@ sensitivity) on top of standard.
    proxy does not serve for that role is replaced by the live fallback, and the replaced name is
    stored on the run (`judge_model_replaced`, `rerank_model_replaced`). The judge, `ragas_enabled`
    and reranker that actually ran are pinned into the stored config, so a run can be read after the
-   deployment changes. Defaults: judge/chat `og-hy4-flash`, reranker
+   deployment changes. Defaults: judge/chat `og-muse-ember-1.1`, reranker
    `nvidia-nemotron-3.5-rerank-8b`, retrieval embeddings `nvidia-embed-nemo3.5-1B-multimodal`.
    RAGAS judge embeddings (`answer_relevancy`, `semantic_similarity`, `answer_correctness`) use
    `RAGAS_EMBEDDING_MODEL`, default `collab-embeddinggemma-2`.
@@ -386,6 +403,21 @@ baseline mean delta, a paired bootstrap 95% CI and a two-sided sign-flip p-value
 invents a delta. The page shows the paired line beside the unpaired aggregate delta when a baseline
 is chosen, and the optional sample seed makes the sampled row set reproducible for that comparison.
 
+### 5.7 Knowledge Product leaderboard
+
+`/leaderboard` is the separate **RAG Performance Leaderboard** page. Pick a Knowledge Product, then
+choose single-turn or multi-turn runs. The page fetches every run for that product's linked
+pipelines and dataset kind through `GET /evaluate/leaderboard` and sorts best-to-worst by default.
+Each row shows the pipeline, strategy, dataset, overall/stage quality scores, total latency, status
+and creation time; selecting two runs loads `GET /evaluate/leaderboard/compare`.
+
+Quality scores are client-computed from the stored aggregates: each stage averages its scored
+headline quality metrics, excluding latency, token counts and signed MRR gain; overall averages the
+available stage scores. The comparison panel shows aggregate deltas for Overall, Core profile and
+Strategy profile scopes, and paired bootstrap statistics over dataset row IDs shared by both runs
+(useful when two strategy pipelines share the same Core profile dataset). Unlike the same-dataset
+compare endpoint, cross-pipeline comparison allows different strategy datasets of the same kind.
+
 ## 6. Data and configuration touched
 
 | Item | Read | Written |
@@ -446,10 +478,13 @@ version, commit and rendered `system_prompt` into the stored config.
 - A blank **Sample seed** draws a new random row sample on every run; setting the same seed
   reproduces the sample for paired baseline comparisons.
 - The page's **Rows to test** starts at **3** for every profile (the value is not stored on the
-  dataset); a dataset smaller than the requested count is scored whole. For paired runs the value
-  applies once to the strategy profile and once to the Core profile.
+  dataset); a dataset smaller than the requested count is scored whole. For paired runs the page
+  computes `effectiveRows = min(Rows to test, strategy rows, Core rows)`, displays that count for
+  each profile (`effectiveRows` Core + `effectiveRows` strategy = `2 × effectiveRows` total), and
+  sends `sample_size = effectiveRows`; the worker samples that count from each dataset.
 - Both a Core profile and a pipeline-linked strategy profile with an active dataset of the chosen
   kind are required to start a paired run; the page disables the button and names the missing side
-  otherwise.
+  otherwise. The source toggle filters both sides, and each run belongs to either single-turn or
+  multi-turn; runs from the two kinds remain separate in the pipeline-scoped Runs table.
 - Synthetic rows do not emit `question_type` or `category` metadata, so the per-category aggregate
   is empty unless `additional_metadata` supplies one.

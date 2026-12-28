@@ -46,6 +46,7 @@ export interface GuardrailsEvalRunResponse {
     guards?: string[];
     settings?: Record<string, unknown>;
     config_id?: string;
+    sample_size?: number | null;
   };
   aggregate_metrics: {
     items_total?: number;
@@ -124,11 +125,14 @@ export async function uploadGuardrailsGoldenDataset(
   });
 }
 
-export async function listGuardrailsGoldenDatasets(): Promise<{
+export async function listGuardrailsGoldenDatasets(opts?: {
+  versionedOnly?: boolean;
+}): Promise<{
   count: number;
   items: GuardrailsGoldenDatasetSummary[];
 }> {
-  return grEvalFetch("/guardrails-evaluate/datasets");
+  const qs = opts?.versionedOnly ? "?versioned_only=true" : "";
+  return grEvalFetch(`/guardrails-evaluate/datasets${qs}`);
 }
 
 export async function deleteGuardrailsGoldenDataset(datasetId: string): Promise<void> {
@@ -140,6 +144,7 @@ export async function createGuardrailsEvalRun(
   guardrailsConfigId: string,
   mode: "service" | "pipeline" = "service",
   pipelineSlug?: string | null,
+  sampleSize?: number | null,
 ): Promise<{ run_id: string; status: string }> {
   return grEvalFetch("/guardrails-evaluate/runs", {
     method: "POST",
@@ -148,7 +153,8 @@ export async function createGuardrailsEvalRun(
       dataset_id: datasetId,
       guardrails_config_id: guardrailsConfigId,
       mode,
-      pipeline_slug: mode === "pipeline" ? pipelineSlug ?? null : null,
+      pipeline_slug: pipelineSlug ?? null,
+      ...(sampleSize != null ? { sample_size: sampleSize } : {}),
     }),
   });
 }
@@ -159,11 +165,13 @@ export async function getGuardrailsEvalRun(runId: string): Promise<GuardrailsEva
 
 export async function listGuardrailsDatasetRuns(
   datasetId: string,
-  opts?: { skip?: number; limit?: number },
+  opts?: { skip?: number; limit?: number; pipelineSlug?: string; configId?: string },
 ): Promise<{ count: number; items: GuardrailsEvalRunResponse[] }> {
   const params = new URLSearchParams();
   if (opts?.skip != null) params.set("skip", String(opts.skip));
   if (opts?.limit != null) params.set("limit", String(opts.limit));
+  if (opts?.pipelineSlug) params.set("pipeline_slug", opts.pipelineSlug);
+  if (opts?.configId) params.set("config_id", opts.configId);
   const qs = params.toString();
   return grEvalFetch(`/guardrails-evaluate/datasets/${datasetId}/runs${qs ? `?${qs}` : ""}`);
 }

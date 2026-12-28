@@ -128,6 +128,7 @@ def run_guardrails_phase(
     query: str | None = None,
     answer: str | None = None,
     chunks: list[str] | None = None,
+    images: list[str] | None = None,
 ) -> dict[str, Any]:
     """Validate one phase against guardrails-service and return its whole answer.
 
@@ -166,6 +167,8 @@ def run_guardrails_phase(
         payload["answer"] = answer
     if chunks:
         payload["chunks"] = chunks
+    if images:
+        payload["images"] = images
 
     def _fail(**extra: Any) -> dict[str, Any]:
         return {

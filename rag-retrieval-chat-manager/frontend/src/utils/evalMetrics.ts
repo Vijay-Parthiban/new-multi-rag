@@ -721,6 +721,58 @@ export function allMetrics(
     });
 }
 
+export interface RunQualityScores {
+  retrieval: number | null;
+  reranker: number | null;
+  generation: number | null;
+  overall: number | null;
+}
+
+const SIGNED_QUALITY_KEYS: Record<string, true> = { mrr_delta: true };
+
+function headlineQualityScore(stage: EvalStage, block: MetricBag | null | undefined): number | null {
+  const values = headlineMetrics(stage, block)
+    .filter(
+      ({ def, value }) =>
+        def.kind === "quality" &&
+        !SIGNED_QUALITY_KEYS[def.key] &&
+        typeof value === "number" &&
+        value >= 0 &&
+        value <= 1,
+    )
+    .map(({ value }) => value as number);
+  if (!values.length) return null;
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+/**
+ * Mean quality score for a run: each stage averages its scored headline quality
+ * metrics (latency, tokens and signed gains excluded), then overall averages the
+ * available stages.
+ */
+export function runQualityScores(
+  aggregate: { retrieval?: unknown; reranker?: unknown; generation?: unknown } | null | undefined,
+): RunQualityScores {
+  const retrieval = headlineQualityScore("retrieval", aggregate?.retrieval as MetricBag | undefined);
+  const reranker = headlineQualityScore("reranker", aggregate?.reranker as MetricBag | undefined);
+  const generation = headlineQualityScore("generation", aggregate?.generation as MetricBag | undefined);
+  const stages = [retrieval, reranker, generation].filter((value): value is number => value !== null);
+  return {
+    retrieval,
+    reranker,
+    generation,
+    overall: stages.length ? stages.reduce((sum, value) => sum + value, 0) / stages.length : null,
+  };
+}
+
+export function runTotalLatencyMs(
+  aggregate: { generation?: unknown } | null | undefined,
+): number | null {
+  const generation = aggregate?.generation as MetricBag | undefined;
+  const value = generation?.mean_total_ms ?? generation?.total_ms;
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 export function metricCoverageLabel(covered: number | undefined, total: number | undefined): string {
   if (covered === undefined) return "";
   return `${covered}/${total ?? "?"} rows`;

@@ -21,7 +21,9 @@ Datasets page; approved trace rows belong to the Dataset Validator.
 
 `AppLayout.tsx` mounts the page for `path === "/synthetic-datasets"` (`isSyntheticDatasets`).
 Requests go to `RAG_API_URL` (port `8001`); the Knowledge Product and chat-model lists come from the
-ingestion API on `8007`.
+ingestion API on `8007`. The header `Archived` link opens `/archived/synthetic-datasets`, showing
+synthetic profiles archived when their Knowledge Product was deleted, with version/row inspection
+and permanent delete.
 
 ## 2. UI layout and sections
 
@@ -180,7 +182,7 @@ marks only that kind failed; the other keeps its rows.
 
 | Item | Read | Written |
 |---|---|---|
-| Synthetic profile rows (+ Fabric profile link) | yes | create, update, delete |
+| Synthetic profile rows (+ optional Fabric profile link) | yes | create, update, delete |
 | `synthetic_dataset_versions` (config, progress, status, active flag) | yes | create, activate, delete |
 | `golden_datasets` / `golden_dataset_items` | yes | create, clear and repopulate, delete |
 | Knowledge Product Qdrant text chunks | yes | no |
@@ -194,6 +196,10 @@ marks only that kind failed; the other keeps its rows.
   list and the worker resolves and stores the strategy from the ingestion service when needed.
 - A Core profile has no pipeline link. Strategy profiles can share a pipeline; only the Core profile
   has a per-Knowledge-Product uniqueness constraint.
+- The Dataset Validator reads a profile's active version through the profile/version scope (the
+  optional Fabric link is not required) and uses all Knowledge Product pipelines for a Core profile;
+  Offline Evaluation shows the selected pipeline's Knowledge Product Core profile for the active
+  source plus all same-source strategy profiles linked to that pipeline.
 - The Synthesizer reads chunks, not documents, so a Knowledge Product with no ingested text chunks
   fails with `No text chunks in this Knowledge Product's Qdrant collection.`
 - The four RAG-safe evolutions are the default because the other three produce rows with no source

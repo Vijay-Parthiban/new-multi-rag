@@ -127,6 +127,57 @@ def test_upload_writes_the_file_and_imports_the_rows(client):
     assert eval_repo.add_dataset_item.call_count == 1
 
 
+def test_multi_turn_upload_stores_user_turns_only(client):
+    profile_id = uuid4()
+    dataset_id = uuid4()
+    profile = MagicMock(id=profile_id, name="Resume profile", knowledge_product_id=None)
+    dataset = MagicMock(id=dataset_id, created_at=None)
+    profile_repo = MagicMock()
+    profile_repo.get.return_value = profile
+    eval_repo = MagicMock()
+    eval_repo.create_dataset.return_value = dataset
+    put = AsyncMock(return_value="s3://dataset-fabric/datasets/x/multi_turn/d.json")
+    body = json.dumps(
+        {
+            "name": "multi",
+            "items": [
+                {
+                    "turns": [
+                        {"role": "user", "content": "What is X?"},
+                        {"role": "assistant", "content": "X is Y."},
+                        {"role": "user", "content": "And Z?"},
+                        {"role": "assistant", "content": "Z is W."},
+                    ],
+                    "ground_truth_answer": "Z is W.",
+                }
+            ],
+        }
+    ).encode()
+
+    with (
+        patch("rag_api.routes.dataset_profiles._session_factory", return_value=_FakeSession),
+        patch(
+            "rag_db.repositories.dataset_profile_repository.DatasetProfileRepository",
+            return_value=profile_repo,
+        ),
+        patch(
+            "rag_db.repositories.evaluation_repository.EvaluationRepository",
+            return_value=eval_repo,
+        ),
+        patch("rag_api.routes.dataset_profiles.resolve_bucket", MagicMock(return_value="dataset-fabric")),
+        patch("rag_api.routes.dataset_profiles.put_dataset", put),
+    ):
+        response = _post(client, body, "d.json", "multi_turn", profile_id)
+
+    assert response.status_code == 201, response.text
+    kwargs = eval_repo.add_dataset_item.call_args.kwargs
+    assert kwargs["turns"] == [
+        {"role": "user", "content": "What is X?"},
+        {"role": "user", "content": "And Z?"},
+    ]
+    assert kwargs["metadata"]["expected_turns"] == [{"content": "X is Y."}, {"content": "Z is W."}]
+
+
 def test_xlsx_upload_imports_its_rows(client):
     import pandas as pd
 
@@ -332,6 +383,63 @@ def test_preview_gives_every_row_its_id(client):
 
     assert response.status_code == 200
     assert response.json()["items"][0]["id"] == str(row.id)
+
+
+def test_preview_and_edit_accept_a_synthetic_profile_scope(client):
+    from types import SimpleNamespace
+
+    profile_id, version_id, dataset_id = uuid4(), uuid4(), uuid4()
+    dataset = SimpleNamespace(
+        id=dataset_id,
+        profile_id=None,
+        version_id=version_id,
+        original_filename="d.jsonl",
+        kind="single_turn",
+        row_count=1,
+        storage_bucket="dataset-fabric",
+        storage_key="k",
+    )
+    row = _row()
+    row.dataset_id = dataset_id
+    profile = SimpleNamespace(id=profile_id, knowledge_product_id="kp-1")
+    version = SimpleNamespace(id=version_id, version_no=2)
+    eval_repo = MagicMock()
+    eval_repo.get_dataset.return_value = dataset
+    eval_repo.get_dataset_item.return_value = row
+    eval_repo.list_dataset_items.return_value = [row]
+    synth_repo = MagicMock()
+    synth_repo.get_profile.return_value = profile
+    synth_repo.list_versions.return_value = [version]
+    snapshot = AsyncMock()
+
+    with (
+        patch("rag_api.routes.dataset_profiles._session_factory", return_value=_FakeSession),
+        patch(
+            "rag_db.repositories.evaluation_repository.EvaluationRepository",
+            return_value=eval_repo,
+        ),
+        patch(
+            "rag_db.repositories.synthetic_dataset_repository.SyntheticDatasetRepository",
+            return_value=synth_repo,
+        ),
+        patch("rag_api.routes.dataset_profiles.store_snapshot", snapshot),
+    ):
+        preview = client.get(f"/api/dataset-profiles/{profile_id}/datasets/{dataset_id}")
+        edited = client.patch(
+            f"/api/dataset-profiles/{profile_id}/datasets/{dataset_id}/items/{row.id}",
+            json={"question": "edited?"},
+        )
+
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["items"][0]["id"] == str(row.id)
+    assert edited.status_code == 200, edited.text
+    assert row.question == "edited?"
+    assert snapshot.await_args.kwargs == {
+        "profile_id": profile_id,
+        "kind": "single_turn",
+        "kp_id": "kp-1",
+        "version_no": 2,
+    }
 
 
 def test_edit_rewrites_the_row_and_the_snapshot(client):

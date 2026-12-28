@@ -11,6 +11,8 @@ from rag_db.models.guard_library import GuardLibrary, GuardLibraryVersion
 from rag_db.models.guardrails import (
     GuardrailsConfig,
     GuardrailsTrace,
+    GuardrailsDatasetProfile,
+    GuardrailsDatasetVersion,
     GuardrailsGoldenDataset,
     GuardrailsGoldenDatasetItem,
     GuardrailsEvalRun,
@@ -37,6 +39,8 @@ __all__ = [
     "GuardLibraryVersion",
     "GuardrailsConfig",
     "GuardrailsTrace",
+    "GuardrailsDatasetProfile",
+    "GuardrailsDatasetVersion",
     "GuardrailsGoldenDataset",
     "GuardrailsGoldenDatasetItem",
     "GuardrailsEvalRun",

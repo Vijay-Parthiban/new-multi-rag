@@ -306,6 +306,7 @@ def create_config(
 def list_configs(
     active_only: bool = False,
     knowledge_product_id: str | None = Query(None),
+    library_only: bool = Query(False),
     settings: Settings = Depends(get_settings),
 ) -> ConfigListResponse:
     session_factory = get_session_factory(settings)
@@ -325,6 +326,10 @@ def list_configs(
                     if active
                     else []
                 )
+            elif library_only:
+                # Guard Evaluation reads only the active library snapshot, never the old global
+                # fallback rows that Guard Config keeps for importing.
+                configs = []
             else:
                 configs = [
                     c
@@ -332,7 +337,7 @@ def list_configs(
                     if c.knowledge_product_id is None
                 ]
         else:
-            configs = repo.list_configs(active_only=active_only)
+            configs = [] if library_only else repo.list_configs(active_only=active_only)
         items = [_config_to_response(c) for c in configs]
     return ConfigListResponse(count=len(items), items=items)
 

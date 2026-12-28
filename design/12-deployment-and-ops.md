@@ -96,9 +96,9 @@ A plain `uv sync` installs the root project only and leaves every workspace memb
 | Project | Host command | Container | Head today |
 |---|---|---|---|
 | Ingestion | `uv run ingestion-db-migrate` | `migrate` service | `021_structured_strategy` |
-| Retrieval | `uv run rag-db-migrate` | `migrate` service | `020_guard_libraries` |
+| Retrieval | `uv run rag-db-migrate` | `migrate` service | `022_guardrails_dataset_versions` |
 
-Both wrappers run `alembic upgrade head`. Retrieval needs `016` for `guardrails_eval_runs.mode` and `pipeline_slug`, `017` for `golden_dataset_items.reference_contexts`, `018` for prompt libraries, `019` for Core/strategy dataset profiles and `020` for guard libraries. Ingestion `020`/`021` add the `adaptive`/`structured` strategy enums. Do not run a host migration and then start a stale container: the image does not contain the new revision and the stack refuses to start. A migration written after the last build needs `--build` for every service sharing the Dockerfile.
+Both wrappers run `alembic upgrade head`. Retrieval needs `016` for `guardrails_eval_runs.mode` and `pipeline_slug`, `017` for `golden_dataset_items.reference_contexts`, `018` for prompt libraries, `019` for Core/strategy dataset profiles, `020` for guard libraries, `021` for archive timestamps and `022` for guardrails dataset profiles/versions and upload columns. Ingestion `020`/`021` add the `adaptive`/`structured` strategy enums. Do not run a host migration and then start a stale container: the image does not contain the new revision and the stack refuses to start. A migration written after the last build needs `--build` for every service sharing the Dockerfile.
 
 ## 9. Settings matrix
 
@@ -283,7 +283,7 @@ The retrieval container probe `scripts/check_deps.py` reads the resolved `Settin
 - [ ] Ports match the table: 8007, 8001, 5173, 5174, 8000, 18000, 4000, 5432, 6379, 6333, 9000/9001, 9200/9600, 4317/4318.
 - [ ] `scripts/dev.sh` exposes `deps`, `deps-stop`, `status`, `ingestion-api`, `ingestion-worker`, `ingestion-web`, `scraper-api`, `scraper-worker`, `retrieval-api`, `retrieval-worker`, `retrieval-web`, `guardrails-service`.
 - [ ] Both `.env` files are read before `.env.local`; every default in §9 matches the two `Settings` classes.
-- [ ] Migration heads are `021_structured_strategy` and `020_guard_libraries`.
+- [ ] Migration heads are `021_structured_strategy` and `022_guardrails_dataset_versions`.
 - [ ] Source buckets are `source-<name>-<id8>`; dataset files go only to `dataset-fabric`.
 - [ ] Both RQ workers use `rq.worker.SimpleWorker` on Windows, drain stdout to a file, and only one `eval` worker runs; `eval_row_concurrency` defaults to 4.
 - [ ] Both retrieval processes initialize traces, metrics and logs; the collector has `traces`, `traces/grafana` (redacted), `traces/feedback`, `metrics` and `logs` pipelines; Phoenix, Langfuse and Grafana Cloud receive their signals with `test`/`prod` trace modes preserved.

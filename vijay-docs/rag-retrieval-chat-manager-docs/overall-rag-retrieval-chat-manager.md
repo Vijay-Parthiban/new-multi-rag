@@ -23,7 +23,7 @@ Repository layout:
 |---|---|---|---|
 | rag-api | `rag_api.main:run` → uvicorn | `8001` | The API this frontend calls for chat, eval, prompts, guardrails, datasets |
 | eval-worker | `rq worker eval` (`eval_worker.main:run`) | none | Queue `eval`: chat metrics, RAG eval runs, guardrail runs, synthesis |
-| migrate | `rag-db-migrate` | none | Alembic to head before api/worker start; head is `020` |
+| migrate | `rag-db-migrate` | none | Alembic to head before api/worker start; head is `022` |
 | frontend (dev) | `vite` | `5174` | No dev proxy; the browser calls `8001` and `8007` directly, so those APIs must send CORS headers |
 | rag-ingestion-manager | external | `8007` | Knowledge Products, pipelines, sources, uploads |
 | guardrails-service | `server.py` | `18000` → container `8000` | NeMo Guardrails engine + Guardrails AI validators |
@@ -71,9 +71,10 @@ Sidebar order (`components/AppLayout.tsx`, `NAV`):
 | 8 | Uploaded Datasets | `/uploaded-datasets` | [11 — Uploaded Datasets](./11-uploaded-datasets.md) |
 | 9 | Synthetic Datasets | `/synthetic-datasets` | [12 — Synthetic Datasets](./12-synthetic-datasets.md) |
 | 10 | Offline Evaluation | `/golden-evaluations` | [13 — Offline Evaluation](./13-offline-evaluation.md) |
-| 11 | Guard Config | `/guardrails/config` | [14 — Guard Config](./14-guard-config.md) |
-| 12 | Guard Traces | `/guardrails/traces` | [15 — Guard Traces](./15-guard-traces.md) |
-| 13 | Guard Evaluation | `/guardrails/evaluation` | [16 — Guard Evaluation](./16-guard-evaluation.md) |
+| 11 | Guardrails Dataset | `/guardrails/dataset` | [17 — Guardrails Dataset](./17-guardrails-dataset.md) |
+| 12 | Guard Config | `/guardrails/config` | [14 — Guard Config](./14-guard-config.md) |
+| 13 | Guard Traces | `/guardrails/traces` | [15 — Guard Traces](./15-guard-traces.md) |
+| 14 | Guard Evaluation | `/guardrails/evaluation` | [16 — Guard Evaluation](./16-guard-evaluation.md) |
 
 Routes without a sidebar entry:
 
@@ -127,7 +128,7 @@ legacy scrape collection; the assistant routes are the only path that reads Know
 | Dataset profiles | `dataset_profiles` | `rag_db/models/dataset_profile.py` |
 | Synthetic datasets | `synthetic_dataset_profiles` (Fabric link), `synthetic_dataset_versions` | `rag_db/models/` |
 | Collected turns | `conversation_turns` (one row per chat-turn span received over OTLP) | `rag_db/models/` |
-| Guardrails | `guardrails_configs` (active materialized configs), `guardrails_traces`, `guardrails_golden_datasets`, `guardrails_golden_dataset_items`, `guardrails_eval_runs`, `guardrails_eval_run_items` | `rag_db/models/guardrails.py` |
+| Guardrails | `guardrails_configs` (active materialized configs), `guardrails_traces`, `guardrails_dataset_profiles`, `guardrails_dataset_versions`, `guardrails_golden_datasets`, `guardrails_golden_dataset_items`, `guardrails_eval_runs`, `guardrails_eval_run_items` | `rag_db/models/guardrails.py` |
 | Guard libraries | `guard_libraries`, `guard_library_versions` | `rag_db/models/guard_library.py` |
 | Prompts | `prompt_libraries`, `prompt_library_versions`, `prompt_templates` (active materialized) | `rag_db/models/prompt.py`, `models/prompt_library.py` |
 
@@ -136,13 +137,14 @@ Repositories: `chat_repository.py`, `evaluation_repository.py`, `guardrails_repo
 `guard_library_repository.py`, `dataset_profile_repository.py`,
 `synthetic_dataset_repository.py`, `conversation_turn_repository.py`.
 
-Migrations `001`–`020`: `001_initial_schema`, `002_guardrails_tables`, `003_prompt_templates`,
+Migrations `001`–`022`: `001_initial_schema`, `002_guardrails_tables`, `003_prompt_templates`,
 `004_trace_mode`, `005_soft_delete`, `006_golden_dataset_kind_and_turns`, `007_dataset_profiles`,
 `008_conversation_turns`, `009_synthetic_datasets`, `010_synthetic_active_and_fabric`,
 `011_profile_source_and_version_link`, `012_drop_profile_active`, `013_profile_pipeline_link`,
 `014_version_datasets_profile`, `015_run_item_generated_turns`, `016_guardrails_eval_mode`,
 `017_golden_dataset_reference_contexts`, `018_prompt_libraries`,
-`019_dataset_profile_strategy`, `020_guard_libraries`.
+`019_dataset_profile_strategy`, `020_guard_libraries`, `021_archive_state`,
+`022_guardrails_dataset_versions`.
 `rag_db/models/__init__.py` imports every model, so `alembic/env.py` sees them all; a new model module
 must be imported there or autogenerate misses its table.
 
@@ -150,8 +152,9 @@ must be imported there or autogenerate misses its table.
 `create_engine()` per request used to drain Postgres `max_connections`.
 
 MinIO usage: source buckets belong to the ingestion side; the `dataset-fabric` bucket holds every
-dataset file under `datasets/<kp>/<profile>/v<version>/<kind>/<file>`, so no ingestion source lists
-them and no dataset is chunked into a Knowledge Product.
+dataset file under `datasets/<kp>/<profile>/v<version>/<kind>/<file>` and every guardrails dataset
+under `guardrails_datasets/<profile>/v<version>/<file>`, so no ingestion source lists them and no
+dataset is chunked into a Knowledge Product.
 
 ## 6. Evaluation stack
 
@@ -165,8 +168,11 @@ Three distinct loops share `eval_core` and the `eval` queue:
 2. **Offline RAG evaluation.** `run_evaluation(run_id)` scores a golden dataset through
    `RAGPipeline.chat`, so every evaluable strategy including `self_rag`, `corrective`, `adaptive`
    and `structured` is measured (it does not apply a pipeline prompt template or guardrails
-   config). A run may pair the pipeline's Core profile dataset with its strategy-profile dataset;
-   both are sampled and stored with `benchmark_scope` (`core` / `strategy`). Rows carry retrieval
+   config). A paired run scores the Knowledge Product's source-filtered Core profile and one
+   pipeline-linked strategy profile of the same source: the page clamps `Rows to test` to the
+   smaller dataset and sends it as `sample_size`, each profile samples that count with the same
+   seed, and rows are stored with `benchmark_scope` (`core` / `strategy`). Single-turn and
+   multi-turn datasets produce separate runs with their own dataset names and metrics. Rows carry retrieval
    (formula metrics at each k plus `mrr`/`map`), judge-free `nonllm_context_*` against
    `reference_contexts`, rerank (`mrr_*`, `ndcg*`, `kendall_tau`), judge metrics (context
    precision/recall, entity recall off by default, faithfulness, answer relevancy/correctness,
@@ -184,12 +190,22 @@ Three distinct loops share `eval_core` and the `eval` queue:
    with confusion, benign-pass, over-block, severity-weighted recall, mask correctness, infra-error,
    detection and unverified-flag metrics. The page's `Both` choice creates two sequential runs
    (`service` then `pipeline`); there is no stored `both` mode.
+   Guardrails datasets can be grouped into profiles/versions on the Guardrails Dataset page
+   (`/guardrails/dataset`): `guardrails_dataset_profiles` names profiles, `guardrails_dataset_versions`
+   numbers versions, and an upload replaces the one dataset linked to that version in
+   `guardrails_golden_datasets`. The Guardrails Dataset page stores files under
+   `guardrails_datasets/<profile>/v<n>/<file>`; Guard Evaluation lists every dataset, including all
+   versions and legacy unversioned seed/upload rows.
 
 Datasets are authored in three places and all end in `golden_datasets` / `golden_dataset_items`:
 manual uploads (Uploaded Datasets), DeepEval Synthesis (Synthetic Datasets), and approved pipeline
 traces (Dataset Validator). The canonical row is
 `question, ground_truth_answer, expected_sources, reference_contexts, turns, metadata`; `kind` is
-always derived from the rows.
+always derived from the rows. Dataset Validator profile scoping follows the dataset profile's
+`profile_type`: Core covers every pipeline on its Knowledge Product, strategy covers only the linked
+pipeline; Synthetic/Manual tabs filter both Core and strategy profiles. The Validator's preview and
+row-edit route accepts the synthetic/manual profile id through the dataset's `version_id` (or a
+legacy Fabric profile id when `golden_datasets.profile_id` matches).
 
 ## 7. Guardrails
 
@@ -247,6 +263,10 @@ tokens until output validation passes.
 | `POST`/`GET` | `/guardrails/configs?knowledge_product_id=` (active version filters) |
 | `GET`/`PUT`/`DELETE` | `/guardrails/configs/{id}` |
 | `GET` | `/guardrails/traces`, `/guardrails/stats` |
+| `GET`/`POST` | `/api/guardrails-datasets/profiles`, `/profiles/{id}` |
+| `POST` | `/api/guardrails-datasets/profiles/{id}/versions`, `/versions/{id}/activate` |
+| `POST`/`DELETE` | `/api/guardrails-datasets/versions/{id}/dataset` |
+| `GET` | `/api/guardrails-datasets/versions/{id}/items` |
 | `POST` | `/guardrails-evaluate/datasets`, `/datasets/upload`, `/datasets/seed` |
 | `GET` | `/guardrails-evaluate/datasets`, `/datasets/{id}/runs` |
 | `DELETE` | `/guardrails-evaluate/datasets/{id}` |
@@ -306,7 +326,7 @@ cd ../frontend && node node_modules/vite/bin/vite.js --force --host 0.0.0.0 --po
 - The OpenAI-compatible route is single-turn; multi-turn memory needs the `session_id` extension.
 - `generate_stream()` streams a vision answer in one piece, because the vision and fusion passes
   report no progress.
-- `Settings.chat_model` defaults to `og-hy4-flash`; an assistant always carries an explicit
+- `Settings.chat_model` defaults to `og-muse-ember-1.1`; an assistant always carries an explicit
   `chat_model`, so the assistant path never reaches the service default.
 - Reasoning patterns are `self_rag`, `corrective` and `adaptive`; Adaptive routing classifies
   questions and may answer directly or run iterative retrieval. `structured` RAG performs
@@ -344,4 +364,5 @@ cd ../frontend && node node_modules/vite/bin/vite.js --force --host 0.0.0.0 --po
 - [14 — Guard Config](./14-guard-config.md)
 - [15 — Guard Traces](./15-guard-traces.md)
 - [16 — Guard Evaluation](./16-guard-evaluation.md)
+- [17 — Guardrails Dataset](./17-guardrails-dataset.md)
 - [Running the complete platform](../two_project_run.md)

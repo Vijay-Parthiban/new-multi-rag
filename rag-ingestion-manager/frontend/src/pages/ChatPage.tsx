@@ -708,9 +708,16 @@ export default function ChatPage() {
                             <input
                                 type="number"
                                 min={1}
-                                max={50}
+                                max={256}
                                 value={retrieveLimit}
-                                onChange={(e) => setRetrieveLimit(parseInt(e.target.value) || 1)}
+                                onChange={(e) => {
+                                    const next = Math.min(
+                                        Math.max(parseInt(e.target.value) || 1, 1),
+                                        256,
+                                    );
+                                    setRetrieveLimit(next);
+                                    setTopK((current) => Math.min(current, next));
+                                }}
                                 style={{ width: "52px" }}
                             />
                         </div>
@@ -734,9 +741,16 @@ export default function ChatPage() {
                                     <input
                                         type="number"
                                         min={1}
-                                        max={20}
+                                        max={Math.min(retrieveLimit, 256)}
                                         value={topK}
-                                        onChange={(e) => setTopK(parseInt(e.target.value) || 1)}
+                                        onChange={(e) =>
+                                            setTopK(
+                                                Math.min(
+                                                    Math.max(parseInt(e.target.value) || 1, 1),
+                                                    Math.min(retrieveLimit, 256),
+                                                ),
+                                            )
+                                        }
                                         style={{ width: "48px" }}
                                     />
                                 </div>

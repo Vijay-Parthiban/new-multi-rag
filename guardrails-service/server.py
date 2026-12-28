@@ -44,6 +44,8 @@ class ValidateRequest(BaseModel):
     query: str | None = None
     answer: str | None = None
     chunks: list[str] = Field(default_factory=list)
+    # Page images (data URIs) of the retrieved sources, for the vision-aware fact check.
+    images: list[str] = Field(default_factory=list)
 
 
 class ValidateConfigRequest(BaseModel):
@@ -97,6 +99,7 @@ def validate(body: ValidateRequest) -> dict[str, Any]:
             query=body.query,
             answer=body.answer,
             chunks=body.chunks,
+            images=body.images,
         )
     except ValueError as exc:
         # A bad parameter value is the caller's problem, and the message is meant for the UI.

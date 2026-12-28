@@ -219,6 +219,25 @@ class EvaluationRepository:
             .all()
         )
 
+    def list_runs_for_leaderboard(
+        self,
+        pipeline_slugs: list[str],
+        kind: str,
+    ) -> list[tuple[EvaluationRun, GoldenDataset]]:
+        """Runs for a set of pipelines and one dataset kind (single or multi turn)."""
+        if not pipeline_slugs:
+            return []
+        return (
+            self._session.query(EvaluationRun, GoldenDataset)
+            .join(GoldenDataset, GoldenDataset.id == EvaluationRun.dataset_id)
+            .filter(
+                GoldenDataset.kind == kind,
+                EvaluationRun.config["pipeline_slug"].as_string().in_(pipeline_slugs),
+            )
+            .order_by(EvaluationRun.created_at.desc())
+            .all()
+        )
+
     def run_dataset_ids(self, run: EvaluationRun) -> list[uuid.UUID]:
         """The primary dataset plus an optional paired dataset in the same run."""
         ids = [run.dataset_id]

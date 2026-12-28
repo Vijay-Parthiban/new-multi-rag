@@ -12,6 +12,7 @@ dependencies = [
     "platform-common",
     "shared-contracts",
     "dulwich>=1.2,<2",
+    "minio>=7.2",
 ]
 
 [tool.uv.sources]

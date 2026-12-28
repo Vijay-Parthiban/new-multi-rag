@@ -231,6 +231,21 @@ def test_a_record_without_the_columns_falls_back_on_the_deployment():
     assert _resolved_setting({}, None, "rerank_enabled", True) is True
 
 
+def test_retrieval_counts_follow_the_model_batch_limit():
+    from shared_contracts.pipelines import (
+        MAX_RERANK_COUNT,
+        MAX_RETRIEVAL_COUNT,
+        retrieval_counts_error,
+    )
+
+    assert MAX_RETRIEVAL_COUNT == 256
+    assert MAX_RERANK_COUNT == 256
+    assert retrieval_counts_error(256, True, 256) is None
+    assert retrieval_counts_error(257, True, 5)
+    assert retrieval_counts_error(20, True, 21)
+    assert retrieval_counts_error(20, False, 21) is None
+
+
 def test_a_disabled_reranker_keeps_every_retrieved_chunk():
     """With reranking off, the retrieval count alone decides what the model reads,
     so the rerank count selects nothing."""

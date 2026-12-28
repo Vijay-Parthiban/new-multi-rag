@@ -1,6 +1,6 @@
 # Running the complete platform — `two_project_run.md`
 
-**Last updated:** 2026-12-24
+**Last updated:** 2026-12-28
 
 This document is the single run guide for the whole `new-multi-rag` workspace: both backends, both
 frontends, and every dependency. Follow it top to bottom on a new machine. Sections 2 to 4 are
@@ -218,14 +218,15 @@ curl -s -H 'Authorization: Bearer sk-bot' http://localhost:4000/v1/model/info | 
 
 The proxy requires the key. It is the same value the backends send as `OPENAI_API_KEY`.
 
-| Purpose | Setting | Value used today (2026-12-24) |
+| Purpose | Setting | Value used today (2026-12-27) |
 |---|---|---|
-| Dense embeddings | `EMBEDDING_MODEL` | `nvidia-embed-nemo3.5-1B-multimodal` — 2048 dimensions, the size the existing collections carry; code default and `.env.example` match (check a local `.env` override) |
-| Page-image embeddings | `MULTIMODAL_EMBEDDING_MODEL` | `nvidia-embed-nemo3.5-1B-multimodal` — one rendered page image on a `text_images` profile |
+| Dense embeddings | `EMBEDDING_MODEL` | `nvidia-embed-nemo3.5-1B-multimodal` — 2048 dimensions, the size the existing collections carry; code default and `.env.example` match (check a local `.env` override). `collab-embeddinggemma-2` is also served (768 dimensions, text and page images) and can be selected per profile |
+| Page-image embeddings | `MULTIMODAL_EMBEDDING_MODEL` | `nvidia-embed-nemo3.5-1B-multimodal` — one rendered page image on a `text_images` profile; a profile may select `collab-embeddinggemma-2` (768 dimensions) |
 | Rerank | `RERANKER_MODEL` | `nvidia-nemotron-3.5-rerank-8b` — live proxy alias (code default, `.env.example` and `backend/.env`); a retired `nvidia-rerank` fails chat and is replaced by offline run creation from `/v1/model/info`, recording `rerank_model_replaced` |
-| Chat | the pipeline's `chat_model` | code default and local `.env`: `og-hy4-flash`; the pipeline may override another served model |
-| Evaluation judge | `RAGAS_JUDGE_MODEL` | `og-hy4-flash`; resolved via `GET /v1/model/info` when creating a run, replacement stored in `judge_model_replaced`; `RAGAS_CONTEXT_ENTITY_RECALL_ENABLED=false`, `EVAL_ROW_CONCURRENCY=4` |
-| Guardrail judge | `GUARDRAIL_LLM_MODEL` | `og-hy4-flash`; `GUARDRAIL_LLM_MAX_TOKENS=4096`, `GUARDRAIL_LLM_TIMEOUT_S=30`; the Guard Config page's shared Judge model dropdown writes each model-taking guard's `model` |
+| Chat | the pipeline's `chat_model` | code default and local `.env`: `og-muse-ember-1.1`; the pipeline may override another served model |
+| Vision chat | `VISION_MODEL` (pipeline `chat_model` for `image_vision`) | `og-muse-ember-1.1-vision`; the pipeline record carries the chosen vision model |
+| Evaluation judge | `RAGAS_JUDGE_MODEL` | `og-muse-ember-1.1`; resolved via `GET /v1/model/info` when creating a run, replacement stored in `judge_model_replaced`; `RAGAS_CONTEXT_ENTITY_RECALL_ENABLED=false`, `EVAL_ROW_CONCURRENCY=4` |
+| Guardrail judge | `GUARDRAIL_LLM_MODEL` | `og-muse-ember-1.1`; `GUARDRAIL_LLM_MAX_TOKENS=4096`, `GUARDRAIL_LLM_TIMEOUT_S=30`; the Guard Config page's shared Judge model dropdown writes each model-taking guard's `model` |
 
 The old names `nvidia-embed-textonly` and `nvidia-embed-multimodal` reached end of life on
 2026-11-23 and are no longer served. Do not set `EMBEDDING_MODEL` to `nvidia-embed-passage`
@@ -234,14 +235,14 @@ collection. The 8B nemotron model returns 4096 dimensions, so it needs a new col
 existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every role; a local
 `.env` file can override the code defaults.
 
-### 3.5 Current state (2026-12-24)
+### 3.5 Current state (2026-12-28)
 
 - Guard evaluation runs are queued on the `eval` queue, not executed in the request: a run stores
   `mode` (`service` or `pipeline`) and `pipeline_slug`, and the page polls it. The page's `Both`
   choice creates two sequential runs (`service`, then `pipeline`); only those two modes are stored.
   Run exactly one `retrieval-worker`; two workers with different code versions produce inconsistent
   numbers.
-- Guardrails judge: `.env.guardrails` sets `GUARDRAIL_LLM_MODEL=og-hy4-flash`,
+- Guardrails judge: `.env.guardrails` sets `GUARDRAIL_LLM_MODEL=og-muse-ember-1.1`,
   `GUARDRAIL_LLM_MAX_TOKENS=4096` and `GUARDRAIL_LLM_TIMEOUT_S=30`; the retrieval client budget is
   90 s. The Guard Config page's one Judge model dropdown writes `model` into each selected guard
   that accepts it. Guard Config manages per-KP Git libraries.
@@ -253,6 +254,11 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
   full/partial/none status and warnings before a run. Synthetic `Regenerate` is copy-on-write
   (new dataset slot, old dataset and its runs kept); uploaded re-upload inside a version still
   replaces the previous dataset and its runs.
+- Guardrails datasets have their own `/guardrails/dataset` page: named profiles with numbered
+  versions, one uploaded JSON file per version, MinIO key
+  `guardrails_datasets/<profile>/v<n>/<file>`, and rows in `guardrails_golden_datasets` with
+  `profile_id`/`version_id` links. Guard Evaluation lists every uploaded version; the active version
+  is a profile marker, not a filter. Replacing a version's file replaces its dataset and runs.
 - Offline runs apply the pipeline's retrieval strategy, stores, models and session memory, but not
   its prompt template or guardrails config; guardrails are measured live and by Guard Evaluation.
   `structured` is evaluable and the Offline Evaluation page accepts it; only `image_vision` is
@@ -262,10 +268,11 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
   recorded as `judge_timeout`/`judge_error` and counted (`judge_failures`, `judge_error_rate`);
   means carry `stderr_*` and 95% `ci95_*`. `ragas_context_entity_recall_enabled=false` and
   `eval_row_concurrency=4` by default.
-- The retrieval database needs migrations through `020_guard_libraries`: `016`/`017` add guard
-  eval mode and reference contexts, `018` adds prompt libraries, `019` adds Core/strategy dataset
-  profiles and `020` adds guard libraries. Run `uv run rag-db-migrate` before starting the retrieval
-  API. Ingestion head is `021_structured_strategy`.
+- The retrieval database needs migrations through `022_guardrails_dataset_versions`: `016`/`017`
+  add guard eval mode and reference contexts, `018` adds prompt libraries, `019` adds Core/strategy
+  dataset profiles, `020` adds guard libraries, `021` adds archive timestamps and `022` adds
+  guardrails dataset profile/version tables and upload columns. Run `uv run rag-db-migrate` before
+  starting the retrieval API. Ingestion head is `021_structured_strategy`.
 - Observability: `rag-api` and `eval-worker` export traces, metrics and logs to the OTel collector;
   full traces go to Phoenix and Langfuse, a redacted trace copy plus metrics and logs go to Grafana
   Cloud, and chat-turn spans go to rag-api for Dataset Validator. Credentials live in gitignored
@@ -278,6 +285,16 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
   network errors; `Structured RAG Local` answered from `csv_orders.csv`, the Create Pipeline dialog
   exposed only `Structured RAG` for `Structured RAG KP`, and the Offline Evaluation paired coverage
   card showed 7/7 sources, reference contexts and answers.
+- Dataset Validator and Offline Evaluation profile scoping verified on 2026-12-28 through the
+  browser: Synthetic/Manual tabs show the selected source's Core profile plus all same-pipeline
+  strategy profiles; Core Dataset Validator traces span every pipeline on the Knowledge Product,
+  strategy traces only the linked pipeline; dataset preview/edit loads through the synthetic/manual
+  profile/version.
+- Paired BoB Vector runs verified on 2026-12-28: single-turn run `f91616ed` and synthetic
+  multi-turn run `a85015b8` each completed `10/10` (`5` Core + `5` strategy rows), `sample_size=5`
+  after clamping. Run detail shows separate `Core profile · 5 rows` / `Strategy profile · 5 rows`,
+  all Retrieval/Reranker/Generation metrics complete, and multi-turn rows expand into
+  User/Assistant conversation turns with Answer/Expected and stage diagnosis.
 - Drain the eval worker's stdout to a file/supervisor (a stalled pipe can block a run) and restart
   it after a change to `eval_core`.
 - The web scraper is optional for this documentation set: it feeds the legacy scrape collection,
@@ -506,7 +523,7 @@ The variables, and why each one matters:
 | `EMBEDDING_MODEL` | A model the proxy serves | Vector search returns nothing, or the fanout fails |
 | `OTEL_TRACING_ENABLED` | `true` on a host run, with `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318` | `false` turns tracing off silently: no span reaches Phoenix, Langfuse or the redacted Grafana copy, for a `test` turn and a `prod` turn alike, and nothing is logged |
 | `RERANKER_MODEL` | `nvidia-nemotron-3.5-rerank-8b` | A retired alias such as `nvidia-rerank` fails chat rerank; offline evaluation replaces it from `/v1/model/info` and stores `rerank_model_replaced` |
-| `RAGAS_JUDGE_MODEL` | `og-hy4-flash` | Judge calls fail or skip (`judge_timeout`/`judge_error`, counted in `eval.judge.failures` and the run aggregate) |
+| `RAGAS_JUDGE_MODEL` | `og-muse-ember-1.1` | Judge calls fail or skip (`judge_timeout`/`judge_error`, counted in `eval.judge.failures` and the run aggregate) |
 | `RAGAS_CONTEXT_ENTITY_RECALL_ENABLED` | `false` | `true` adds the slow LLM `context_entity_recall`, which can exhaust a reasoning judge's budget; the judge-free `nonllm_context_*` pair does not need a judge |
 | `EVAL_ROW_CONCURRENCY` | `4` | Each row uses its own judge client; lower it to 1–2 when concurrent judge calls overload the proxy |
 | `OTEL_METRICS_ENABLED`, `OTEL_LOGS_ENABLED` | `true`, `true` | Each `false` silently stops its OTLP signal; `traces` still export but Grafana's metrics/logs panels go empty |
@@ -661,7 +678,7 @@ export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"
 export OTEL_METRICS_ENABLED=true
 export OTEL_LOGS_ENABLED=true
 export RERANKER_MODEL="nvidia-nemotron-3.5-rerank-8b"
-export RAGAS_JUDGE_MODEL="og-hy4-flash"
+export RAGAS_JUDGE_MODEL="og-muse-ember-1.1"
 export RAGAS_CONTEXT_ENTITY_RECALL_ENABLED=false
 export EVAL_ROW_CONCURRENCY=4
 
@@ -1289,6 +1306,7 @@ Run these after the platform is up. Each one proves a layer.
 | LiteLLM | `curl -s -H 'Authorization: Bearer sk-bot' http://localhost:4000/v1/model/info` | The served models with the `model_info.mode` each one reports; use this to confirm the judge/rerank aliases. The key is `OPENAI_API_KEY`, `sk-bot` by default |
 | Ingestion API | `curl -s http://localhost:8007/api/pipelines` | A JSON array |
 | Retrieval API | `curl -s http://localhost:8001/prompt-templates` | `{"count": N, "items": [...]}` |
+| Guardrails datasets | `curl -s http://localhost:8001/api/guardrails-datasets/profiles` | A JSON array of guardrails dataset profiles (empty in a fresh database) |
 
 Then run the two check suites.
 
@@ -1341,7 +1359,7 @@ npx tsc --noEmit
 npx vite build
 ```
 
-**Schema heads.** Ingestion: `021_structured_strategy`. Retrieval: `020_guard_libraries`. Confirm with
+**Schema heads.** Ingestion: `021_structured_strategy`. Retrieval: `022_guardrails_dataset_versions`. Confirm with
 `uv run alembic current` from the matching `backend` directory, or read the `alembic_version` table.
 
 **Observability assets.** `python otel/grafana/apply.py --dry-run` validates the three dashboards and
@@ -1364,7 +1382,7 @@ and Grafana Cloud.
 | 422 `CHAT_MODEL_REQUIRED` | No `chat_model` on the pipeline | Set it in the `Pipelines` page or through `PATCH /api/pipelines/{id}` |
 | The `Hybrid` option is missing from the strategy list | Only one of the Qdrant and OpenSearch destinations is enabled | Enable both on the product |
 | Guardrails never block | `GUARDRAILS_URL` is wrong, or the config selects no validator that can block | Check `GUARDRAILS_URL` on 18000 and `curl -s http://localhost:18000/health-check` |
-| An LLM-backed guard reports `timed out` or `Judge returned no JSON` | Those guards call LiteLLM on the host; a reasoning model can spend the whole budget before it answers | Check `LITELLM_BASE_URL`, `LLM_API_KEY`, `GUARDRAIL_LLM_MODEL=og-hy4-flash`, `GUARDRAIL_LLM_MAX_TOKENS=4096` and `GUARDRAIL_LLM_TIMEOUT_S=30` in `.env.guardrails` |
+| An LLM-backed guard reports `timed out` or `Judge returned no JSON` | Those guards call LiteLLM on the host; a reasoning model can spend the whole budget before it answers | Check `LITELLM_BASE_URL`, `LLM_API_KEY`, `GUARDRAIL_LLM_MODEL=og-muse-ember-1.1`, `GUARDRAIL_LLM_MAX_TOKENS=4096` and `GUARDRAIL_LLM_TIMEOUT_S=30` in `.env.guardrails` |
 | A guard is reported as `is not installed` | The service image is older than `guardrails-service/pyproject.toml` | Rebuild it with `docker compose build guardrails-service`, then `up -d` |
 | `metrics_status` stays `pending` | The RQ worker is not running, or it died on `os.fork()` | Start it, and add `--worker-class rq.worker.SimpleWorker` on Windows |
 | Offline run stalls after the last row log line | Worker stdout pipe is blocked / not drained | Run the worker under a supervisor with output to a file (`> worker.log 2>&1`); keep `EVAL_ROW_CONCURRENCY=1`; restart after `eval_core` changes |
@@ -1425,6 +1443,6 @@ Deeper documentation for each area:
 - `vijay-docs/README.md` — the documentation index (maps every page to its file)
 - `vijay-docs/overall-detailed.md` — architecture, data lifecycle, storage matrix, shared contracts
 - `vijay-docs/rag-ingestion-manager-docs/` — overall architecture plus 01 Overview Dashboard, 02 Fabric Viewer, 03 Knowledge Fabric, 04 Ingestion Profiles, 05 Knowledge Hub
-- `vijay-docs/rag-retrieval-chat-manager-docs/` — overall architecture plus 16 page docs (01 Overview, 06 Pipelines, 07 Chat, 10 Dataset Validator, 11 Uploaded Datasets, 12 Synthetic Datasets, 13 Offline Evaluation, 14 Guard Config, 15 Guard Traces, 16 Guard Evaluation)
+- `vijay-docs/rag-retrieval-chat-manager-docs/` — overall architecture plus 17 page docs (01 Overview, 06 Pipelines, 07 Chat, 10 Dataset Validator, 11 Uploaded Datasets, 12 Synthetic Datasets, 13 Offline Evaluation, 14 Guard Config, 15 Guard Traces, 16 Guard Evaluation, 17 Guardrails Dataset)
 - `otel/grafana/README.md` — dashboards, alert rules, `apply.py` and datasource requirements
 - `design/README.md` — the build specification, data model, API contracts, evaluation/guardrail specs and ADRs

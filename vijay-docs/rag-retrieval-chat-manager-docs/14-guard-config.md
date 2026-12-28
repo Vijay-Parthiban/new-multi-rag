@@ -22,6 +22,10 @@ configs never appear in the Create Pipeline or Edit Pipeline Guardrails Config d
 `AppLayout.tsx` mounts the page for `path === "/guardrails/config"`. Requests go to `RAG_API_URL`
 (port `8001`); the judge-model list comes from the ingestion API on `8007`.
 
+Guard libraries whose Knowledge Product was deleted are stamped `archived_at` and removed from the
+normal picker. The page's `Archived` link opens `/archived/guard-configs`, where archived versions
+can be inspected and permanently deleted.
+
 ## 2. UI layout and sections
 
 ```
@@ -196,9 +200,8 @@ with several 30 s judge calls.
 - Guards are phase-scoped: input and output honour the config `mode`; the retrieval phase runs
   whenever a retrieval rail is selected, regardless of `mode`.
 - Judge models are reasoning-model sensitive. The deployed `.env.guardrails` uses the stable
-  proxy judge `og-hy4-flash`, `GUARDRAIL_LLM_MAX_TOKENS=4096` and `GUARDRAIL_LLM_TIMEOUT_S=30`;
-  an empty Judge model dropdown leaves each rail on that service default. `Gpt-oss-20b` is
-  fast but its Groq deployment has a small daily request quota.
+  proxy judge `og-muse-ember-1.1`, `GUARDRAIL_LLM_MAX_TOKENS=4096` and `GUARDRAIL_LLM_TIMEOUT_S=30`;
+  an empty Judge model dropdown leaves each rail on that service default.
 - `template_scope` is runtime-filled and not editable. A removed validator still renders from old
   versions/traces via `LEGACY_GUARD_IDS`/readable slug.
 - One library per Knowledge Product; one active version per library. Pipelines hold the config

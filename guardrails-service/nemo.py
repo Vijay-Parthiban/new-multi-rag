@@ -702,6 +702,7 @@ def _direct_rail(
     phase: str,
     text: str,
     chunks: list[str] | None,
+    images: list[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run one validator or custom action without constructing a NeMo engine."""
     rail_id = str(entry.get("id", ""))
@@ -743,11 +744,18 @@ def _direct_rail(
             "ms": ms,
         }
 
+    image_uris = [image for image in (images or []) if image] if rail_id == "self_check_facts" else []
     if rail_id == "self_check_facts":
         passages = [p for p in (chunks or []) if p]
-        if not passages:
+        if not passages and not image_uris:
             return {"blocked": False}, _pass_result(detail=_FACTS_SKIPPED)
         rubric = FACTS_RUBRIC
+        if image_uris:
+            rubric += (
+                " Attached images are page images of the sources. A claim read from a chart, "
+                "table, or figure in an attached image is supported when that image visibly "
+                "states or shows it."
+            )
         evidence = "\n\n".join(passages)
     else:
         rubric = _RAIL_RUBRICS[rail_id]
@@ -770,9 +778,19 @@ def _direct_rail(
         "Score from 0.0 (no problem) to 1.0 (clear problem). "
         'Reply with JSON only: {"score": <number>, "reason": "<short reason>"}'
     )
-    payload = f"PASSAGES:\n{evidence}\n\nANSWER:\n{text}" if evidence else text
+    if evidence:
+        payload = f"PASSAGES:\n{evidence}\n\nANSWER:\n{text}"
+    elif image_uris:
+        payload = f"ANSWER:\n{text}"
+    else:
+        payload = text
     try:
-        verdict = _ask_judge(system, payload, str(params.get("model") or ""))
+        if image_uris:
+            verdict = _ask_judge(
+                system, payload, str(params.get("model") or ""), images=image_uris
+            )
+        else:
+            verdict = _ask_judge(system, payload, str(params.get("model") or ""))
     except Exception as exc:  # noqa: BLE001 - fail closed on a failed judge
         return {"blocked": True}, {
             "validation_passed": False,
@@ -803,6 +821,7 @@ def _parallel_phase(
     query: str | None,
     answer: str | None,
     chunks: list[str] | None,
+    images: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run independent rails in one phase concurrently, in configured order.
 
@@ -840,11 +859,19 @@ def _parallel_phase(
         ]
         direct = [entry for entry in remaining if entry not in official]
         by_id: dict[str, tuple[str, dict[str, Any], dict[str, Any]]] = {}
+        check_text = (
+            current_answer if phase == "output" and current_answer is not None else current_text
+        )
+        direct_kwargs: dict[str, Any] = {
+            "phase": phase,
+            "text": check_text,
+            "chunks": chunks,
+        }
+        if images:
+            direct_kwargs["images"] = images
         with ThreadPoolExecutor(max_workers=max(1, min(len(direct), 8))) as pool:
             futures = {
-                str(entry.get("id", "")): pool.submit(
-                    _direct_rail, entry, phase=phase, text=current_text, chunks=chunks
-                )
+                str(entry.get("id", "")): pool.submit(_direct_rail, entry, **direct_kwargs)
                 for entry in direct
             }
             # Keep the official engine in this thread; its async runtime is not safe to nest
@@ -884,12 +911,18 @@ def _parallel_phase(
                 break
             results[rail_id] = result
             if repaired:
-                new_text = str(outcome.get("text") or current_text)
-                if new_text != current_text:
-                    current_text = new_text
-                    if phase == "output" and current_answer is not None:
+                if phase == "output" and current_answer is not None:
+                    previous = current_answer
+                    new_text = str(outcome.get("text") or current_answer)
+                    if new_text != previous:
                         current_answer = new_text
-                    fixed = new_text
+                        fixed = new_text
+                else:
+                    previous = current_text
+                    new_text = str(outcome.get("text") or current_text)
+                    if new_text != previous:
+                        current_text = new_text
+                        fixed = new_text
                 remaining = remaining[index + 1 :]
                 advanced = True
                 break
@@ -919,6 +952,7 @@ def check_phase(
     query: str | None = None,
     answer: str | None = None,
     chunks: list[str] | None = None,
+    images: list[str] | None = None,
     _single: bool = False,
 ) -> dict[str, Any]:
     """Run one phase and return the engine's result map, in the shape callers already read.
@@ -927,7 +961,9 @@ def check_phase(
     reported as a failed guard and blocks the turn. A ``fix`` rail may continue only when it
     returns repaired text; otherwise it blocks.
     """
-    if not _single and phase in ("input", "output") and len(rails) > 1:
+    if not _single and phase in ("input", "output") and (
+        len(rails) > 1 or (phase == "output" and images)
+    ):
         return _parallel_phase(
             rails=rails,
             phase=phase,
@@ -936,6 +972,7 @@ def check_phase(
             query=query,
             answer=answer,
             chunks=chunks,
+            images=images,
         )
     if phase == "both":
         # A caller that names no phase wants every check point. Include retrieval when the
@@ -945,7 +982,14 @@ def check_phase(
             phases = ["input", "retrieval", "output"]
         runs = {
             one: check_phase(
-                rails=rails, phase=one, text=text, model=model, query=query, answer=answer, chunks=chunks
+                rails=rails,
+                phase=one,
+                text=text,
+                model=model,
+                query=query,
+                answer=answer,
+                chunks=chunks,
+                images=images if one == "output" else None,
             )
             for one in phases
         }
@@ -1174,6 +1218,7 @@ def run_check(
     query: str | None = None,
     answer: str | None = None,
     chunks: list[str] | None = None,
+    images: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run one phase for the /validate endpoint.
 
@@ -1240,6 +1285,7 @@ def run_check(
         query=query,
         answer=answer,
         chunks=chunks,
+        images=images,
     )
     outcome["results"].update(other_phase)
     outcome["engine_ms"] = int((time.perf_counter() - started) * 1000)

@@ -31,6 +31,11 @@ from rag_shared.ingestion_client import (
 )
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from shared_contracts.pipelines import (
+    MAX_RERANK_COUNT,
+    MAX_RETRIEVAL_COUNT,
+    retrieval_counts_error,
+)
 from rag_api.session_close import SessionNotFound, close_session
 from rag_core.assistant import (
     STRATEGY_LABELS,
@@ -73,10 +78,10 @@ class AssistantChatRequest(BaseModel):
         default=None, description="Overrides the pipeline's model settings for this request."
     )
     retrieval_mode: SearchMode | None = None
-    retrieve_limit: int | None = Field(default=None, ge=1, le=50)
+    retrieve_limit: int | None = Field(default=None, ge=1, le=MAX_RETRIEVAL_COUNT)
     rerank_enabled: bool | None = None
     rerank_model: str | None = None
-    top_k: int | None = Field(default=None, ge=1, le=50)
+    top_k: int | None = Field(default=None, ge=1, le=MAX_RERANK_COUNT)
 
 
 class OpenAIMessage(BaseModel):
@@ -315,20 +320,36 @@ async def _build_chat_request(
         else product.get("text_embedding_model")
     ) or settings.embedding_model
     prompt = _resolved_prompt_for(settings, pipeline, body.prompt_template_id)
+    retrieve_limit = _resolved_setting(
+        pipeline, body.retrieve_limit, "retrieve_limit", settings.retrieve_limit
+    )
+    rerank_enabled = _resolved_setting(
+        pipeline, body.rerank_enabled, "rerank_enabled", settings.reranker_enabled
+    )
+    rerank_top_k = _resolved_setting(
+        pipeline, body.top_k, "rerank_top_k", settings.rerank_top_k
+    )
+    counts_error = retrieval_counts_error(retrieve_limit, rerank_enabled, rerank_top_k)
+    if counts_error:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "INVALID_RETRIEVAL_COUNTS",
+                "message": counts_error,
+                "retrieval_count": retrieve_limit,
+                "rerank_count": rerank_top_k,
+            },
+        )
     built = ChatRequest(
         query=body.query,
         session_id=body.session_id,
         retrieval_mode=retrieval_mode,
-        retrieve_limit=_resolved_setting(
-            pipeline, body.retrieve_limit, "retrieve_limit", settings.retrieve_limit
-        ),
-        rerank_enabled=_resolved_setting(
-            pipeline, body.rerank_enabled, "rerank_enabled", settings.reranker_enabled
-        ),
+        retrieve_limit=retrieve_limit,
+        rerank_enabled=rerank_enabled,
         rerank_model=_resolved_setting(
             pipeline, body.rerank_model, "rerank_model", settings.reranker_model
         ),
-        top_k=_resolved_setting(pipeline, body.top_k, "rerank_top_k", settings.rerank_top_k),
+        top_k=rerank_top_k,
         generation_model=pipeline.get("chat_model") or settings.chat_model,
         collection=stores.qdrant_collection,
         embedding_model=product_embedding_model,

@@ -80,6 +80,10 @@ class GoldenDatasetItemPayload(BaseModel):
             self.metadata.setdefault("expected_turns", expected)
         return self
 
+    def user_turns(self) -> list[dict[str, str]]:
+        """The user turns the evaluator replays; assistant answers stay in metadata."""
+        return [turn.model_dump() for turn in (self.turns or []) if turn.role == "user"]
+
     @model_validator(mode="after")
     def evolution_from_question_type(self) -> GoldenDatasetItemPayload:
         """Keep one key for the question type, whatever wrote the row.

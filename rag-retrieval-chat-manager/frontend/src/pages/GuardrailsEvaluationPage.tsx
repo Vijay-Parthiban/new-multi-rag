@@ -1,50 +1,20 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import ArchivedLink from "../components/ArchivedLink";
 import PageHeader from "../components/PageHeader";
-import { RAG_API_KEY, RAG_API_URL, listGuardrailsConfigs, listPipelines, type GuardrailsConfig, type PipelineRecord } from "../api";
+import { listGuardrailsConfigs, listPipelines, type GuardrailsConfig, type PipelineRecord } from "../api";
 import {
   createGuardrailsEvalRun,
-  deleteGuardrailsGoldenDataset,
   getGuardrailsEvalRun,
   listGuardrailsDatasetRuns,
   listGuardrailsEvalRunItems,
   listGuardrailsGoldenDatasets,
-  uploadGuardrailsGoldenDataset,
   type GuardrailsEvalRunItemRow,
   type GuardrailsEvalRunResponse,
   type GuardrailsGoldenDatasetSummary,
 } from "../guardrailsEvalApi";
 import { formatRelativeTime } from "../utils/format";
 import { guardMeta, guardTitle } from "../utils/guardLabels";
-
-/**
- * POST /guardrails-evaluate/datasets/seed imports the golden/guardrails-dataset.json that
- * ships with the repository. The wrapper file does not expose it, so it lives here.
- */
-async function seedGuardrailsGoldenDataset(): Promise<{ dataset_id: string; replaced: boolean }> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (RAG_API_KEY) headers["X-API-Key"] = RAG_API_KEY;
-  const res = await fetch(`${RAG_API_URL}/guardrails-evaluate/datasets/seed`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ replace: true }),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    let detail = text;
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (parsed && typeof parsed === "object" && "detail" in parsed) {
-        const value = (parsed as { detail?: unknown }).detail;
-        if (typeof value === "string") detail = value;
-      }
-    } catch {
-      // The body is not JSON. The raw text is the best message we have.
-    }
-    throw new Error(detail || `Could not load the bundled dataset (HTTP ${res.status}).`);
-  }
-  return (await res.json()) as { dataset_id: string; replaced: boolean };
-}
 
 function percent(value: unknown): string {
   if (typeof value !== "number" || Number.isNaN(value)) return "—";
@@ -110,18 +80,19 @@ export default function GuardrailsEvaluationPage() {
   const [runMode, setRunMode] = useState<"service" | "pipeline" | "both">("both");
   const [pipelines, setPipelines] = useState<PipelineRecord[]>([]);
   const [pipelineSlug, setPipelineSlug] = useState("");
+  const [configsLoading, setConfigsLoading] = useState(false);
+  const [configRefresh, setConfigRefresh] = useState(0);
+  // Random rows per run. One count applies to both runs when mode is "both".
+  const [sampleSize, setSampleSize] = useState(5);
   const [runs, setRuns] = useState<GuardrailsEvalRunResponse[]>([]);
   const [runsCount, setRunsCount] = useState(0);
+  const [runsRequested, setRunsRequested] = useState(false);
+  const [runsLoading, setRunsLoading] = useState(false);
   const [selectedRun, setSelectedRun] = useState<GuardrailsEvalRunResponse | null>(null);
   const [runItems, setRunItems] = useState<GuardrailsEvalRunItemRow[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [replaceOnUpload, setReplaceOnUpload] = useState(true);
   const [categoryFilter, setCategoryFilter] = useState("");
-  // The dataset awaiting a delete confirmation. A native confirm() cannot be themed, reads as
-  // a browser dialog rather than part of the page, and blocks the whole tab.
-  const [pendingDelete, setPendingDelete] = useState<GuardrailsGoldenDatasetSummary | null>(null);
-  const [deleting, setDeleting] = useState(false);
   // Seconds since Start was pressed. The run endpoint is synchronous and has no progress to
   // poll, so this is the only signal that the request is still alive.
   const [elapsed, setElapsed] = useState(0);
@@ -143,26 +114,23 @@ export default function GuardrailsEvaluationPage() {
     () => configs.find((c) => c.id === selectedConfigId) || null,
     [configs, selectedConfigId],
   );
+  const selectedPipeline = useMemo(
+    () => pipelines.find((p) => p.slug === pipelineSlug) || null,
+    [pipelines, pipelineSlug],
+  );
+  const selectedKpId =
+    selectedPipeline?.knowledge_product?.id ?? selectedPipeline?.knowledge_product_id ?? null;
 
   const loadDatasets = useCallback(async () => {
-    const res = await listGuardrailsGoldenDatasets();
+    const res = await listGuardrailsGoldenDatasets({ versionedOnly: true });
     setDatasets(res.items);
     if (!selectedDatasetId && res.items.length > 0) {
       setSelectedDatasetId(res.items[0].dataset_id);
     }
   }, [selectedDatasetId]);
 
-  const loadConfigs = useCallback(async () => {
-    // Same DB list Chat uses (Guard Config page → guardrails_configs).
-    const res = await listGuardrailsConfigs(false);
-    setConfigs(res.items);
-    if (!selectedConfigId && res.items.length > 0) {
-      setSelectedConfigId(res.items[0].id);
-    }
-  }, [selectedConfigId]);
-
   const loadPipelines = useCallback(async () => {
-    // A pipeline-mode row runs the assistant chat route, so the slug is what it needs.
+    // The slug addresses the chat route; the pipeline's KP scopes the Guard Config list.
     const res = await listPipelines();
     setPipelines(res);
     setPipelineSlug(
@@ -171,8 +139,12 @@ export default function GuardrailsEvaluationPage() {
     );
   }, []);
 
-  const loadRuns = useCallback(async (datasetId: string) => {
-    const res = await listGuardrailsDatasetRuns(datasetId, { limit: 20 });
+  const loadRuns = useCallback(async (datasetId: string, pipeline: string, configId: string) => {
+    const res = await listGuardrailsDatasetRuns(datasetId, {
+      limit: 20,
+      pipelineSlug: pipeline,
+      configId,
+    });
     setRuns(res.items);
     setRunsCount(res.count);
   }, []);
@@ -181,14 +153,14 @@ export default function GuardrailsEvaluationPage() {
     setBusy(true);
     setError(null);
     try {
-      await Promise.all([loadDatasets(), loadConfigs(), loadPipelines()]);
-      if (selectedDatasetId) await loadRuns(selectedDatasetId);
+      await Promise.all([loadDatasets(), loadPipelines()]);
+      setConfigRefresh((n) => n + 1);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to refresh");
     } finally {
       setBusy(false);
     }
-  }, [loadConfigs, loadDatasets, loadPipelines, loadRuns, selectedDatasetId]);
+  }, [loadDatasets, loadPipelines]);
 
   useEffect(() => {
     void refresh();
@@ -196,64 +168,68 @@ export default function GuardrailsEvaluationPage() {
   }, []);
 
   useEffect(() => {
-    if (!selectedDatasetId) {
-      setRuns([]);
-      setRunsCount(0);
+    let cancelled = false;
+    if (!pipelineSlug) {
+      setConfigs([]);
+      setSelectedConfigId("");
+      setConfigsLoading(false);
       return;
     }
-    void loadRuns(selectedDatasetId).catch((err) => {
+    setConfigs([]);
+    setConfigsLoading(true);
+    setSelectedConfigId("");
+    void listGuardrailsConfigs(true, selectedKpId || undefined, true)
+      .then((res) => {
+        if (cancelled) return;
+        setConfigs(res.items);
+        const preferred =
+          res.items.find((c) => c.id === selectedPipeline?.guardrails_config_id) ?? res.items[0];
+        setSelectedConfigId(preferred?.id ?? "");
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setConfigs([]);
+        setSelectedConfigId("");
+        setError(err instanceof Error ? err.message : "Failed to load guardrails configs");
+      })
+      .finally(() => {
+        if (!cancelled) setConfigsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pipelineSlug, selectedKpId, selectedPipeline?.guardrails_config_id, configRefresh]);
+
+  // Runs are shown only after View Runs, and only for the three current selections.
+  useEffect(() => {
+    setRuns([]);
+    setRunsCount(0);
+    setRunsRequested(false);
+    setSelectedRun(null);
+    setRunItems([]);
+    setCategoryFilter("");
+  }, [selectedDatasetId, pipelineSlug, selectedConfigId]);
+
+  async function onViewRuns() {
+    if (!selectedDatasetId || !pipelineSlug || !selectedConfigId) {
+      setError("Select a dataset, pipeline, and guardrails configuration first");
+      return;
+    }
+    setRunsLoading(true);
+    setError(null);
+    setSelectedRun(null);
+    setRunItems([]);
+    setCategoryFilter("");
+    try {
+      await loadRuns(selectedDatasetId, pipelineSlug, selectedConfigId);
+      setRunsRequested(true);
+    } catch (err) {
+      setRuns([]);
+      setRunsCount(0);
+      setRunsRequested(false);
       setError(err instanceof Error ? err.message : "Failed to load runs");
-    });
-  }, [selectedDatasetId, loadRuns]);
-
-  async function onSeedDataset() {
-    setBusy(true);
-    setError(null);
-    try {
-      const seeded = await seedGuardrailsGoldenDataset();
-      await loadDatasets();
-      setSelectedDatasetId(seeded.dataset_id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load the bundled dataset");
     } finally {
-      setBusy(false);
-    }
-  }
-
-  async function onUpload(file: File | null) {
-    if (!file) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const created = await uploadGuardrailsGoldenDataset(file, replaceOnUpload);
-      await loadDatasets();
-      setSelectedDatasetId(created.dataset_id);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function runDelete() {
-    if (!pendingDelete) return;
-    const datasetId = pendingDelete.dataset_id;
-    setDeleting(true);
-    setBusy(true);
-    try {
-      await deleteGuardrailsGoldenDataset(datasetId);
-      setPendingDelete(null);
-      if (selectedDatasetId === datasetId) {
-        setSelectedDatasetId(null);
-        setSelectedRun(null);
-        setRunItems([]);
-      }
-      await loadDatasets();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Delete failed");
-    } finally {
-      setDeleting(false);
-      setBusy(false);
+      setRunsLoading(false);
     }
   }
 
@@ -280,11 +256,15 @@ export default function GuardrailsEvaluationPage() {
       setError("Select a dataset and guardrails configuration first");
       return;
     }
-    const modes = runMode === "both" ? (["service", "pipeline"] as const) : ([runMode] as const);
-    if (modes.includes("pipeline") && !pipelineSlug) {
-      setError("Select a pipeline for pipeline mode");
+    if (!pipelineSlug) {
+      setError("Select a pipeline first");
       return;
     }
+    if (!Number.isInteger(sampleSize) || sampleSize < 1 || sampleSize > 500) {
+      setError("Random rows must be a whole number between 1 and 500");
+      return;
+    }
+    const modes = runMode === "both" ? (["service", "pipeline"] as const) : ([runMode] as const);
     setBusy(true);
     setRunning(true);
     setError(null);
@@ -298,7 +278,8 @@ export default function GuardrailsEvaluationPage() {
             selectedDatasetId,
             selectedConfigId,
             mode,
-            mode === "pipeline" ? pipelineSlug : null,
+            pipelineSlug,
+            sampleSize,
           ),
         );
       }
@@ -308,12 +289,16 @@ export default function GuardrailsEvaluationPage() {
       const items = await listGuardrailsEvalRunItems(first.run_id);
       setRunItems(items.items);
       setCategoryFilter("");
-      await loadRuns(selectedDatasetId);
+      if (runsRequested) {
+        await loadRuns(selectedDatasetId, pipelineSlug, selectedConfigId);
+      }
 
       // The rest stay in view through the run list; poll them without stealing the selection.
       for (const extra of created.slice(1)) {
         void pollUntilDone(extra.run_id)
-          .then(() => loadRuns(selectedDatasetId))
+          .then(() => (runsRequested
+            ? loadRuns(selectedDatasetId, pipelineSlug, selectedConfigId)
+            : undefined))
           .catch(() => undefined);
       }
     } catch (err) {
@@ -325,7 +310,7 @@ export default function GuardrailsEvaluationPage() {
       // list, and drop the selection when the id is gone.
       if (message.includes("404")) {
         try {
-          const fresh = await listGuardrailsGoldenDatasets();
+          const fresh = await listGuardrailsGoldenDatasets({ versionedOnly: true });
           setDatasets(fresh.items);
           const stillThere = fresh.items.some((d) => d.dataset_id === selectedDatasetId);
           if (!stillThere) {
@@ -400,7 +385,7 @@ export default function GuardrailsEvaluationPage() {
     <div className="page">
       <PageHeader
         title="Guardrails Offline Evaluation"
-        description="Load a golden dataset, pick one of the Guard Configs already saved in the database (the same ones Chat applies), and score block accuracy against that config."
+        description="Pick a versioned dataset uploaded on Guardrails Dataset and a config from Guard Config for the selected pipeline's Knowledge Product, then score block accuracy."
         breadcrumbs={[
           { label: "Overview", to: "/" },
           { label: "Guardrails Evaluation" },
@@ -409,16 +394,6 @@ export default function GuardrailsEvaluationPage() {
           <div className="gr-eval-actions">
             {/* Secondary here on purpose. The page's primary action is Start evaluation. */}
             <ArchivedLink section="guard-evaluation" />
-            {datasets.length > 0 && (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => void onSeedDataset()}
-                disabled={busy}
-              >
-                {busy ? "Working…" : "Re-load bundled dataset"}
-              </button>
-            )}
             <button type="button" className="btn btn-secondary" onClick={() => void refresh()} disabled={busy}>
               Refresh
             </button>
@@ -434,22 +409,14 @@ export default function GuardrailsEvaluationPage() {
 
       {!busy && datasets.length === 0 && (
         <div className="gr-eval-empty">
-          <h3>No golden dataset yet</h3>
+          <h3>No guardrails dataset yet</h3>
           <p>
-            This repository ships a golden set at <code>golden/guardrails-dataset.json</code>. It has
-            14 items over 5 categories: clean, ban_list, pii, toxic and jailbreak. Load it into the database,
-            then run a config against it.
+            Only datasets uploaded through Guardrails Dataset are listed here. Upload a JSON dataset
+            and activate a version to evaluate it.
           </p>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => void onSeedDataset()}
-          >
-            Load bundled golden dataset
-          </button>
-          <p className="gr-eval-empty-hint">
-            You can also upload your own JSON file in the panel below.
-          </p>
+          <Link to="/guardrails/dataset" className="btn btn-primary">
+            Go to Guardrails Dataset
+          </Link>
         </div>
       )}
 
@@ -459,26 +426,6 @@ export default function GuardrailsEvaluationPage() {
             <h3 className="panel-title">Golden dataset</h3>
           </div>
           <div className="gr-eval-panel-body">
-            <label className="field" htmlFor="gr-eval-upload">
-              <span className="field-label">Upload JSON</span>
-              <input
-                id="gr-eval-upload"
-                type="file"
-                accept="application/json,.json"
-                disabled={busy}
-                onChange={(e) => void onUpload(e.target.files?.[0] ?? null)}
-              />
-            </label>
-            <label className="field gr-eval-check-field" htmlFor="gr-eval-replace">
-              <input
-                id="gr-eval-replace"
-                type="checkbox"
-                checked={replaceOnUpload}
-                onChange={(e) => setReplaceOnUpload(e.target.checked)}
-              />
-              <span className="muted">Replace if name already exists</span>
-            </label>
-
             <label className="field" htmlFor="gr-eval-dataset">
               <span className="field-label">Dataset</span>
               <select
@@ -498,20 +445,10 @@ export default function GuardrailsEvaluationPage() {
                 ))}
               </select>
             </label>
-
-            {selectedDatasetId && (
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost gr-eval-delete"
-                disabled={busy}
-                onClick={() => {
-                  const ds = datasets.find((d) => d.dataset_id === selectedDatasetId);
-                  if (ds) setPendingDelete(ds);
-                }}
-              >
-                Delete dataset
-              </button>
-            )}
+            <p className="gr-eval-hint">
+              Datasets are managed on the{" "}
+              <Link to="/guardrails/dataset">Guardrails Dataset</Link> page.
+            </p>
           </div>
         </div>
 
@@ -520,14 +457,32 @@ export default function GuardrailsEvaluationPage() {
             <h3 className="panel-title">Chat guardrails config</h3>
           </div>
           <div className="gr-eval-panel-body">
+            <label className="field" htmlFor="gr-eval-pipeline">
+              <span className="field-label">Pipeline</span>
+              <select
+                id="gr-eval-pipeline"
+                value={pipelineSlug}
+                onChange={(e) => setPipelineSlug(e.target.value)}
+              >
+                <option value="">Select pipeline…</option>
+                {pipelines.map((p) => (
+                  <option key={p.id} value={p.slug ?? ""}>
+                    {p.name}
+                    {p.slug ? ` (${p.slug})` : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+
             <label className="field" htmlFor="gr-eval-config">
-              <span className="field-label">Saved config from database</span>
+              <span className="field-label">Saved config from Guard Config</span>
               <select
                 id="gr-eval-config"
                 value={selectedConfigId}
+                disabled={configsLoading || configs.length === 0}
                 onChange={(e) => setSelectedConfigId(e.target.value)}
               >
-                <option value="">Select config…</option>
+                <option value="">{configsLoading ? "Loading configs…" : "Select config…"}</option>
                 {configs.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name}
@@ -536,9 +491,17 @@ export default function GuardrailsEvaluationPage() {
               </select>
             </label>
 
-            {configs.length === 0 && (
+            {selectedPipeline && (
               <p className="gr-eval-hint">
-                No configs yet. Create one under Guard Config — the same list Chat uses.
+                Loaded from Guard Config for Knowledge Product{" "}
+                {selectedPipeline.knowledge_product?.name || selectedKpId || "of the selected pipeline"}.
+              </p>
+            )}
+
+            {!configsLoading && configs.length === 0 && (
+              <p className="gr-eval-hint">
+                No active config for this pipeline's Knowledge Product. Create or import one on the
+                Guard Config page.
               </p>
             )}
 
@@ -595,34 +558,30 @@ export default function GuardrailsEvaluationPage() {
               </p>
             </fieldset>
 
-            {runMode !== "service" && (
-              <label className="field" htmlFor="gr-eval-pipeline">
-                <span className="field-label">Pipeline</span>
-                <select
-                  id="gr-eval-pipeline"
-                  value={pipelineSlug}
-                  onChange={(e) => setPipelineSlug(e.target.value)}
-                >
-                  <option value="">Select pipeline…</option>
-                  {pipelines.map((p) => (
-                    <option key={p.id} value={p.slug ?? ""}>
-                      {p.name}
-                      {p.slug ? ` (${p.slug})` : ""}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
+            <label className="field" htmlFor="gr-eval-sample-size">
+              <span className="field-label">Random rows</span>
+              <input
+                id="gr-eval-sample-size"
+                className="input"
+                type="number"
+                min={1}
+                max={500}
+                step={1}
+                value={sampleSize}
+                onChange={(e) =>
+                  setSampleSize(Math.max(1, Math.min(500, Math.trunc(Number(e.target.value)) || 1)))
+                }
+              />
+              <span className="gr-eval-hint">
+                Number of rows sampled for the run (default 5). If the dataset has fewer rows, all
+                rows are evaluated.
+              </span>
+            </label>
 
             <button
               type="button"
               className="btn btn-primary gr-eval-run-btn"
-              disabled={
-                busy ||
-                !selectedDatasetId ||
-                !selectedConfigId ||
-                (runMode !== "service" && !pipelineSlug)
-              }
+              disabled={busy || !selectedDatasetId || !selectedConfigId || !pipelineSlug}
               onClick={() => void onStartRun()}
             >
               {running && <span className="gr-spinner" aria-hidden />}
@@ -649,9 +608,20 @@ export default function GuardrailsEvaluationPage() {
       <div className="panel gr-eval-panel">
         <div className="panel-header">
           <h3 className="panel-title">Runs</h3>
-          <span className="gr-eval-count">
-            {runsCount === 1 ? "1 run" : `${runsCount} runs`}
-          </span>
+          <div className="gr-eval-actions">
+            <span className="gr-eval-count">
+              {runsRequested ? (runsCount === 1 ? "1 run" : `${runsCount} runs`) : "Not loaded"}
+            </span>
+            <button
+              id="gr-eval-view-runs"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={busy || runsLoading || !selectedDatasetId || !pipelineSlug || !selectedConfigId}
+              onClick={() => void onViewRuns()}
+            >
+              {runsLoading ? "Loading…" : "View Runs"}
+            </button>
+          </div>
         </div>
         <div className="repo-table-wrap">
           <table className="repo-table">
@@ -669,11 +639,21 @@ export default function GuardrailsEvaluationPage() {
               {runs.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="gr-runs-empty">
-                    <span>No runs yet for this dataset.</span>
-                    <span className="muted">
-                      Pick a config above and select Start guardrails evaluation. Service mode
-                      takes about a minute. Pipeline mode runs a whole chat turn per row.
-                    </span>
+                    {runsRequested ? (
+                      <>
+                        <span>No runs for this dataset, pipeline, and guardrails config.</span>
+                        <span className="muted">
+                          Change a selection or start a guardrails evaluation.
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <span>Select a dataset, pipeline, and guardrails config, then press View Runs.</span>
+                        <span className="muted">
+                          Runs are shown only for the selected dataset, pipeline, and config.
+                        </span>
+                      </>
+                    )}
                   </td>
                 </tr>
               ) : (
@@ -912,50 +892,6 @@ export default function GuardrailsEvaluationPage() {
         </>
       )}
 
-      {pendingDelete && (
-        <div
-          className="modal-overlay"
-          role="presentation"
-          onClick={() => { if (!deleting) setPendingDelete(null); }}
-          onKeyDown={(e) => { if (e.key === "Escape" && !deleting) setPendingDelete(null); }}
-        >
-          <div
-            className="modal-panel modal-panel--sm"
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby="gr-eval-delete-title"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="modal-header">
-              <h3 className="modal-title" id="gr-eval-delete-title">Delete this golden dataset?</h3>
-            </div>
-            <div className="modal-body">
-              <p className="gr-modal-body">
-                <strong>{pendingDelete.name}</strong> and every run recorded against it are
-                removed. This cannot be undone.
-              </p>
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn btn-sm btn-secondary"
-                onClick={() => setPendingDelete(null)}
-                disabled={deleting}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-danger"
-                onClick={() => void runDelete()}
-                disabled={deleting}
-              >
-                {deleting ? "Deleting…" : "Delete"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

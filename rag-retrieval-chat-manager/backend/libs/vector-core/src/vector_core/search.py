@@ -13,6 +13,8 @@ from vector_core.sparse_client import get_sparse_embedding_client
 
 logger = logging.getLogger(__name__)
 
+_SEARCH_EXCLUDED_PAYLOAD_KEYS = ("image_base64", "image")
+
 
 def search_scrape_chunks(
     settings: Settings,
@@ -52,6 +54,10 @@ def search_scrape_chunks(
         limit=limit,
         mode=mode,
         query_filter=query_filter,
+        # Page images are large and are read from MinIO only for the few chunks
+        # that reach a vision model. Sending them in every search response costs
+        # tens of megabytes per turn.
+        exclude_payload_keys=_SEARCH_EXCLUDED_PAYLOAD_KEYS,
     )
 
     results: list[dict[str, object]] = []
@@ -111,6 +117,7 @@ async def search_scrape_chunks_async(
         limit=limit,
         mode=mode,
         query_filter=query_filter,
+        exclude_payload_keys=_SEARCH_EXCLUDED_PAYLOAD_KEYS,
     )
 
     results: list[dict[str, object]] = []

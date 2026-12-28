@@ -7,6 +7,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from rag_db.models.guardrails import (
+    GuardrailsDatasetProfile,
+    GuardrailsDatasetVersion,
     GuardrailsEvalRun,
     GuardrailsEvalRunItem,
     GuardrailsGoldenDataset,
@@ -17,6 +19,143 @@ from rag_db.models.guardrails import (
 class GuardrailsEvaluationRepository:
     def __init__(self, session: Session) -> None:
         self._session = session
+
+    # ── Versioned dataset profiles ────────────────────────────────────────
+
+    def list_profiles(self) -> list[GuardrailsDatasetProfile]:
+        stmt = select(GuardrailsDatasetProfile).order_by(
+            GuardrailsDatasetProfile.created_at.asc(), GuardrailsDatasetProfile.id.asc()
+        )
+        return list(self._session.scalars(stmt).all())
+
+    def get_profile(self, profile_id: uuid.UUID) -> GuardrailsDatasetProfile | None:
+        return self._session.get(GuardrailsDatasetProfile, profile_id)
+
+    def get_profile_by_name(self, name: str) -> GuardrailsDatasetProfile | None:
+        return self._session.scalars(
+            select(GuardrailsDatasetProfile).where(GuardrailsDatasetProfile.name == name)
+        ).first()
+
+    def count_versions(self, profile_id: uuid.UUID) -> int:
+        return (
+            self._session.scalar(
+                select(func.count())
+                .select_from(GuardrailsDatasetVersion)
+                .where(GuardrailsDatasetVersion.profile_id == profile_id)
+            )
+            or 0
+        )
+
+    def create_profile(self, **fields: Any) -> GuardrailsDatasetProfile:
+        profile = GuardrailsDatasetProfile(**fields)
+        self._session.add(profile)
+        self._session.flush()
+        return profile
+
+    def delete_profile(self, profile_id: uuid.UUID) -> None:
+        profile = self.get_profile(profile_id)
+        if profile:
+            self._session.delete(profile)
+            self._session.flush()
+
+    def list_versions(self, profile_id: uuid.UUID) -> list[GuardrailsDatasetVersion]:
+        stmt = (
+            select(GuardrailsDatasetVersion)
+            .where(GuardrailsDatasetVersion.profile_id == profile_id)
+            .order_by(GuardrailsDatasetVersion.version_no.desc())
+        )
+        return list(self._session.scalars(stmt).all())
+
+    def get_version(self, version_id: uuid.UUID) -> GuardrailsDatasetVersion | None:
+        return self._session.get(GuardrailsDatasetVersion, version_id)
+
+    def next_version_no(self, profile_id: uuid.UUID) -> int:
+        highest = self._session.scalar(
+            select(func.max(GuardrailsDatasetVersion.version_no)).where(
+                GuardrailsDatasetVersion.profile_id == profile_id
+            )
+        )
+        return (highest or 0) + 1
+
+    def create_version(self, **fields: Any) -> GuardrailsDatasetVersion:
+        version = GuardrailsDatasetVersion(**fields)
+        self._session.add(version)
+        self._session.flush()
+        return version
+
+    def activate_version(self, version_id: uuid.UUID) -> GuardrailsDatasetVersion | None:
+        version = self.get_version(version_id)
+        if version is None:
+            return None
+        self._session.query(GuardrailsDatasetVersion).filter(
+            GuardrailsDatasetVersion.profile_id == version.profile_id,
+            GuardrailsDatasetVersion.id != version.id,
+        ).update({GuardrailsDatasetVersion.is_active: False}, synchronize_session=False)
+        version.is_active = True
+        self._session.flush()
+        return version
+
+    def delete_version(self, version_id: uuid.UUID) -> None:
+        version = self.get_version(version_id)
+        if version:
+            self._session.delete(version)
+            self._session.flush()
+
+    def dataset_for_version(self, version_id: uuid.UUID) -> GuardrailsGoldenDataset | None:
+        return self._session.scalars(
+            select(GuardrailsGoldenDataset)
+            .where(GuardrailsGoldenDataset.version_id == version_id)
+            .order_by(GuardrailsGoldenDataset.created_at.desc())
+        ).first()
+
+    def replace_version_dataset(
+        self,
+        *,
+        profile_id: uuid.UUID,
+        version_id: uuid.UUID,
+        name: str,
+        description: str | None,
+        items: list[dict[str, Any]],
+        storage_bucket: str,
+        storage_key: str,
+        original_filename: str,
+        source_format: str,
+    ) -> tuple[GuardrailsGoldenDataset, tuple[str, str] | None]:
+        previous = self.dataset_for_version(version_id)
+        replaced: tuple[str, str] | None = None
+        if previous is not None:
+            if previous.storage_bucket and previous.storage_key:
+                replaced = (previous.storage_bucket, previous.storage_key)
+            self._session.delete(previous)
+            self._session.flush()
+
+        dataset = GuardrailsGoldenDataset(
+            name=name,
+            description=description,
+            profile_id=profile_id,
+            version_id=version_id,
+            storage_bucket=storage_bucket,
+            storage_key=storage_key,
+            original_filename=original_filename,
+            source_format=source_format,
+            row_count=len(items),
+        )
+        self._session.add(dataset)
+        self._session.flush()
+        for item in items:
+            self._session.add(
+                GuardrailsGoldenDatasetItem(
+                    dataset_id=dataset.id,
+                    text=item.get("text", ""),
+                    phase=item.get("phase", "input"),
+                    expected_blocked=item.get("expected_blocked", False),
+                    expected_guard=item.get("expected_guard"),
+                    category=item.get("category"),
+                    metadata_=item.get("metadata", {}),
+                )
+            )
+        self._session.flush()
+        return dataset, replaced
 
     def import_dataset(
         self,
@@ -56,8 +195,11 @@ class GuardrailsEvaluationRepository:
 
         return dataset
 
-    def list_datasets(self) -> list[GuardrailsGoldenDataset]:
-        stmt = select(GuardrailsGoldenDataset).order_by(GuardrailsGoldenDataset.created_at.desc())
+    def list_datasets(self, versioned_only: bool = False) -> list[GuardrailsGoldenDataset]:
+        stmt = select(GuardrailsGoldenDataset)
+        if versioned_only:
+            stmt = stmt.where(GuardrailsGoldenDataset.version_id.is_not(None))
+        stmt = stmt.order_by(GuardrailsGoldenDataset.created_at.desc())
         return list(self._session.scalars(stmt).all())
 
     def get_dataset(self, dataset_id: uuid.UUID) -> GuardrailsGoldenDataset | None:
@@ -167,11 +309,21 @@ class GuardrailsEvaluationRepository:
         return self._session.get(GuardrailsEvalRun, run_id)
 
     def list_runs_for_dataset(
-        self, dataset_id: uuid.UUID, skip: int = 0, limit: int = 20
+        self,
+        dataset_id: uuid.UUID,
+        skip: int = 0,
+        limit: int = 20,
+        *,
+        pipeline_slug: str | None = None,
+        config_id: uuid.UUID | None = None,
     ) -> tuple[list[GuardrailsEvalRun], int]:
         # The run row carries the dataset id. Filtering on the dataset table instead returned
         # every run in the table, because the dataset row is a single row to join against.
         stmt = select(GuardrailsEvalRun).where(GuardrailsEvalRun.dataset_id == dataset_id)
+        if pipeline_slug:
+            stmt = stmt.where(GuardrailsEvalRun.pipeline_slug == pipeline_slug)
+        if config_id is not None:
+            stmt = stmt.where(GuardrailsEvalRun.config_id == config_id)
         count_stmt = select(func.count()).select_from(stmt.subquery())
         total = self._session.scalar(count_stmt) or 0
 

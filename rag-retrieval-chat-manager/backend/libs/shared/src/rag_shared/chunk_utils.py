@@ -38,6 +38,27 @@ def passage_text_for_chunk(chunk: ChunkLike) -> str:
     return chunk.content
 
 
+def vision_image_uris(chunks: list[ChunkLike]) -> list[str]:
+    """The image data URIs that reach the vision model, in the order they are sent."""
+    uris: list[str] = []
+    for chunk in chunks:
+        if not is_image_chunk(chunk):
+            continue
+        uri = image_data_uri(chunk)
+        if uri:
+            uris.append(uri)
+    return uris
+
+
+def generation_evidence_chunks(chunks: list[ChunkLike]) -> list[ChunkLike]:
+    """The chunks the generator actually reads: every text chunk and every usable image."""
+    evidence: list[ChunkLike] = []
+    for chunk in chunks:
+        if not is_image_chunk(chunk) or image_data_uri(chunk):
+            evidence.append(chunk)
+    return evidence
+
+
 def split_chunks(chunks: list[ChunkLike]) -> tuple[list[ChunkLike], list[ChunkLike]]:
     text_chunks: list[ChunkLike] = []
     image_chunks: list[ChunkLike] = []

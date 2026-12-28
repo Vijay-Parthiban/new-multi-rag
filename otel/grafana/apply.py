@@ -12,7 +12,7 @@ Environment (or flags):
   GRAFANA_PROM_DS_UID     Prometheus datasource UID (default: first prometheus)
   GRAFANA_LOKI_DS_UID     Loki datasource UID (default: first loki; logs panels are
                           dropped when missing)
-  GRAFANA_TEMPO_DS_UID    Tempo datasource UID (reserved for links; not required)
+  GRAFANA_TEMPO_DS_UID    Tempo datasource UID (for the Traces dashboard; not required)
   GRAFANA_ALERT_WEBHOOK_URL   optional webhook contact point
   GRAFANA_ALERT_WEBHOOK_NAME  optional contact-point name
 

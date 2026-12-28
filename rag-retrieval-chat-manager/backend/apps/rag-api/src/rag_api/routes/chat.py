@@ -18,7 +18,12 @@ from rag_db.models.chat import ChatPipelineTrace
 from rag_db.repositories.chat_repository import ChatRepository
 from rag_db.repositories.guardrails_repository import GuardrailsRepository
 from rag_db.services.database import get_session_factory
-from rag_shared.chunk_utils import is_image_chunk, passage_text_for_chunk
+from rag_shared.chunk_utils import (
+    generation_evidence_chunks,
+    is_image_chunk,
+    passage_text_for_chunk,
+    vision_image_uris,
+)
 from rag_shared.config import Settings, get_settings
 from rag_shared.guardrails_client import check_blocked, run_guardrails_phase, template_guardrails
 from rag_shared.metrics import record_chat, record_guardrail_block
@@ -547,6 +552,7 @@ def _run_guardrails(
     chat_message_id: uuid.UUID | None = None,
     span=None,
     chunks: list[str] | None = None,
+    images: list[str] | None = None,
     template_policy: str | None = None,
 ) -> tuple[bool, str | None, dict, list[str] | None, str | None]:
     """
@@ -600,6 +606,7 @@ def _run_guardrails(
             query=query,
             answer=response,
             chunks=chunks,
+            images=images,
         )
         if outcome["skipped"]:
             # No guard in this config belongs to this phase, so there is nothing to record.
@@ -637,6 +644,36 @@ def _run_guardrails(
 def _passage_text(chunk: RerankedChunk) -> str:
     """The text a guardrail reads for one passage. An image chunk is judged by its caption."""
     return passage_text_for_chunk(chunk) if is_image_chunk(chunk) else chunk.content
+
+
+def _guard_evidence(chunks: list[Any]) -> tuple[list[str], list[str]]:
+    """The passages and page images the answer was generated from, for the fact check."""
+    normalized = [
+        raw if isinstance(raw, RerankedChunk) else RerankedChunk.model_validate(raw)
+        for raw in chunks or []
+    ]
+    evidence = generation_evidence_chunks(normalized)
+    return _chunk_texts(evidence), vision_image_uris(evidence)
+
+
+def _public_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Stream metadata with page-image bytes removed; citations still carry their locators."""
+    out = dict(metadata)
+    for key in ("retrieved_chunks", "reranked_chunks", "pre_grade_chunks"):
+        chunks = out.get(key)
+        if not isinstance(chunks, list):
+            continue
+        stripped: list[Any] = []
+        for raw in chunks:
+            if isinstance(raw, dict):
+                meta = dict(raw.get("metadata") or {})
+                meta.pop("image_base64", None)
+                meta.pop("image", None)
+                stripped.append({**raw, "metadata": meta})
+            else:
+                stripped.append(raw)
+        out[key] = stripped
+    return out
 
 
 def _chunk_texts(chunks: list[Any]) -> list[str]:
@@ -891,6 +928,7 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
         latency_ms["route"] = effective_route
         set_span_attr(span, "route", effective_route)
         if _governed(body):
+            guard_chunks, guard_images = _guard_evidence(result.reranked_chunks)
             blocked, guard, _, _, fixed = _run_guardrails(
                 settings=settings,
                 config_id=body.guardrails_config_id,
@@ -900,8 +938,10 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
                 query=body.query,
                 response=answer,
                 span=span,
-                # The fact check scores the answer against the passages it came from.
-                chunks=_chunk_texts(result.reranked_chunks),
+                # The fact check scores the answer against the passages and page images
+                # the generator actually used.
+                chunks=guard_chunks,
+                images=guard_images,
             )
             if blocked:
                 answer = _blocked_answer(guard, "output")
@@ -932,6 +972,7 @@ def chat(request: Request, body: ChatRequest) -> ChatResponse:
             pipeline_snapshot=pipeline_snapshot,
             queue=queue,
             session_id=turn_session_id,
+            trace_mode=trace_mode,
             source_type=source_type,
             source_id=source_id,
             query=body.query,
@@ -1148,7 +1189,7 @@ async def chat_stream(request: Request, body: ChatRequest):
                         if event.content:
                             payload["content"] = event.content
                         if event.metadata:
-                            payload["metadata"] = event.metadata
+                            payload["metadata"] = _public_metadata(event.metadata)
                         _emit(f"data: {json.dumps(payload)}\n\n")
                 except GuardrailBlocked as exc:
                     # A retrieval-phase guardrail stopped the turn before the model saw the
@@ -1199,6 +1240,7 @@ async def chat_stream(request: Request, body: ChatRequest):
 
                 # ── Guardrails: output validation (stream) ───────
                 if governed:
+                    guard_chunks, guard_images = _guard_evidence(reranked_chunks)
                     out_blocked, out_guard, _, _, out_fixed = _run_guardrails(
                         settings=settings,
                         config_id=body.guardrails_config_id,
@@ -1208,8 +1250,10 @@ async def chat_stream(request: Request, body: ChatRequest):
                         query=body.query,
                         response=answer,
                         span=span,
-                        # The fact check scores the answer against the passages it came from.
-                        chunks=_chunk_texts(reranked_chunks),
+                        # The fact check scores the answer against the passages and page
+                        # images the generator actually used.
+                        chunks=guard_chunks,
+                        images=guard_images,
                     )
                     if out_blocked:
                         answer = _blocked_answer(out_guard, "output")
@@ -1222,7 +1266,7 @@ async def chat_stream(request: Request, body: ChatRequest):
                 if governed and not out_blocked:
                     if answer:
                         _emit(f'data: {json.dumps({"type": "token", "content": answer})}\n\n')
-                    done_metadata = {**final_metadata, "answer": answer}
+                    done_metadata = _public_metadata({**final_metadata, "answer": answer})
                     _emit(f'data: {json.dumps({"type": "done", "metadata": done_metadata})}\n\n')
 
                 record_chat(

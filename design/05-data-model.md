@@ -73,7 +73,7 @@ rows live in the retrieval database, and the ingestion database must not depend 
 | Table | Purpose | Key columns | Relationships |
 |---|---|---|---|
 | `dataset_profiles` | Dataset Fabric profile: purpose plus the pipeline it grades | `id`, `name` unique, `description`, `pipeline_slug` indexed, `pipeline_name`, `knowledge_product_id` string, `knowledge_product_name` | 1-N `golden_datasets`; referenced by `synthetic_dataset_profiles.fabric_profile_id` |
-| `synthetic_dataset_profiles` | Authoring profile for one Knowledge Product; `source` separates generated from uploaded profiles and `profile_type` selects Core or pipeline-linked strategy profile | `id`, `name`, `source` (`synthetic`/`manual`), `profile_type` (`core`/`strategy`), `description`, `knowledge_product_id` string indexed, `knowledge_product_name`, `qdrant_collection`, `fabric_profile_id` FK SET NULL, `pipeline_slug`, `pipeline_name`, `pipeline_strategy`; unique (`name`, `source`); partial unique `(knowledge_product_id, source)` where `profile_type = 'core'` (`uq_synthetic_profile_core`) | 1-N `synthetic_dataset_versions` (cascade); N-1 `dataset_profiles` |
+| `synthetic_dataset_profiles` | Authoring profile for one Knowledge Product; `source` separates generated from uploaded profiles and `profile_type` selects Core or pipeline-linked strategy profile; archiving stamps `archived_at` when its Knowledge Product is deleted | `id`, `name`, `source` (`synthetic`/`manual`), `profile_type` (`core`/`strategy`), `description`, `knowledge_product_id` string indexed, `knowledge_product_name`, `qdrant_collection`, optional `fabric_profile_id` FK SET NULL, `pipeline_slug`, `pipeline_name`, `pipeline_strategy`, `archived_at` nullable; unique (`name`, `source`); partial unique `(knowledge_product_id, source)` where `profile_type = 'core'` (`uq_synthetic_profile_core`) | 1-N `synthetic_dataset_versions` (cascade); optional N-1 `dataset_profiles` |
 | `synthetic_dataset_versions` | One generation or upload slot; holds config, progress and row counts | `id`, `profile_id` FK cascade, `version_no`, `description`, `status` (queued/running/completed/failed), `config` JSONB, `progress` JSONB, `fabric_profile_id` FK SET NULL, `error_message`, `is_active`, `row_count_single`, `row_count_multi`, `started_at`, `completed_at`; unique (`profile_id`, `version_no`) | N-1 `synthetic_dataset_profiles`; 1-N `golden_datasets` |
 
 ### 3.3 Golden datasets and evaluation
@@ -89,20 +89,22 @@ rows live in the retrieval database, and the ingestion database must not depend 
 
 | Table | Purpose | Key columns | Relationships |
 |---|---|---|---|
-| `guard_libraries` | One Git-backed guard-config repository per Knowledge Product | `id`, `knowledge_product_id` unique indexed, `knowledge_product_name`, timestamps | 1-N `guard_library_versions` |
+| `guard_libraries` | One Git-backed guard-config repository per Knowledge Product; archiving stamps `archived_at` | `id`, `knowledge_product_id` unique indexed, `knowledge_product_name`, `archived_at` nullable, timestamps | 1-N `guard_library_versions` |
 | `guard_library_versions` | Editable `v<N>` guard-config snapshot index with a separate active pointer | `id`, `library_id` FK cascade, `version_no`, `commit_sha`, `tag` (`v<N>`), `message`, `author`, `config_count`, `change_summary` JSONB, `is_active`, `created_at`; unique `(library_id, version_no)`, `(library_id, commit_sha)`, partial unique active version | N-1 `guard_libraries` |
 | `guardrails_configs` | Materialized active guard config: named guard list, per-guard settings and phase mode; shared judge choice is stored as each model-taking guard's `settings[guard].model` | `id`, `name`, `slug`, `description`, `guards` JSONB, `settings` JSONB, `mode` (`input`/`output`/`both`), `is_active`, `knowledge_product_id` nullable (null = legacy global) | 1-N `guardrails_traces`; referenced by `guardrails_eval_runs`; replaced on guard-library activation and active-version edits |
 | `guardrails_traces` | The verdicts one phase wrote for one turn or one eval row | `id`, `config_id` FK SET NULL, `chat_message_id` (no FK), `query`, `response`, `blocked`, `blocked_by_guard`, `blocked_on`, `guard_results` JSONB | N-1 `guardrails_configs` |
-| `guardrails_golden_datasets` | A labelled guard dataset | `id`, `name` unique, `description` | 1-N items and runs (cascade) |
+| `guardrails_dataset_profiles` | Named guardrails upload profile (independent of a Knowledge Product) | `id`, `name` unique, `description`, `created_at`, `updated_at` | 1-N `guardrails_dataset_versions` (cascade) |
+| `guardrails_dataset_versions` | Numbered slot in a guardrails dataset profile; at most one JSON dataset file | `id`, `profile_id` FK cascade, `version_no`, `description`, `status` (`empty`/`completed`/`failed`), `is_active`, `row_count`, `created_at`; unique (`profile_id`, `version_no`) | N-1 profile; 1 dataset |
+| `guardrails_golden_datasets` | A labelled guard dataset; versioned uploads carry the profile/version links and storage metadata | `id`, `name` unique, `description`, `profile_id` FK SET NULL indexed, `version_id` FK SET NULL indexed, `storage_bucket`, `storage_key`, `original_filename`, `source_format`, `row_count`, `created_at` | optionally N-1 profile/version; 1-N items and runs (cascade) |
 | `guardrails_golden_dataset_items` | One labelled text with phase and expected outcome; pipeline extras live in `metadata` | `id`, `dataset_id` FK cascade, `text`, `phase`, `expected_blocked`, `expected_guard`, `category`, `metadata` JSONB | N-1 `guardrails_golden_datasets` |
-| `guardrails_eval_runs` | One guard run with a config snapshot, mode and optional pipeline | `id`, `dataset_id` FK cascade, `config_id` FK cascade, `status`, `mode` (`service`/`pipeline`), `pipeline_slug`, `config_snapshot` JSONB, `aggregate_metrics` JSONB, `error_message`, `started_at`, `completed_at` | N-1 dataset and config; 1-N items (cascade) |
+| `guardrails_eval_runs` | One guard run with a config snapshot, mode, optional pipeline and sampled row count | `id`, `dataset_id` FK cascade, `config_id` FK cascade, `status`, `mode` (`service`/`pipeline`), `pipeline_slug`, `config_snapshot` JSONB (includes `sample_size`), `aggregate_metrics` JSONB, `error_message`, `started_at`, `completed_at` | N-1 dataset and config; 1-N items (cascade) |
 | `guardrails_eval_run_items` | Per-row expected vs actual, guard correctness and reserved extras | `id`, `run_id` FK cascade, `dataset_item_id` (no FK), `status`, `skipped`, `skip_reason`, `expected_blocked`, `expected_guard`, `actual_blocked`, `actual_guard`, `correct_block`, `correct_guard`, `guard_results` JSONB (`__mode`, `__blocked_on`, `__masked_leaks`, `__latency_ms`, `__missed_flags`, `__unexpected_flags`, `__unverified_flags`), `error_message` | N-1 `guardrails_eval_runs` |
 
 ### 3.5 Prompts
 
 | Table | Purpose | Key columns | Relationships |
 |---|---|---|---|
-| `prompt_libraries` | One Git-backed prompt repository per Knowledge Product | `id`, `knowledge_product_id` unique indexed, `knowledge_product_name`, timestamps | 1-N `prompt_library_versions` |
+| `prompt_libraries` | One Git-backed prompt repository per Knowledge Product; archiving stamps `archived_at` | `id`, `knowledge_product_id` unique indexed, `knowledge_product_name`, `archived_at` nullable, timestamps | 1-N `prompt_library_versions` |
 | `prompt_library_versions` | Editable `v<N>` snapshot index: each version owns a Git branch `version-v<N>` and moving tag, with a separate active pointer | `id`, `library_id` FK cascade, `version_no`, `commit_sha` (latest commit for the version), `tag`, `message`, `author`, `template_count`, `change_summary` JSONB, `is_active`, `created_at`; unique `(library_id, version_no)` and `(library_id, commit_sha)`; partial unique active per library | N-1 `prompt_libraries` |
 | `prompt_templates` | The active materialized system messages a pipeline can attach; legacy global rows keep `knowledge_product_id = NULL` | `id`, `name` (unique per Knowledge Product/global scope), `description`, `content`, `knowledge_product_id`, `slug`, timestamps | none; `pipelines.prompt_template_id` names it by UUID; active-version edits and activation replace the Knowledge Product's rows from that version's Git snapshot |
 
@@ -154,6 +156,7 @@ conversation_turns (standalone; message_id is a soft pointer)
 guard_libraries 1─N guard_library_versions
 guardrails_configs 1─N guardrails_traces
 prompt_libraries 1─N prompt_library_versions
+guardrails_dataset_profiles 1─N guardrails_dataset_versions 1─N guardrails_golden_datasets
 guardrails_golden_datasets 1─N guardrails_golden_dataset_items
 guardrails_golden_datasets 1─N guardrails_eval_runs 1─N guardrails_eval_run_items
 guardrails_configs        1─N guardrails_eval_runs
@@ -187,12 +190,15 @@ intact.
 
 - One linear Alembic chain per database, one revision per change, a docstring that states why.
 - Retrieval: `rag-retrieval-chat-manager/backend/libs/database/alembic/versions`, revisions
-  `001`-`020`; head `020_guard_libraries.py`. `016_guardrails_eval_mode` added
+  `001`-`022`; head `022_guardrails_dataset_versions.py`. `016_guardrails_eval_mode` added
   `guardrails_eval_runs.mode` and `pipeline_slug`; `017_golden_dataset_reference_contexts` added
   and backfilled `reference_contexts`; `018_prompt_libraries` added prompt library/version tables;
   `019_dataset_profile_strategy` added `profile_type`, `pipeline_strategy` and the unique Core
   index; `020_guard_libraries` added guard library/version tables plus `knowledge_product_id` and
-  `slug` on `guardrails_configs`. Run `uv run rag-db-migrate` from `backend/`.
+  `slug` on `guardrails_configs`; `021_archive_state` added `archived_at` to prompt libraries,
+  guard libraries and synthetic/manual dataset profiles; `022_guardrails_dataset_versions` added
+  guardrails dataset profile/version tables and `profile_id`/`version_id`/storage columns on
+  `guardrails_golden_datasets`. Run `uv run rag-db-migrate` from `backend/`.
 - Ingestion: `rag-ingestion-manager/backend/alembic/versions`, revisions `001`-`021`; head
   `021_structured_strategy.py`. `020_adaptive_strategy` and `021_structured_strategy` added the
   `adaptive` and `structured` `RagStrategy` enum values. Run `uv run ingestion-db-migrate` from
@@ -234,8 +240,8 @@ keeps those names for life; changing the name does not rename a store.
 - [ ] All ingestion and retrieval tables documented above exist with the columns named above.
 - [ ] `knowledge_product_files` is the fanout ledger, unique on (product, source, file_key).
 - [ ] `golden_datasets` is the only table the evaluator reads, and `version_id` links it back.
-- [ ] `golden_dataset_items.reference_contexts` exists and is backfilled (`017`); `guardrails_eval_runs.mode` and `pipeline_slug` exist (`016`); prompt libraries (`018`), dataset profile strategy (`019`) and guard libraries (`020`) exist.
-- [ ] Ingestion migrations reach head `021`, linear, one revision per change.
+- [ ] `golden_dataset_items.reference_contexts` exists and is backfilled (`017`); `guardrails_eval_runs.mode` and `pipeline_slug` exist (`016`); prompt libraries (`018`), dataset profile strategy (`019`), guard libraries (`020`), archive timestamps (`021`) and guardrails dataset profiles/versions (`022`) exist.
+- [ ] Retrieval migrations reach head `022`, linear, one revision per change; ingestion reaches head `021`.
 - [ ] Structured files create tables beside `chunks` and metadata in `_structured_tables`; purge drops those tables.
 - [ ] Guard libraries have one active version per Knowledge Product; activation materializes `guardrails_configs`.
 - [ ] Product store names are `kp_<slug>_<id8>` in Qdrant, OpenSearch and Postgres.

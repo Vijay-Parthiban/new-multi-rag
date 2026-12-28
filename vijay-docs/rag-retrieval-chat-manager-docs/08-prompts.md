@@ -23,6 +23,10 @@ The **Pipelines** page requests prompt templates for the selected Knowledge Prod
 with a prompt library, only the templates of its **active version** are returned; templates from
 inactive versions never appear in the Create Pipeline or Edit Pipeline dropdown.
 
+Prompt libraries whose Knowledge Product was deleted are stamped `archived_at` and leave the
+normal picker. The page's `Archived` link opens `/archived/prompts`, where archived versions can be
+inspected and permanently deleted.
+
 ## 2. UI layout and sections
 
 ```

@@ -31,6 +31,11 @@ from eval_core.dataset_schema import (
 from eval_core.ragas_client import TRIAD_METRICS
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field, ValidationError
+from shared_contracts.pipelines import (
+    MAX_RERANK_COUNT,
+    MAX_RETRIEVAL_COUNT,
+    retrieval_counts_error,
+)
 
 from rag_shared.config import Settings, get_settings
 from rag_shared.types import KpStrategy, SearchMode
@@ -75,10 +80,10 @@ class EvalRunConfig(BaseModel):
     """
 
     retrieval_mode: str | None = None
-    retrieve_limit: int | None = None
+    retrieve_limit: int | None = Field(default=None, ge=1, le=MAX_RETRIEVAL_COUNT)
     rerank_enabled: bool | None = None
     rerank_model: str | None = None
-    top_k: int | None = None
+    top_k: int | None = Field(default=None, ge=1, le=MAX_RERANK_COUNT)
     generation_model: str | None = None
     k_values: list[int] = Field(default_factory=lambda: [1, 3, 5, 10])
     # The stores to read. Filling these in runs the evaluation on one pipeline's configuration
@@ -586,6 +591,40 @@ class DatasetRunsResponse(BaseModel):
     count: int
 
 
+class LeaderboardRunItem(BaseModel):
+    run_id: uuid.UUID
+    dataset_id: uuid.UUID
+    dataset_name: str
+    dataset_kind: str
+    paired_dataset_id: uuid.UUID | None = None
+    paired_dataset_name: str | None = None
+    pipeline_slug: str | None = None
+    rag_strategy: str | None = None
+    status: str
+    config: dict = Field(default_factory=dict)
+    aggregate_metrics: dict | None = None
+    error_message: str | None = None
+    progress: EvalRunProgress = Field(default_factory=EvalRunProgress)
+    created_at: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+
+
+class LeaderboardResponse(BaseModel):
+    kind: str
+    count: int
+    items: list[LeaderboardRunItem]
+
+
+class LeaderboardCompareResponse(BaseModel):
+    run: LeaderboardRunItem
+    baseline: LeaderboardRunItem
+    matched_items: int
+    baseline_completed_items: int
+    candidate_completed_items: int
+    stages: dict[str, dict[str, MetricComparison]]
+
+
 class EvalRunItemResponse(BaseModel):
     item_id: uuid.UUID
     dataset_item_id: uuid.UUID
@@ -619,6 +658,104 @@ class EvalRunItemsResponse(BaseModel):
     run_id: uuid.UUID
     count: int
     items: list[EvalRunItemResponse]
+
+
+@router.get("/leaderboard", response_model=LeaderboardResponse)
+def get_leaderboard(
+    kind: Literal["single_turn", "multi_turn"] = Query(...),
+    pipeline_slugs: list[str] = Query(...),
+    settings: Settings = Depends(get_settings),
+) -> LeaderboardResponse:
+    """All runs of one dataset kind for the pipelines of one Knowledge Product."""
+    from rag_db.repositories.evaluation_repository import EvaluationRepository
+    from rag_db.services.database import get_session_factory
+
+    slugs = list(dict.fromkeys(s.strip() for s in pipeline_slugs if s and s.strip()))
+    if not slugs:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "NO_PIPELINES", "message": "Select at least one pipeline."},
+        )
+
+    session_factory = get_session_factory(settings)
+    with session_factory() as db:
+        repo = EvaluationRepository(db)
+        rows = repo.list_runs_for_leaderboard(slugs, kind)
+        items = [
+            _leaderboard_item(run, dataset, repo.get_run_progress(run.id))
+            for run, dataset in rows
+        ]
+    return LeaderboardResponse(kind=kind, count=len(items), items=items)
+
+
+@router.get("/leaderboard/compare", response_model=LeaderboardCompareResponse)
+def compare_leaderboard_runs(
+    run_id: uuid.UUID,
+    against: uuid.UUID = Query(...),
+    settings: Settings = Depends(get_settings),
+) -> LeaderboardCompareResponse:
+    """Compare two runs across strategy pipelines.
+
+    Pairwise statistics use the dataset rows both runs scored; runs with different
+    strategy datasets can still compare the shared Core rows and compare their aggregate
+    blocks directly.
+    """
+    from rag_db.repositories.evaluation_repository import EvaluationRepository
+    from rag_db.services.database import get_session_factory
+
+    if run_id == against:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "SAME_RUN", "message": "Pick two different runs to compare."},
+        )
+
+    session_factory = get_session_factory(settings)
+    with session_factory() as db:
+        repo = EvaluationRepository(db)
+        run = repo.get_run(run_id)
+        baseline = repo.get_run(against)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found")
+        if not baseline:
+            raise HTTPException(status_code=404, detail="Baseline run not found")
+        run_dataset = repo.get_dataset(run.dataset_id)
+        baseline_dataset = repo.get_dataset(baseline.dataset_id)
+        if (
+            run_dataset
+            and baseline_dataset
+            and run_dataset.kind != baseline_dataset.kind
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "DIFFERENT_KIND",
+                    "message": "Compare runs from the same single-turn or multi-turn dataset kind.",
+                },
+            )
+        run_progress = repo.get_run_progress(run.id)
+        baseline_progress = repo.get_run_progress(baseline.id)
+        base_rows = repo.completed_metric_blocks(baseline.id)
+        candidate_rows = repo.completed_metric_blocks(run.id)
+        candidate_item = _leaderboard_item(run, run_dataset, run_progress)
+        baseline_item = _leaderboard_item(baseline, baseline_dataset, baseline_progress)
+
+    seed = (run.config or {}).get("seed")
+    result = compare_run_blocks(
+        base_rows,
+        candidate_rows,
+        seed=seed if isinstance(seed, int) else 0,
+        # A leaderboard compare spans two full metric tables; 400 resamples keeps the
+        # paired CI/p usable while returning in about a second instead of ~9 seconds.
+        resamples=400,
+    )
+    return LeaderboardCompareResponse(
+        run=candidate_item,
+        baseline=baseline_item,
+        matched_items=result["matched_items"],
+        baseline_completed_items=result["baseline_items"],
+        candidate_completed_items=result["candidate_items"],
+        stages=result["stages"],
+    )
 
 
 @router.get("/datasets/{dataset_id}/runs", response_model=DatasetRunsResponse)
@@ -869,6 +1006,20 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
             updates["prompt_version_no"] = prompt.version_no
             updates["prompt_commit_sha"] = prompt.commit_sha
             updates["system_prompt"] = prompt.content
+
+    counts_error = retrieval_counts_error(
+        updates["retrieve_limit"], bool(updates["rerank_enabled"]), updates["top_k"]
+    )
+    if counts_error:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "INVALID_RETRIEVAL_COUNTS",
+                "message": counts_error,
+                "retrieval_count": updates["retrieve_limit"],
+                "rerank_count": updates["top_k"],
+            },
+        )
 
     # Resolve the two roles the proxy can outlive. A pipeline that still pins `nvidia-rerank`
     # or a deployment whose judge was retired would otherwise fail after retrieval, which
@@ -1154,6 +1305,76 @@ def _build_run_response(run, progress: dict, items: list | None = None) -> EvalR
         started_at=_dt_iso(run.started_at),
         completed_at=_dt_iso(run.completed_at),
         diagnosis=_run_diagnosis(items, run.config) if items else {},
+    )
+
+
+_LEADERBOARD_CONFIG_KEYS = (
+    "pipeline_slug",
+    "rag_strategy",
+    "retrieval_mode",
+    "retrieve_limit",
+    "rerank_enabled",
+    "rerank_model",
+    "top_k",
+    "generation_model",
+    "judge_model",
+    "judge_model_replaced",
+    "rerank_model_replaced",
+    "evaluation_tier",
+    "sample_size",
+    "seed",
+    "ragas_enabled",
+    "deep_judge_metrics",
+    "rag_mode",
+    "self_corrective_max_loops",
+    "router_enabled",
+    "router_mode",
+    "paired_dataset_id",
+    "paired_dataset_name",
+    "primary_dataset_name",
+    "dataset_scopes",
+    "prompt_template_name",
+    "prompt_version_no",
+    "judge_same_as_generator",
+)
+
+
+def _leaderboard_config(config: dict | None) -> dict:
+    source = config or {}
+    return {key: source[key] for key in _LEADERBOARD_CONFIG_KEYS if key in source}
+
+
+def _leaderboard_paired_id(config: dict | None) -> uuid.UUID | None:
+    raw = (config or {}).get("paired_dataset_id")
+    if not raw:
+        return None
+    try:
+        return uuid.UUID(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def _leaderboard_item(run, dataset, progress: dict) -> LeaderboardRunItem:
+    config = run.config or {}
+    return LeaderboardRunItem(
+        run_id=run.id,
+        dataset_id=run.dataset_id,
+        dataset_name=dataset.name if dataset else str(
+            config.get("primary_dataset_name") or f"Dataset {run.dataset_id}"
+        ),
+        dataset_kind=dataset.kind if dataset else "",
+        paired_dataset_id=_leaderboard_paired_id(config),
+        paired_dataset_name=config.get("paired_dataset_name"),
+        pipeline_slug=config.get("pipeline_slug"),
+        rag_strategy=config.get("rag_strategy"),
+        status=run.status,
+        config=_leaderboard_config(config),
+        aggregate_metrics=run.aggregate_metrics,
+        error_message=_run_error_message(run.status, run.aggregate_metrics),
+        progress=EvalRunProgress(**progress),
+        created_at=_dt_iso(run.created_at),
+        started_at=_dt_iso(run.started_at),
+        completed_at=_dt_iso(run.completed_at),
     )
 
 

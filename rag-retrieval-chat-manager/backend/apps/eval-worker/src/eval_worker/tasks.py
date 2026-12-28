@@ -590,6 +590,7 @@ def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:
                 build_contexts,
                 build_synthesizer,
                 chunks_for_product,
+                order_context_groups,
                 synthesize_multi,
                 synthesize_refusal_rows,
                 synthesize_single,
@@ -631,8 +632,15 @@ def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:
 
             chunks = cached_chunks()
             groups = build_contexts(
-                chunks, chunks_per_context=int(cfg.get("chunks_per_context") or 4)
+                chunks,
+                chunks_per_context=int(cfg.get("chunks_per_context") or 4),
+                drop_low_information=kind == "multi_turn",
             )
+            if kind == "multi_turn":
+                groups = order_context_groups(
+                    groups,
+                    seed=f"{profile.id}:{version_uuid}:{kind}",
+                )
             if not groups:
                 raise SynthesisError(
                     "No text chunks in this Knowledge Product's Qdrant collection."
@@ -985,8 +993,18 @@ def run_guardrails_evaluation(run_id: str) -> None:
         db.commit()
         items = eval_repo.list_dataset_items(dataset_id)
 
+    total_rows = len(items)
+    sample_size = snapshot.get("sample_size")
+    items = _sample(items, sample_size, snapshot.get("seed"))
     config_id = uuid.UUID(str(snapshot["config_id"])) if snapshot.get("config_id") else None
-    logger.info("guardrails eval run=%s mode=%s rows=%s", run_id, mode, len(items))
+    logger.info(
+        "guardrails eval run=%s mode=%s rows=%s sampled=%s total=%s",
+        run_id,
+        mode,
+        len(items),
+        sample_size,
+        total_rows,
+    )
 
     try:
         outcomes = [

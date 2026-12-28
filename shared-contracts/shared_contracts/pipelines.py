@@ -6,6 +6,32 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+# Measured against the LiteLLM proxy on 2026-12-28:
+# - collab-embeddinggemma-2 accepts up to 256 inputs per request; 257 returned
+#   503 "GPU queue is full".
+# - collab/Nemotron-3.5-Rerank-1B-BF16 accepts up to 256 documents per request;
+#   257 returned the same 503.
+# Sixteen concurrent single embedding calls, eight concurrent 64-input embedding
+# batches, and sixteen concurrent 20-document rerank calls all returned 200;
+# concurrency raises latency, so keep batches bounded and do not fan out
+# unbounded parallel requests.
+MAX_EMBEDDING_BATCH = 256
+MAX_RETRIEVAL_COUNT = 256
+MAX_RERANK_COUNT = 256
+
+
+def retrieval_counts_error(
+    retrieve_limit: int, rerank_enabled: bool, rerank_top_k: int
+) -> str | None:
+    """The first invalid retrieval/rerank count, or None when the pair is valid."""
+    if not 1 <= retrieve_limit <= MAX_RETRIEVAL_COUNT:
+        return f"Retrieval count must be between 1 and {MAX_RETRIEVAL_COUNT}."
+    if not 1 <= rerank_top_k <= MAX_RERANK_COUNT:
+        return f"Rerank count must be between 1 and {MAX_RERANK_COUNT}."
+    if rerank_enabled and rerank_top_k > retrieve_limit:
+        return "Rerank count cannot exceed retrieval count when reranking is enabled."
+    return None
+
 
 class PipelineDestinationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")

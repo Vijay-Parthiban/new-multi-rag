@@ -119,7 +119,7 @@ Purpose: pipeline records; an assistant-capable record carries a slug. Caller: `
 | `POST`/`GET` | `/{id}/run`, `/{id}/runs`, `/{id}/sync`, `/{id}/sync-status` | 202/200/202/200 | Start, list, trigger, report sync |
 | `POST` | `/api/pipelines/query` | 200 | `RAGQueryRequest` → `RAGChunkItem[]`; `500` on vector failure |
 
-`PipelineCreateRequest` fields relevant to assistants: `name` (1–128), `description` (8–512), `rag_strategy`, `embedding_model`, `knowledge_product_id`, `slug`, `chat_model`, `prompt_template_id`, `guardrails_config_id`, `retrieve_limit` 1–50, `rerank_enabled`, `rerank_top_k` 1–50, `rerank_model`, `model_settings` (`temperature`, `top_p`, `top_k`, `max_tokens`), `strategy_config` (JSONB per-strategy settings for adaptive / self-reflective modes). A slug is derived from the name when omitted and made unique. Assistant strategies are `vector`, `lexical`, `hybrid`, `self_rag`, `corrective`, `adaptive`, `image_vision` and `structured`; `structured` requires `relational_pgvector`, `image_vision` requires `vector_qdrant`, and reasoning/adaptive patterns require Qdrant or OpenSearch.
+`PipelineCreateRequest` fields relevant to assistants: `name` (1–128), `description` (8–512), `rag_strategy`, `embedding_model`, `knowledge_product_id`, `slug`, `chat_model`, `prompt_template_id`, `guardrails_config_id`, `retrieve_limit` 1–256, `rerank_enabled`, `rerank_top_k` 1–256, `rerank_model`, `model_settings` (`temperature`, `top_p`, `top_k`, `max_tokens`), `strategy_config` (JSONB per-strategy settings for adaptive / self-reflective modes). The live embedding and reranker models each accept at most 256 inputs/documents per request; `rerank_top_k` cannot exceed `retrieve_limit` while reranking is enabled. A slug is derived from the name when omitted and made unique. Assistant strategies are `vector`, `lexical`, `hybrid`, `self_rag`, `corrective`, `adaptive`, `image_vision` and `structured`; `structured` requires `relational_pgvector`, `image_vision` requires `vector_qdrant`, and reasoning/adaptive patterns require Qdrant or OpenSearch.
 
 ## 7. Retrieval — health, search and the legacy pipeline surface
 | Method | Path | Status | Shape |
@@ -160,7 +160,7 @@ Purpose: expose one Knowledge Product pipeline as a callable assistant. Caller: 
 | `DELETE`/`POST` | `/api/assistants/{slug}/sessions/{session_id}`, `.../close` | 204/200 | Idempotent clear; export trace then clear |
 | `POST` | `/v1/assistants/{slug}/chat/completions` | 200 | OpenAI shape, body `OpenAIChatRequest` |
 
-`AssistantChatRequest` overrides: `query` (required), `session_id`, `guardrails_config_id`, `prompt_template_id`, `model_settings`, `retrieval_mode`, `retrieve_limit`, `rerank_enabled`, `rerank_model`, `top_k`. Errors: `404 ASSISTANT_NOT_FOUND`, `422 NOT_AN_ASSISTANT`, `422 RAG_STRATEGY_UNAVAILABLE`, `422 INVALID_SESSION_ID`, `422/503 SESSION_MEMORY_UNAVAILABLE`, `503 INGESTION_SERVICE_UNAVAILABLE`, `404 PROMPT_TEMPLATE_NOT_FOUND`, `401`.
+`AssistantChatRequest` overrides: `query` (required), `session_id`, `guardrails_config_id`, `prompt_template_id`, `model_settings`, `retrieval_mode`, `retrieve_limit`, `rerank_enabled`, `rerank_model`, `top_k`. Counts are 1–256; while reranking is enabled, `top_k` cannot exceed `retrieve_limit` (`422 INVALID_RETRIEVAL_COUNTS`). Errors: `404 ASSISTANT_NOT_FOUND`, `422 NOT_AN_ASSISTANT`, `422 RAG_STRATEGY_UNAVAILABLE`, `422 INVALID_SESSION_ID`, `422 INVALID_RETRIEVAL_COUNTS`, `422/503 SESSION_MEMORY_UNAVAILABLE`, `503 INGESTION_SERVICE_UNAVAILABLE`, `404 PROMPT_TEMPLATE_NOT_FOUND`, `401`.
 
 ## 10. Retrieval — prompts and templates
 Prefix `/api/prompt-libraries` (`prompt_libraries.py`). Caller: `PromptsPage.tsx`, Chat template picker and Pipelines via `GET /prompt-templates`.
@@ -213,17 +213,17 @@ Prefix `/evaluate` (`evaluate.py`). Caller: `GoldenEvaluationsPage.tsx`, `EvalRu
 | `GET` | `/evaluate/stats`, `/evaluate/pipeline-defaults` | 200 | Recent run aggregates; deployment retrieval defaults |
 | `POST` | `/evaluate/runs` | 200 | `{dataset_id, config}` → `{run_id,status:"queued"}` |
 
-`POST /evaluate/runs` rejects `rag_strategy=image_vision` with `422 STRATEGY_NOT_EVALUABLE`; `404` for an unknown dataset. Before storing the run it resolves the judge and reranker through LiteLLM `GET /v1/model/info` (fallback + replaced alias stored in `config`), resolves pipeline embedding models and session memory when `pipeline_slug` is given, and pins `ragas_enabled`. `config.paired_dataset_id` optionally names a same-kind strategy-profile dataset to sample and score in the same run; each item records `benchmark_scope` (`core`/`strategy`). `row_concurrency` is 1–16 and defaults to `settings.eval_row_concurrency` (4). A duplicate dataset import with `replace=false` is `409`.
+`POST /evaluate/runs` rejects `rag_strategy=image_vision` with `422 STRATEGY_NOT_EVALUABLE`; `404` for an unknown dataset. Before storing the run it resolves the judge and reranker through LiteLLM `GET /v1/model/info` (fallback + replaced alias stored in `config`), resolves pipeline embedding models and session memory when `pipeline_slug` is given, and pins `ragas_enabled`. `config.paired_dataset_id` names a same-kind Core profile dataset sampled and scored with the strategy-profile dataset in one run; each item records `benchmark_scope` (`core`/`strategy`), and `config.dataset_scopes` maps the dataset ids to those labels. The page sends the clamped per-profile count as `sample_size`; the worker samples `min(dataset_count, sample_size)` from each dataset. `row_concurrency` is 1–16 and defaults to `settings.eval_row_concurrency` (4). A duplicate dataset import with `replace=false` is `409`.
 
 ## 12. Retrieval — dataset fabric and validators
 | Group | Paths | Status | Key errors |
 |---|---|---|---|
-| Dataset profiles (`/api/dataset-profiles`) | `GET`/`POST` `""`; `PATCH`/`DELETE` `/{id}`; `POST` `/{id}/datasets`; `GET` `/{id}/datasets/{dataset_id}`; `PATCH` `/{id}/datasets/{dataset_id}/items/{item_id}` | 200/201/204 | `409 PROFILE_EXISTS`, `404`, `422 INVALID_KIND`, `422 UNSUPPORTED_FORMAT`, `422 EMPTY_FILE`, `422 INVALID_DATASET`, `422 KIND_MISMATCH`, `503 STORAGE_UNAVAILABLE` |
-| Dataset validator (`/api/dataset-validator`) | `PUT /profiles/{id}/pipeline`; `GET /profiles/{id}/conversations`; `GET /profiles/{id}/conversations/{session_id}`; `POST /profiles/{id}/rows` | 200 | `409 PROFILE_NOT_LINKED`, `409 NO_ACTIVE_VERSION`, `422 NOTHING_TO_ADD`, `404` |
+| Dataset profiles (`/api/dataset-profiles`) | `GET`/`POST` `""`; `PATCH`/`DELETE` `/{id}`; `POST` `/{id}/datasets`; `GET` `/{id}/datasets/{dataset_id}`; `PATCH` `/{id}/datasets/{dataset_id}/items/{item_id}` | 200/201/204 | `409 PROFILE_EXISTS`, `404`, `422 INVALID_KIND`, `422 UNSUPPORTED_FORMAT`, `422 EMPTY_FILE`, `422 INVALID_DATASET`, `422 KIND_MISMATCH`, `503 STORAGE_UNAVAILABLE`; the preview/update path accepts either a legacy Fabric profile id (`golden_datasets.profile_id` match) or a synthetic/manual profile id whose version owns `golden_datasets.version_id` |
+| Dataset validator (`/api/dataset-validator`) | `PUT /profiles/{id}/pipeline`; `GET /profiles/{id}/conversations`; `GET /profiles/{id}/conversations/{session_id}`; `POST /profiles/{id}/rows` | 200 | `409 PROFILE_NOT_LINKED` (strategy without a link), `409 NO_ACTIVE_VERSION`, `422 NOTHING_TO_ADD`, `404`; Core profiles resolve all pipelines of their Knowledge Product via ingestion `GET /api/pipelines` (`503 INGESTION_SERVICE_UNAVAILABLE` / `502 INGESTION_SERVICE_ERROR` on failure), strategy profiles only their linked pipeline |
 | Uploaded datasets (`/api/uploaded-datasets`) | `GET/POST /profiles`; `GET/DELETE /profiles/{id}`; `POST /profiles/{id}/versions`; `POST /versions/{id}/activate`; `DELETE /versions/{id}`; `POST /versions/{id}/datasets`; `DELETE /versions/{id}/datasets/{kind}`; `GET /versions/{id}/items` | 200/201/204 | `409 VERSION_NO_TAKEN`, `422 INVALID_KIND`, `UNSUPPORTED_FORMAT`, `EMPTY_FILE`, `INVALID_DATASET`, `KIND_MISMATCH`, `503 STORAGE_UNAVAILABLE` |
 | Synthetic datasets (`/api/synthetic-datasets`) | `GET/POST /profiles`; `GET/PATCH/DELETE /profiles/{id}`; `POST /profiles/{id}/versions`; `GET/DELETE /versions/{id}`; `POST /versions/{id}/activate`; `POST /versions/{id}/datasets`; `PATCH /versions/{id}/datasets/{kind}`; `POST /versions/{id}/datasets/{kind}/regenerate`; `DELETE /versions/{id}/datasets/{kind}`; `GET /versions/{id}/items` | 200/201/204 | `422 MODEL_NOT_CONFIGURED`, `422 INVALID_KIND`, `503 INGESTION_SERVICE_UNAVAILABLE`, `404` |
 
-`AppendRowsRequest` is `{kind, rows[1..50]}` with `FeedbackRow` fields `session_id`, `graded_turn`, `ground_truth_answer`, `expected_sources[]`, `question_type`, `expected_behavior`. The validator enriches each appended row with `reference_contexts` and page-aware sources from the graded turn's trace. `VersionCreate` carries `kinds[]`, `single`, `multi`, `model`; `KindConfig` is the synthesis settings object. Synthetic regeneration (`POST .../datasets/{kind}/regenerate`) is copy-on-write: a new dataset row gets the version link and the previous dataset is released with its rows and evaluation runs intact. Callers: `DatasetValidatorPage.tsx`, `UploadedDatasetsPage.tsx`, `SyntheticDatasetPage.tsx`.
+`AppendRowsRequest` is `{kind, rows[1..50]}` with `FeedbackRow` fields `session_id`, `graded_turn`, `ground_truth_answer`, `expected_sources[]`, `question_type`, `expected_behavior`. The validator enriches each appended row with `reference_contexts` and page-aware sources from the graded turn's trace; metadata also records `source_pipeline_slug` when available. A Core profile's conversation list/detail and append search every pipeline of the Knowledge Product; a strategy profile searches only its linked pipeline. `VersionCreate` carries `kinds[]`, `single`, `multi`, `model`; `KindConfig` is the synthesis settings object. Synthetic regeneration (`POST .../datasets/{kind}/regenerate`) is copy-on-write: a new dataset row gets the version link and the previous dataset is released with its rows and evaluation runs intact. Callers: `DatasetValidatorPage.tsx`, `UploadedDatasetsPage.tsx`, `SyntheticDatasetPage.tsx`.
 
 ## 13. Retrieval — guardrails
 | Method | Path | Status | Shape |
@@ -232,6 +232,9 @@ Prefix `/evaluate` (`evaluate.py`). Caller: `GoldenEvaluationsPage.tsx`, `EvalRu
 | `GET` | `/guardrails/on-fail-options` | 200 | `noop`, `exception`, `fix` |
 | `POST` | `/guardrails/configs` | 201 | `{name,description,guards[],mode,settings{}}` |
 | `GET` | `/guardrails/configs?active_only=&knowledge_product_id=` | 200 | `{count,items[]}`; with `knowledge_product_id`, filters to the active guard-library version (or legacy globals when no library) |
+| `GET`/`POST` | `/api/guardrails-datasets/profiles`; `GET`/`DELETE /profiles/{id}` | 200/201/204 | guardrails dataset profiles (name unique); detail returns versions; delete requires no versions |
+| `POST` | `/api/guardrails-datasets/profiles/{id}/versions` | 201 | create the next numbered version |
+| `POST`/`DELETE` | `/api/guardrails-datasets/versions/{id}/activate`; `/versions/{id}/dataset`; `/versions/{id}/items` | 200/201/204 | activate or delete a version, upload/replace its one JSON guardrails dataset, page its rows |
 | `GET`/`PUT`/`DELETE` | `/guardrails/configs/{id}` | 200/200/204 | `404`, `422` bad mode/guard |
 | `GET` | `/guardrails/traces`, `/stats` | 200 | `{total,limit,offset,items[]}`; aggregate counters and `per_guard` |
 
@@ -243,14 +246,16 @@ Guard evaluation (`/guardrails-evaluate`):
 |---|---|---|---|
 | `POST` | `/datasets/upload`, `/datasets` | 200 | Multipart JSON or JSON body, `?replace=` |
 | `POST` | `/datasets/seed` | 200 | `{path?,replace}`; `404` when the bundled file is missing |
-| `GET` | `/datasets?limit=` | 200 | Datasets with item counts |
+| `GET` | `/datasets?limit=&versioned_only=` | 200 | Datasets with item counts; Guard Evaluation sends `versioned_only=true` |
 | `DELETE` | `/datasets/{id}` | 204 | Cascades to runs |
-| `POST` | `/runs` | 200 | `{dataset_id,guardrails_config_id,mode,pipeline_slug}` → `{run_id,status}` |
+| `POST` | `/runs` | 200 | `{dataset_id,guardrails_config_id,mode,pipeline_slug,sample_size?}` → `{run_id,status}`; `sample_size` defaults to the page's 5-row choice and is stored in `config_snapshot` |
 | `GET` | `/runs/{id}` | 200 | `GuardrailsEvalRunResponse` |
 | `GET` | `/datasets/{id}/runs` | 200 | Run list |
 | `GET` | `/runs/{id}/items` | 200 | Per-item verdicts |
 
-`mode` is `service` | `pipeline`; pipeline mode without `pipeline_slug` is `422 "pipeline_slug is required for pipeline mode"`. The page sends `both` as two sequential runs (`service`, then `pipeline`). A config's judge dropdown is persisted as each model-taking guard's `settings[guard].model`; there is no config-level column. Callers: `GuardrailsConfigPage.tsx`, `GuardrailsTracesPage.tsx`, `GuardrailsEvaluationPage.tsx`.
+`mode` is `service` | `pipeline`; pipeline mode without `pipeline_slug` is `422 "pipeline_slug is required for pipeline mode"`. The page sends `both` as two sequential runs (`service`, then `pipeline`). Guard Evaluation lists versioned guardrails datasets and loads active Guard Config configs for the selected pipeline's Knowledge Product (falling back to legacy globals when no library exists). A config's judge dropdown is persisted as each model-taking guard's `settings[guard].model`; there is no config-level column. Callers: `GuardrailsDatasetPage.tsx`, `GuardrailsConfigPage.tsx`, `GuardrailsTracesPage.tsx`, `GuardrailsEvaluationPage.tsx`.
+
+Archived records (`/archived/:section`) use archived list/detail/delete routes on prompt/guard libraries and `?archived=true` plus `DELETE .../permanent` on synthetic/manual dataset profiles; Knowledge Product deletion calls `POST /api/internal/knowledge-products/{kp}/archive` to stamp `archived_at` on linked prompt libraries, guard libraries and dataset profiles and clear materialized active rows.
 
 ## 14. Retrieval — OTLP and the knowledge-product proxy
 | Method | Path | Status | Shape |
@@ -278,7 +283,7 @@ The OpenAI route translates these frames into `chat.completion.chunk` objects an
 
 ## Recreate checklist
 - [ ] Mount ingestion routers at `/api/sources`, `/api/directories`, `/api/files`, `/api/uploads`, `/api/ingestion-profiles`, `/api/knowledge-products`, `/api/pipelines`; add `GET /health`.
-- [ ] Mount retrieval routers at `/health`, `/search`, `/scrapes/query`, `/retrieve`, `/rerank`, `/generate`, `/chat*`, `/api/assistants/*`, `/v1/assistants/*/chat/completions`, `/evaluate/*`, `/api/dataset-profiles`, `/api/dataset-validator`, `/api/uploaded-datasets`, `/api/synthetic-datasets`, `/api/prompt-libraries`, `/prompt-templates`, `/prompts`, `/api/guard-libraries`, `/guardrails/*`, `/guardrails-evaluate/*`, `/otlp/v1/traces`.
+- [ ] Mount retrieval routers at `/health`, `/search`, `/scrapes/query`, `/retrieve`, `/rerank`, `/generate`, `/chat*`, `/api/assistants/*`, `/v1/assistants/*/chat/completions`, `/evaluate/*`, `/api/dataset-profiles`, `/api/dataset-validator`, `/api/uploaded-datasets`, `/api/synthetic-datasets`, `/api/prompt-libraries`, `/prompt-templates`, `/prompts`, `/api/guard-libraries`, `/api/guardrails-datasets`, `/guardrails/*`, `/guardrails-evaluate/*`, `/api/internal/knowledge-products/*/archive`, `/otlp/v1/traces`.
 - [ ] Serve `GET /evaluate/datasets/{id}/coverage` from `eval_core.coverage.preview_coverage`; return the row counts, predicted per-family status and warnings without blocking a run.
 - [ ] Apply `verify_api_key` app-wide in both services; keep `API_KEY` empty a no-op and the four public paths open.
 - [ ] Emit ingestion errors as `{"error":{code,message,details}}` and coded retrieval errors as `{"detail":{code,message}}`.

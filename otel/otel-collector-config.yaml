@@ -1,14 +1,12 @@
-# OpenTelemetry Collector — fans every span out to Phoenix, Langfuse and Grafana Cloud, and every
+# OpenTelemetry Collector — fans every span out to Arize AX, Langfuse and Grafana Cloud, and every
 # chat turn to rag-api.
 #
 # Credentials live in otel/.env, which is gitignored. Copy otel/.env.example and fill it in.
 #
-# Four exporters are active: Phoenix, Langfuse, Grafana Cloud, and rag-api (Dataset Feedback).
-# All take OTLP over HTTP. OTLP/HTTP is not optional for Phoenix or Langfuse here: Langfuse does
-# not accept gRPC at all, and Phoenix Cloud is reached over HTTP on /v1/traces.
+# Four exporters are active: Arize AX, Langfuse, Grafana Cloud, and rag-api (Dataset Feedback).
+# Arize AX takes OTLP/gRPC; Langfuse, Grafana Cloud and feedback take OTLP/HTTP.
 #
 # Adding a platform means adding one exporter and naming it in the traces pipeline below.
-# Arize AX and Grafana Cloud are kept as worked examples further down.
 
 receivers:
   otlp:
@@ -25,14 +23,12 @@ processors:
     limit_mib: 512
     spike_limit_mib: 128
 
-  # Applied to every span. `openinference.project.name` is how Phoenix routes a span into a
-  # project when the transport is gRPC; over HTTP the x-project-name header below wins.
-  # `deployment.environment` is what separates a test turn from a production turn in both
-  # backends, and it is set per request by the application.
+  # Applied to every span. `openinference.project.name` routes AI spans into the Arize AX
+  # project; `deployment.environment` separates test and production turns.
   resource:
     attributes:
       - key: openinference.project.name
-        value: ${env:PHOENIX_PROJECT_NAME}
+        value: ${env:ARIZE_PROJECT_NAME:-rag-platform}
         action: upsert
       - key: deployment.environment
         value: ${env:OTEL_DEPLOYMENT_ENVIRONMENT}
@@ -41,7 +37,7 @@ processors:
         value: ${env:OTEL_SERVICE_NAMESPACE}
         action: upsert
 
-  # Prompt and answer text must not leave for Grafana. Phoenix and Langfuse keep the full
+  # Prompt and answer text must not leave for Grafana. Arize AX and Langfuse keep the full
   # span (they are the trace-inspection tools); the Grafana pipeline runs this processor
   # first, so a dashboard or an Explore query can see latency and metadata but not content.
   # `attributes` is a core processor; `transform` is contrib-only and is not in this image.
@@ -82,26 +78,16 @@ exporters:
   debug:
     verbosity: ${env:OTEL_DEBUG_VERBOSITY}
 
-  # Phoenix (Arize). OTLP/HTTP. Give it a BASE URL: this exporter appends
-  # /v1/traces itself. The full path here yields /v1/traces/v1/traces and a 405.
-  #   Self-hosted:    http://localhost:6006                    (no auth)
-  #   Phoenix Cloud:  https://app.phoenix.arize.com/s/<handle> (Bearer token)
-  # Phoenix Cloud needs the /s/<handle>/ prefix; without it the host answers 410.
-  # Local Phoenix needs no Authorization header; leaving PHOENIX_AUTH_HEADER empty
-  # sends none.
-  otlp_http/phoenix:
-    endpoint: ${env:PHOENIX_OTLP_ENDPOINT}
+  # Arize AX. OTLP/gRPC, authenticated with the space ID and API key; spans route into the
+  # project named by openinference.project.name on the resource.
+  otlp_grpc/arize:
+    endpoint: ${env:ARIZE_OTLP_ENDPOINT}
+    tls:
+      insecure: false
     headers:
-      Authorization: ${env:PHOENIX_AUTH_HEADER}
-      # Routes every span in the request to this Phoenix project. HTTP only; ignored on gRPC.
-      x-project-name: ${env:PHOENIX_PROJECT_NAME}
-      # Phoenix Cloud does not accept this exporter's default User-Agent
-      # ("OpenTelemetry Collector/0.148.0 ...") on /s/<handle>/v1/traces. It answers
-      # 302 to /login, and the exporter reports 400 with an empty message, so every
-      # span is dropped. An empty value fails the same way. Any other value is
-      # accepted, so send an explicit one. Do not remove this line.
-      User-Agent: rag-platform-otel/1.0
-    timeout: 30s
+      authorization: ${env:ARIZE_API_KEY}
+      arize-space-id: ${env:ARIZE_SPACE_ID}
+    timeout: 20s
     retry_on_failure:
       enabled: true
       initial_interval: 1s
@@ -141,23 +127,6 @@ exporters:
       max_interval: 30s
       max_elapsed_time: 300s
 
-  # ── Extension examples. Uncomment the exporter AND add it to the traces pipeline. ──
-  #
-  # Arize AX is a different product from Phoenix: gRPC, and it authenticates with api_key
-  # and space_id rather than a bearer token. It also needs model_id or arize.project.name on
-  # every span resource — add those to the resource processor above when you enable it.
-  #
-  # otlp_grpc/arize:
-  #   endpoint: ${env:ARIZE_OTLP_ENDPOINT}
-  #   tls:
-  #     insecure: false
-  #   headers:
-  #     api_key: ${env:ARIZE_API_KEY}
-  #     space_id: ${env:ARIZE_SPACE_ID}
-  #   timeout: 20s
-  #   retry_on_failure:
-  #     enabled: true
-  #
   # Grafana Cloud takes traces, metrics and logs. The app emits all three: traces go
   # through traces/grafana (redacted), metrics through metrics, logs through logs.
   # One exporter serves all three signals: the base /otlp endpoint receives
@@ -185,7 +154,7 @@ service:
     traces:
       receivers: [otlp]
       processors: [memory_limiter, resource, batch]
-      exporters: [debug, otlp_http/phoenix, otlp_http/langfuse]
+      exporters: [debug, otlp_grpc/arize, otlp_http/langfuse]
 
     # The Grafana copy: same spans, prompt and answer text removed.
     traces/grafana:
@@ -193,7 +162,7 @@ service:
       processors: [memory_limiter, resource, attributes/redact, batch]
       exporters: [otlp_http/grafana]
 
-    # Dataset Feedback. A separate pipeline because `filter` is per pipeline, and Phoenix
+    # Dataset Feedback. A separate pipeline because `filter` is per pipeline, and Arize AX
     # and Langfuse must keep every span.
     traces/feedback:
       receivers: [otlp]
@@ -201,7 +170,7 @@ service:
       exporters: [otlp_http/feedback]
 
     # The app emits OTLP metrics (chat/stage latency, tokens, guardrail blocks, eval runs).
-    # Phoenix and Langfuse do not accept metrics; Grafana does.
+    # The trace backends here are traces-only; Grafana gets the metrics.
     metrics:
       receivers: [otlp]
       processors: [memory_limiter, resource, batch]

@@ -20,7 +20,8 @@ the separate Synthetic Datasets page.
 
 `AppLayout.tsx` mounts the page for `path === "/uploaded-datasets"` (`isUploadedDatasets`). Requests
 go to `RAG_API_URL` (port `8001`); the Knowledge Product list comes from the ingestion API on
-`8007`.
+`8007`. The header `Archived` link opens `/archived/uploaded-datasets`, showing manual profiles
+archived when their Knowledge Product was deleted, with profile/row inspection and permanent delete.
 
 ## 2. UI layout and sections
 
@@ -93,9 +94,9 @@ then parses with `eval_core.dataset_schema.parse_golden_dataset_file`; a parse f
 `422 KIND_MISMATCH`.
 
 A second upload of the same kind **replaces** the first: the previous object and its rows are
-deleted first, so a version never holds two datasets of one kind. The dataset row points at the
-Fabric profile, carries `kind`, `storage_bucket`, `storage_key`, `original_filename`,
-`source_format` and `row_count`, and is linked to the version.
+deleted first, so a version never holds two datasets of one kind. The dataset row carries the
+optional Fabric profile id (possibly null), `kind`, `storage_bucket`, `storage_key`,
+`original_filename`, `source_format` and `row_count`, and is linked to the version.
 
 **Storage.** `resolve_bucket(settings)` returns `settings.dataset_fabric_bucket` (default
 `dataset-fabric`). The key is
@@ -105,8 +106,12 @@ lists it, so these files never reach a Knowledge Product's destinations. A stora
 `503 STORAGE_UNAVAILABLE`.
 
 **Read.** `GET /versions/{id}/items` returns the dataset rows of one kind with paging. The Dataset
-Validator reads the same rows through the Fabric preview route, and the Offline Evaluation page picks
-the newest dataset of the chosen kind in the active version.
+Validator reads the same rows through the dual-scope preview route
+(`GET /api/dataset-profiles/{profile_id}/datasets/{dataset_id}`): the path may carry the
+synthetic/manual profile id, in which case the dataset's `version_id` must belong to that profile,
+or a legacy Fabric profile id where `dataset.profile_id` matches. Row edits use the same scope and
+rewrite the canonical snapshot under the profile/version key. The Offline Evaluation page picks the
+newest dataset of the chosen kind in the active version.
 
 ## 5. Data and configuration touched
 
@@ -138,18 +143,19 @@ columns are updated on upload.
 
 | Level | Cardinality | Rule |
 |---|---|---|
-| Profile | Belongs to one Knowledge Product | One Core profile per author/KP; strategy profiles require a same-KP pipeline; name unique per author; duplicate name answers 409 |
+| Profile | Belongs to one Knowledge Product | One Core profile per author/KP; strategy profiles require a same-KP pipeline; multiple strategy profiles may share a pipeline; name unique per author; duplicate name answers 409 |
 | Version | Many per profile | Version number unique per profile; exactly one active |
 | Dataset | At most one per kind per version | A second upload of the same kind replaces the first |
 | Row | Many per dataset | Parsed from the uploaded file; `kind` derived from the rows |
 
-A profile and a version both link to a Fabric profile. The Fabric profile is what the Dataset
-Validator and the Offline Evaluation page address, so a version is a numbered slot inside the same
-profile rather than a separate dataset identity.
+A profile and a version carry an optional Fabric profile link (`fabric_profile_id`). The link can
+be null when no Fabric profile exists; the Dataset Validator and Offline Evaluation identify the
+dataset by the synthetic/manual profile and its active version, so a version is a numbered slot
+inside the same profile rather than a separate dataset identity.
 
 The upload response is the whole `VersionRead`, so the page can refresh the rail without a second
 call. The row count is written to `row_count_single` or `row_count_multi` on the version, which is
-what the Offline Evaluation page bounds *Rows to test* by.
+what the Offline Evaluation page uses to clamp *Rows to test* for each profile.
 
 ## 8. Rejections
 
@@ -172,3 +178,4 @@ what the Offline Evaluation page bounds *Rows to test* by.
 - `12-synthetic-datasets.md` is the generated counterpart of this page.
 - `10-dataset-validator.md` turns collected traces into rows in the active version.
 - `13-offline-evaluation.md` consumes the active version's datasets.
+- `17-guardrails-dataset.md` is the equivalent versioned upload workflow for guardrails datasets.

@@ -1,6 +1,6 @@
 # new-multi-rag — End-to-End Architecture (both projects)
 
-**Last updated:** 2026-12-24
+**Last updated:** 2026-12-28
 
 ## 1. System overview
 
@@ -32,7 +32,8 @@ backends and the Grafana provisioning assets are containers declared by the inge
 3. **Profile.** An Ingestion Profile carries `modality_mode` (`text` or `text_images`), one of
    eight chunk strategies and its `chunk_config`, `text_embedding_model` and
    `image_embedding_model`. Both models are now `nvidia-embed-nemo3.5-1B-multimodal`
-   (2048 dimensions). The vector size is taken from the model output, never configured.
+   (2048 dimensions); a profile may instead select `collab-embeddinggemma-2` (768 dimensions, text
+   and page images). The vector size is taken from the model output, never configured.
 4. **Fanout.** One sync per Knowledge Product, guarded by a Redis lock. Each file is written in
    parallel to the enabled destinations: Qdrant (dense), OpenSearch (BM25), Postgres pgvector
    (relational chunks plus structured tables) and RedisVL (cache). Each product names its own
@@ -105,10 +106,16 @@ backends and the Grafana provisioning assets are containers declared by the inge
 faithfulness, answer relevancy and context precision/recall plus chat latency; results land on the
 message trace and the monitoring page.
 
-**Offline.** A run selects a pipeline and its Core profile plus the pipeline-linked strategy
-profile (when both are present), replays each sampled row through `RAGPipeline.chat` (or the
-service defaults), and stores per-row and aggregate scores with `benchmark_scope: core` or
-`strategy`.
+**Offline.** A run selects a pipeline, the Knowledge Product's Core profile for the selected
+Synthetic/Manual source, and one strategy profile of the same source linked to that pipeline
+(all same-pipeline profiles appear in the picker); single-turn and multi-turn runs stay separate.
+The page clamps `Rows to test` to the smaller Core/strategy dataset and sends that as `sample_size`,
+so each paired run scores the same count from Core and strategy. Each sampled row is replayed
+through `RAGPipeline.chat` (or the service defaults) and stored with per-row and aggregate scores
+under `benchmark_scope: core` or `strategy`; detail views show the same scopes and full metrics.
+The Dataset Validator reads the profile's active version and lists Core-profile traces from every
+pipeline on the Knowledge Product, strategy-profile traces only from its linked pipeline; preview
+and row edits are scoped by the synthetic/manual profile/version (Fabric link optional).
 
 - Dataset sources: uploaded (CSV/JSON/JSONL), generated (synthetic or dataset-validator), and the
   bundled golden files.
@@ -135,18 +142,32 @@ service defaults), and stores per-row and aggregate scores with `benchmark_scope
 - `eval_row_concurrency` defaults to 4; each row gets its own judge client/event loop, and rows
   are scored concurrently by the eval worker.
 
-**Guard evaluation** has its own runs and datasets: `service` mode calls `/validate` per row;
+ **Guard evaluation** has its own runs and datasets: `service` mode calls `/validate` per row;
 `pipeline` mode posts each row through `/api/assistants/<slug>/chat` and reads the traces. The
 aggregate reports block accuracy, benign pass, over-block, severity-weighted recall, mask
 correctness, infra error rate, detection recall and flag false alarms, with unverified rails
 called out separately. The page's `Both` choice creates two sequential runs (`service` then
-`pipeline`); there is no stored `both` mode.
+`pipeline`); there is no stored `both` mode. Guardrails datasets are grouped into profiles with numbered versions on the Guardrails Dataset page
+(`/guardrails/dataset`): each version holds one JSON file, `guardrails_dataset_profiles` /
+`guardrails_dataset_versions` hold the version state, and uploads create linked
+`guardrails_golden_datasets` rows. Guard Evaluation lists only these versioned datasets
+(`versioned_only=true`), loads configs from Guard Config for the selected pipeline's Knowledge
+Product, and samples `sample_size` random rows per run (UI default 5). The active version is a
+profile marker; Guard Evaluation lists every version's dataset. Legacy seed/upload endpoints remain
+for scripts but are not exposed on the page.
+
+**Archived records.** Deleting a Knowledge Product calls
+`POST /api/internal/knowledge-products/{kp}/archive`, which stamps `archived_at` on linked prompt
+libraries, guard libraries and synthetic/manual dataset profiles and clears their materialized
+active rows. Normal page pickers exclude archived records; the `Archived` link on Prompts, Guard
+Config, Guard Evaluation, Dataset Validator, Synthetic Datasets, Uploaded Datasets and Offline
+Evaluation opens `/archived/:section` to inspect versions/datasets and permanently delete them.
 
 ## 6. Storage and naming
 
 | Store | What it holds | Naming |
 |---|---|---|
-| MinIO | Source files, rendered pages (`_pages/`), datasets | `source-<name>-<id8>`, `dataset-fabric`, `datasets/<kp>/<profile>/v<n>/<kind>/<file>` |
+| MinIO | Source files, rendered pages (`_pages/`), datasets and guardrails datasets | `source-<name>-<id8>`, `dataset-fabric`, `datasets/<kp>/<profile>/v<n>/<kind>/<file>`, `guardrails_datasets/<profile>/v<n>/<file>` |
 | Qdrant | Dense vectors per product | `kp_<slug>_<id8>` |
 | OpenSearch | BM25 index per product | `kp_<slug>_<id8>` |
 | Postgres (ingestion) | Sources, files, profiles, products, destinations, pipelines | — |
@@ -169,7 +190,7 @@ called out separately. The page's `Both` choice creates two sequential runs (`se
   `init_logs()`; collector credentials live in gitignored `otel/.env`; Grafana dashboards/alerts
   are applied from `otel/grafana/apply.py` (service-account token + Prometheus/Mimir datasource).
 
-## 8. Known constraints (2026-12-24)
+## 8. Known constraints (2026-12-27)
 
 - The corpus collections are 2048-dimensional; only a 2048-dimension embedding model can write to
   them without a rebuild.
@@ -189,12 +210,14 @@ called out separately. The page's `Both` choice creates two sequential runs (`se
   `question_type`/`category` metadata, so the per-category aggregate is empty unless
   `additional_metadata` supplies it.
 - Uploaded dataset re-upload within a version and dataset/version deletion cascade evaluation runs;
-  synthetic Regenerate is copy-on-write. Prompts and guard configs have Git-backed version
-  libraries; pipelines and ingestion profiles still have no version history.
+  synthetic Regenerate is copy-on-write. Guardrails datasets have profile/version history but one
+  JSON dataset per version; replacing it deletes the previous dataset and its runs. Prompts and guard
+  configs have Git-backed version libraries; pipelines and ingestion profiles still have no version
+  history.
 
 ## 9. Where the detail lives
 
 - Ingestion: `rag-ingestion-manager-docs/overall-rag-ingestion-manager.md` and its five page docs.
 - Retrieval: `rag-retrieval-chat-manager-docs/overall-rag-retrieval-chat-manager.md` and its
-  sixteen page docs.
+  seventeen page docs.
 - Operations: `two_project_run.md`; Grafana provisioning: `otel/grafana/README.md`.

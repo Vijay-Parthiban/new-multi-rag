@@ -8508,12 +8508,12 @@ select.input option {
    table-layout: fixed, so the columns need widths of their own. */
 .sd-rows { border-top: 1px solid var(--border-muted); }
 
-.sd-rows .fabric-table th:nth-child(1) { width: 52px; }
-.sd-rows .fabric-table th:nth-child(2) { width: 25%; }
-.sd-rows .fabric-table th:nth-child(3) { width: 25%; }
-.sd-rows .fabric-table th:nth-child(4) { width: 7%; }
-.sd-rows .fabric-table th:nth-child(5) { width: 20%; }
-.sd-rows .fabric-table th:nth-child(6) { width: 15%; }
+.sd-rows .fabric-table th:nth-child(1) { width: 44px; }
+.sd-rows .fabric-table th:nth-child(2) { width: 36%; }
+.sd-rows .fabric-table th:nth-child(3) { width: 10%; }
+.sd-rows .fabric-table th:nth-child(4) { width: 10%; }
+.sd-rows .fabric-table th:nth-child(5) { width: 16%; }
+.sd-rows .fabric-table th:nth-child(6) { width: 22%; }
 
 /* Below a tablet the version table drops the created time, which is the only
    column that loses no meaning and the one that collides with the status. */
@@ -8531,14 +8531,6 @@ select.input option {
 }
 
 .sd-row-click { cursor: pointer; }
-
-/* The manual table has five columns and no evolutions column, so its shares of the
-   width are its own. Without this the leftover space lands on the row number. */
-.sd-rows--manual .fabric-table th:nth-child(1) { width: 5%; }
-.sd-rows--manual .fabric-table th:nth-child(2) { width: 40%; }
-.sd-rows--manual .fabric-table th:nth-child(3) { width: 35%; }
-.sd-rows--manual .fabric-table th:nth-child(4) { width: 7%; }
-.sd-rows--manual .fabric-table th:nth-child(5) { width: 13%; }
 
 .sd-row-click:hover td { background: var(--bg-subtle); }
 

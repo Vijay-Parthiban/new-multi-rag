@@ -45,6 +45,43 @@ def test_parse_scores_puts_unreturned_documents_below_negative_scores():
 
 
 @patch("reranker_core.litellm_reranker.OpenAI")
+def test_litellm_reranker_splits_documents_at_the_model_batch_limit(mock_openai_cls):
+    from reranker_core.litellm_reranker import _MAX_RERANK_DOCUMENTS, LiteLLMReranker
+
+    mock_client = MagicMock()
+    mock_openai_cls.return_value = mock_client
+    mock_client.post.side_effect = [
+        {"results": [{"index": 0, "relevance_score": 0.1}]},
+        {"results": [{"index": 0, "relevance_score": 0.99}]},
+    ]
+    settings = MagicMock()
+    settings.litellm_base_url = "http://localhost:4000"
+    settings.openai_api_key = "sk-test"
+    chunks = [
+        RetrievedChunk(
+            id=str(index),
+            content=f"passage {index}",
+            source_type="web_scrape",
+            source_id="job",
+            source_locator="https://example.com",
+            chunk_index=index,
+            chunk_type="text",
+            retrieval_score=0.5,
+        )
+        for index in range(_MAX_RERANK_DOCUMENTS + 1)
+    ]
+
+    result = LiteLLMReranker(
+        settings, model_name="collab/Nemotron-3.5-Rerank-1B-BF16"
+    ).rerank("query", chunks, top_k=1)
+
+    assert result[0].id == str(_MAX_RERANK_DOCUMENTS)
+    bodies = [call.kwargs["body"] for call in mock_client.post.call_args_list]
+    assert [len(body["documents"]) for body in bodies] == [_MAX_RERANK_DOCUMENTS, 1]
+    assert all(body["top_n"] == 1 for body in bodies)
+
+
+@patch("reranker_core.litellm_reranker.OpenAI")
 def test_litellm_reranker_accepts_a_previously_reranked_chunk(mock_openai_cls):
     from reranker_core.litellm_reranker import LiteLLMReranker
 

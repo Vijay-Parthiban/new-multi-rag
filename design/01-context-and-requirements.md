@@ -125,7 +125,12 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
 - EVL-4 Replay multi-turn rows and score the final answer.
 - EVL-5 Verify each guardrail rail independently, per config, in service and pipeline modes.
 - EVL-6 Sample the pipeline's Core profile and linked strategy profile together in one paired run,
-  recording each row's `benchmark_scope` (`core` / `strategy`).
+  recording each row's `benchmark_scope` (`core` / `strategy`); filter Core and strategy profiles by
+  the selected Synthetic/Manual source and pipeline Knowledge Product, show every strategy profile
+  linked to the pipeline, and clamp the requested row count to the smaller dataset before sampling.
+- EVL-7 Scope Dataset Validator traces by profile type: a Core profile covers every pipeline of
+  its Knowledge Product and a strategy profile covers only its linked pipeline; preview and row
+  edits use the profile/version scope (optional Fabric profile link).
 
 ### Operations
 

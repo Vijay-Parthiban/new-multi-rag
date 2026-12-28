@@ -9,8 +9,11 @@ from eval_core.synthesis import (
     LiteLlmModel,
     build_contexts,
     build_synthesizer,
+    order_context_groups,
     _multi_row,
     _split_turns,
+    _valid_turns,
+    _verify_turns,
 )
 
 
@@ -58,6 +61,73 @@ def test_build_contexts_dedupes_a_repeated_chunk():
     groups = build_contexts([chunk, dict(chunk)], chunks_per_context=4)
     assert groups == [ContextGroup(file_key="a.pdf", texts=["a0"], pages=(0,))]
 
+def test_build_contexts_drops_low_information_chunks_for_synthesis():
+    substantive = (
+        "The Bank pays interest to customers for delayed realisation of cheques sent for "
+        "collection within India and is not liable beyond fourteen working days."
+    )
+    chunks = [
+        {"file_key": "a.pdf", "page_index": 0, "chunk_index": 0, "text": "Customer Protection Policy"},
+        {"file_key": "a.pdf", "page_index": 0, "chunk_index": 1, "text": "Page 1 of 9\nUpdated: June 2023"},
+        {
+            "file_key": "a.pdf",
+            "page_index": 0,
+            "chunk_index": 2,
+            "text": "No, the customer will be provided an option to close the account or switch to another eligible scheme without paying the revised charges or interest within sixty days.",
+        },
+        {
+            "file_key": "a.pdf",
+            "page_index": 0,
+            "chunk_index": 3,
+            "text": "Can the Bank discontinue or change a product, existing branch location, working hours, or contact details without informing its customers in advance?",
+        },
+        {"file_key": "a.pdf", "page_index": 1, "chunk_index": 0, "text": substantive},
+    ]
+    groups = build_contexts(chunks, chunks_per_context=2, drop_low_information=True)
+    assert groups == [
+        ContextGroup(file_key="a.pdf", texts=[substantive], pages=(1,))
+    ]
+
+
+def test_order_context_groups_interleaves_files_and_is_seeded():
+    groups = [
+        ContextGroup(file_key="a.pdf", texts=["a1"]),
+        ContextGroup(file_key="b.pdf", texts=["b1"]),
+        ContextGroup(file_key="a.pdf", texts=["a2"]),
+        ContextGroup(file_key="b.pdf", texts=["b2"]),
+    ]
+    ordered = order_context_groups(groups, seed="profile-1")
+    assert ordered[:2][0].file_key != ordered[:2][1].file_key
+    assert ordered == order_context_groups(groups, seed="profile-1")
+    assert {g.texts[0] for g in ordered} == {"a1", "a2", "b1", "b2"}
+
+
+def test_valid_turns_rejects_metadata_questions_and_evasive_answers():
+    metadata = {
+        "turns": [
+            {"question": "What is the exact title of the policy?", "answer": "The policy title is X."}
+        ]
+    }
+    evasive = {
+        "turns": [
+            {
+                "question": "What is the maximum donation limit?",
+                "answer": "The context does not state the maximum donation limit.",
+            }
+        ]
+    }
+    good = {
+        "turns": [
+            {
+                "question": "What is the maximum donation limit?",
+                "answer": "Profit-making banks may donate up to one per cent of net profit.",
+            }
+        ]
+    }
+    assert _valid_turns(metadata, 1) is not None
+    assert _valid_turns(evasive, 1) is not None
+    assert _valid_turns(good, 1) is None
+
 
 def test_split_turns_returns_the_turns_in_order():
     model = _ReplyModel(
@@ -91,6 +161,23 @@ def test_split_turns_gives_up_after_two_invalid_replies():
     model = _ReplyModel(["not json", '{"turns": [{"question": "", "answer": "A1."}]}'])
     assert _split_turns(model, scenario="S", expected_outcome="E", context=["ctx"], turns=1) is None
     assert len(model.prompts) == 2
+
+def test_split_turns_retries_when_answers_fail_grounding_verification():
+    good = '{"turns": [{"question": "What is the limit?", "answer": "One per cent."}]}'
+    bad_reply = '{"supported": false, "reason": "limit not stated"}'
+    good_reply = '{"supported": true, "reason": "supported"}'
+    model = _ReplyModel([good, bad_reply, good, good_reply])
+    turns = _split_turns(
+        model,
+        scenario="S",
+        expected_outcome="E",
+        context=["The limit is one per cent."],
+        turns=1,
+        verify=lambda qa: _verify_turns(model, context=["The limit is one per cent."], qa=qa),
+    )
+    assert turns == [{"question": "What is the limit?", "answer": "One per cent."}]
+    assert len(model.prompts) == 4
+    assert "not supported by the context" in model.prompts[2]
 
 
 def test_multi_row_uses_the_last_turn_as_its_question():

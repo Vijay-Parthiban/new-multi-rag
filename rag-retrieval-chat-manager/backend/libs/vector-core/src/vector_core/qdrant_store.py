@@ -40,6 +40,7 @@ class QdrantStore:
         limit: int = 5,
         mode: SearchMode = "hybrid",
         query_filter: qmodels.Filter | None = None,
+        exclude_payload_keys: tuple[str, ...] = (),
     ) -> qmodels.QueryResponse:
         return self._store.search(
             dense_vector=dense_vector,
@@ -47,6 +48,7 @@ class QdrantStore:
             limit=limit,
             mode=mode,
             query_filter=query_filter,
+            exclude_payload_keys=exclude_payload_keys,
         )
 
     async def async_search(
@@ -57,6 +59,7 @@ class QdrantStore:
         limit: int = 5,
         mode: SearchMode = "hybrid",
         query_filter: qmodels.Filter | None = None,
+        exclude_payload_keys: tuple[str, ...] = (),
     ) -> qmodels.QueryResponse:
         return await self._store.async_search(
             dense_vector=dense_vector,
@@ -64,6 +67,7 @@ class QdrantStore:
             limit=limit,
             mode=mode,
             query_filter=query_filter,
+            exclude_payload_keys=exclude_payload_keys,
         )
 
     def scroll_payloads(

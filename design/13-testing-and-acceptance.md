@@ -125,13 +125,13 @@ docker exec guardrails python /app/check_validate_api.py
 | 07 | Chat | `curl -s -X POST http://127.0.0.1:8001/api/assistants/<slug>/chat -H 'Content-Type: application/json' -d '{"query":"What is this document about?"}'` | Non-empty `answer` and a non-empty source list; `/chat/stream` emits SSE `token` frames then `done` |
 | 08 | Prompts | `curl -s http://127.0.0.1:8001/api/prompt-libraries`; `GET /api/prompt-libraries/<id>`; `GET /prompt-templates?knowledge_product_id=<kp>` | Library/version/template edits commit, activation materializes active templates, and Pipeline dropdown sees only active version |
 | 09 | Real Time Monitoring | `curl -s 'http://127.0.0.1:8001/chat/stats?limit=20'`; `curl -s http://127.0.0.1:8001/chat/messages/<message_id>/metrics` | Stats rows with latency and stage scores; a fresh turn is `pending`, then `completed` once the eval worker runs |
-| 10 | Dataset Validator | `curl -s http://127.0.0.1:8001/api/dataset-validator/profiles/<profile>/conversations`; `PUT /profiles/<profile>/pipeline` | Conversation list from the linked pipeline; appended rows appear on the active version |
+| 10 | Dataset Validator | `curl -s http://127.0.0.1:8001/api/dataset-validator/profiles/<profile>/conversations`; `GET/PATCH /api/dataset-profiles/<profile>/datasets/<dataset>` | Core profile lists traces from every pipeline on its Knowledge Product; strategy profile lists only its linked pipeline; Synthetic/Manual tabs filter both; preview/edit works through the synthetic/manual profile/version (Fabric link optional); appended rows appear on the active version |
 | 11 | Uploaded Datasets | `curl -s http://127.0.0.1:8001/api/uploaded-datasets/profiles` | Profiles with versions; uploading a CSV/JSON/JSONL creates a version; rows stored under `dataset-fabric` |
 | 12 | Synthetic Datasets | `curl -s http://127.0.0.1:8001/api/synthetic-datasets/profiles`; `GET /api/synthetic-datasets/strategy-presets` | Core and strategy profiles with versions; strategy profile snapshots pipeline strategy and prefills preset; generated kind queued then ready |
-| 13 | Offline Evaluation | `curl -s http://127.0.0.1:8001/evaluate/datasets`; `GET /evaluate/datasets/<id>/coverage`; `POST /evaluate/runs` with a dataset (optionally `paired_dataset_id`); `GET /evaluate/runs/<run_id>`; `GET /evaluate/runs/<run_id>/items` | Coverage preview returns counts/predicted statuses/warnings; paired Core+strategy rows carry `benchmark_scope`; run completes; per-row scores incl. `nonllm_context_*`; undefined metrics absent with a `skipped` reason; judge failures counted; the page allows `structured` and blocks only `image_vision` |
+| 13 | Offline Evaluation | `curl -s http://127.0.0.1:8001/evaluate/datasets`; `GET /evaluate/datasets/<id>/coverage`; `POST /evaluate/runs` with a dataset (optionally `paired_dataset_id`); `GET /evaluate/runs/<run_id>`; `GET /evaluate/runs/<run_id>/items` | Synthetic/Manual tabs filter Core + linked strategy profiles to the pipeline's Knowledge Product and show every strategy profile for that pipeline; paired run sends clamped `sample_size` per dataset; Core+strategy rows carry `benchmark_scope`; single-turn and multi-turn runs stay separate; coverage preview returns counts/predicted statuses/warnings; per-row scores incl. `nonllm_context_*`; undefined metrics absent with a `skipped` reason; judge failures counted; the page allows `structured` and blocks only `image_vision` |
 | 14 | Guard Config | `curl -s http://127.0.0.1:8001/guardrails/guards`; `/guardrails/on-fail-options`; `GET/POST /api/guard-libraries`; `GET /guardrails/configs?knowledge_product_id=<kp>` | Catalog and on-fail values; guard library versions commit, active version materializes configs and filters the Pipeline dropdown; a guard list with no item is rejected |
 | 15 | Guard Traces | `curl -s http://127.0.0.1:8001/guardrails/traces`; `/guardrails/stats` | Traces for input/retrieval/output phases; a turn with no config reads `config_id: null` and `No config`, not `500` |
-| 16 | Guard Evaluation | `curl -s -X POST http://127.0.0.1:8001/guardrails-evaluate/datasets/seed`; `GET /guardrails-evaluate/datasets`; `POST /guardrails-evaluate/runs`; `GET /guardrails-evaluate/runs/<run_id>` | Seed imports `golden/guardrails-dataset.json` (14 rows); a run stores `mode` (`service` or `pipeline`; page Both issues two sequential runs), completes on the worker, and returns aggregate metrics |
+| 16 | Guard Evaluation | `curl -s -X POST http://127.0.0.1:8001/guardrails-evaluate/datasets/seed`; `GET /guardrails-evaluate/datasets?versioned_only=true`; `POST /guardrails-evaluate/runs`; `GET /guardrails-evaluate/runs/<run_id>` | Versioned datasets from `/guardrails/dataset` and legacy seed datasets are listed appropriately; a run stores `mode`, optional `pipeline_slug` and `config_snapshot.sample_size` (default 5 rows), completes on the worker, and returns aggregate metrics |
 
 ## 9. Acceptance matrix — evaluation features
 
@@ -144,7 +144,7 @@ docker exec guardrails python /app/check_validate_api.py
 | Model-role resolution | Point `judge_model` or a pipeline `rerank_model` at a retired alias, then create a run | Run config stores the fallback `og-hy4-flash` / `nvidia-nemotron-3.5-rerank-8b` and the replaced name in `*_model_replaced` |
 | Structured RAG | Ingest `.sql`, `.csv`, `.xlsx`, `.parquet`, `.json`, `.xml` into a product with `relational_pgvector`; chat queries rows | Product schema contains tables plus `_structured_tables`; Structured RAG returns an answer with file citations; changed/deleted file drops old tables |
 | Adaptive RAG | Create and chat an `adaptive` pipeline | Direct/single/multi route selected by classifier; direct answer returns no sources; iterative route merges chunks |
-| Paired profile run | Create Core + strategy profiles, run with both selected | One run contains rows with both `benchmark_scope` values; changing profile/kind does not change pipeline-scoped run history |
+| Paired profile run | Create Core + strategy profiles, run with both selected | Core and strategy rows carry both `benchmark_scope` values; Synthetic/Manual tabs filter both sides to the selected KP/pipeline; every same-pipeline strategy profile appears; `Rows to test` is clamped and sent as `sample_size`, producing `effectiveRows` Core + `effectiveRows` strategy rows; changing profile/kind does not change pipeline-scoped run history; single-turn and multi-turn runs remain separate |
 | Aggregate uncertainty | Run a dataset with 2+ scored rows | Each mean carries `stderr_*`, `ci95_low_*`, `ci95_high_*`; timing keys carry p50/p95; the KPI grid hides auxiliary keys and BLEU/ROUGE/chrF from the cards |
 | Offline custom metrics | `uv run python scripts/e2e_offline_eval_csv.py` | `behavior_match` and `keypoint_coverage` computed; per-category block returned |
 | Multi-turn dataset | Upload a JSONL row with `turns`; run it | Every user turn replays; the last answer is scored |
@@ -198,6 +198,20 @@ The full stack was started through `scripts/dev.sh` and checked in Chromium:
   Core/strategy profiles and therefore shows the profile-required warning until datasets exist.
 - Frontend build succeeded after the Offline Evaluation gate fix.
 
+## 12. Live browser smoke record (2026-12-28)
+
+- Dataset Validator Synthetic/Manual tabs showed only the selected source's Core profile plus all
+  same-pipeline strategy profiles. Core Synthetic listed 64 traces across Knowledge Product
+  pipelines (e.g. Adaptive) and Core Manual listed the same scope; Vector strategy listed only its
+  linked `bob-vector` traces. Single-turn and multi-turn dataset previews loaded 5 rows each with
+  no "not linked to a profile" message.
+- Offline Evaluation paired BoB Vector runs completed with 5 Core + 5 strategy rows: single-turn
+  run `f91616ed-1d09-4376-8fc3-407f8e3b92c0` and synthetic multi-turn run
+  `a85015b8-e409-4633-b90a-4e963ba063d0` both showed `10/10`, Core `5/5`, Strategy `5/5` in full
+  metrics details; multi-turn Question rows expanded to User/Assistant conversation turns.
+- Full metrics views showed Overall/Core/Strategy scopes × Retrieval/Reranker/Generation; all
+  metrics had values and `Complete` coverage with no empty tables or NaN.
+
 ## Recreate checklist
 
 - [ ] `backend/tests/unit` and `backend/tests/integration` exist in the retrieval workspace, with pytest configured in `pyproject.toml`.
@@ -208,4 +222,4 @@ The full stack was started through `scripts/dev.sh` and checked in Chromium:
 - [ ] The guard evaluation rows exercise both `service` and `pipeline` modes (page Both = two runs) and every aggregate metric named in §9.
 - [ ] Smoke commands name exact host ports; the frontends are opened on `127.0.0.1`.
 - [ ] Both frontends pass `npx tsc -b` and `npm run build`.
-- [ ] Migration heads are `021` / `020`; coverage/reference-context scoring, Grafana dry-run, Structured RAG, Adaptive RAG, paired profile runs and guard/prompt library versioning are in the acceptance matrix.
+- [ ] Migration heads are `021` / `022`; coverage/reference-context scoring, Grafana dry-run, Structured RAG, Adaptive RAG, profile-scoped validation, paired profile runs, guard/prompt library versioning, guardrails dataset versions and archive views are in the acceptance matrix.

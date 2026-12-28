@@ -4,10 +4,15 @@
 
 ## 1. Purpose and route
 
-The page scores a saved `GuardrailsConfig` against a golden dataset of texts with expected block
-behaviour. It seeds or uploads a dataset, lists the configs Chat itself uses, starts a run and shows
-accuracy, the confusion matrix, detection and masking rates, per-category precision/recall, and every
-item's expected versus actual verdict.
+The page scores a saved `GuardrailsConfig` against a versioned guardrails dataset authored on the
+Guardrails Dataset page (`/guardrails/dataset`). The dataset selector only lists datasets uploaded
+through that page (`versioned_only=true`); legacy seeded/uploaded datasets stay out. The pipeline
+selector is always shown, and the config selector loads active configs from Guard Config for the
+selected pipeline's Knowledge Product. A random-row count (default `5`) samples rows per run. The
+page shows accuracy, the confusion matrix, detection and masking rates, per-category
+precision/recall, and every item's expected versus actual verdict. The header `Archived` link opens
+`/archived/guard-evaluation`, showing archived Guard Config versions for deleted Knowledge Products
+with a detail view and permanent delete.
 
 Two **run modes** exist, and the page offers three choices:
 
@@ -29,17 +34,19 @@ appear.
 
 ```
 +----------------------------------------------------------------------------------+
-| Guardrails Offline Evaluation          [Re-load bundled dataset] [Refresh]        |
+| Guardrails Offline Evaluation                              [Refresh]              |
 +----------------------------------------------------------------------------------+
 | Golden dataset                        | Chat guardrails config                    |
-|  Upload JSON [file] (? .json)         |  Saved config [select]                    |
-|  [x] Replace if name already exists   |  Runs as [both] [guard chips]             |
-|  Dataset [select: name (N items)]     |  Mode (*) Service only ( ) Pipeline only  |
-|  [Delete dataset]                     |         (*) Both                          |
-|                                       |  Pipeline [select] (not in service mode)  |
+|  Dataset [select: name (N items)]     |  Pipeline [select] (always shown)         |
+|  link: Guardrails Dataset             |  Saved config [select]                    |
+|                                       |  Runs as [both] [guard chips]             |
+|                                       |  Mode (*) Service only ( ) Pipeline only  |
+|                                       |         (*) Both                          |
+|                                       |  Random rows [5]                          |
 |                                       |  [Start guardrails evaluation]            |
 +----------------------------------------------------------------------------------+
-| Runs   "N runs"   Created | Status | Config | Mode | Accuracy      [Open]          |
+| Runs   Not loaded / "N runs"   [View Runs]                                        |
+|  Created | Status | Config | Mode | Accuracy      [Open]                           |
 +----------------------------------------------------------------------------------+
 | Scores:  accuracy hero, evaluated/total, skipped, errored, infra errors             |
 |  Bars: Precision, Recall, F1, Guard match, Benign pass, Over-block, Mask correct,   |
@@ -52,11 +59,23 @@ appear.
 +----------------------------------------------------------------------------------+
 ```
 
-- `Load bundled golden dataset` calls `POST /datasets/seed`; the replace checkbox is checked by
-  default on upload. A dataset delete opens a confirm dialog on the shared modal shell.
+- The Golden dataset panel only selects a versioned dataset; upload, replace and delete controls live
+  on `/guardrails/dataset`, with a link from the panel and empty state.
+- Selecting a pipeline derives its `knowledge_product_id` and reloads the config list with
+  `GET /guardrails/configs?active_only=true&library_only=true&knowledge_product_id=...`. Only active
+  configs from that Knowledge Product's Guard Config library appear; a KP without a library gets no
+  fallback legacy configs. Changing pipelines clears and reloads configs; the pipeline's saved
+  `guardrails_config_id` is preferred when present.
+- The runs list stays `Not loaded` until `View Runs` is pressed with a dataset, pipeline, and config
+  selected. The button is disabled until all three are chosen; the request sends all three as
+  filters (`dataset_id`, `pipeline_slug`, `config_id`). Changing any selection clears the loaded
+  runs and selected run detail.
+- `Random rows` is numeric, 1–500, defaults to `5`, and is sent as `sample_size` on every run. If
+  the dataset has fewer rows, the worker evaluates all of them.
 - `Runs as` renders the mode tag plus one chip per selected guard.
-- The Start button requires a dataset, a config, and a pipeline when the mode is not `service`; it
-  shows a spinner and an elapsed second count while the runs are live.
+- The Start button requires a dataset, a config, and a pipeline for all modes (the pipeline supplies
+  both the config's KP and the chat route in pipeline mode); it shows a spinner and an elapsed second
+  count while the runs are live.
 - Each runs-list row carries a `mode` tag (`service` / `pipeline`) beside status and accuracy, plus
   `n missed · n false` under the accuracy cell.
 - A run whose every row failed hides the zeroed bars and shows the item error instead.
@@ -65,27 +84,31 @@ appear.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/guardrails-evaluate/datasets/seed` | Import the bundled dataset (`path`, `replace`) |
-| `POST` | `/guardrails-evaluate/datasets/upload` | Import a JSON file (multipart, `?replace=`) |
-| `POST` | `/guardrails-evaluate/datasets` | Import a JSON body (`?replace=`) |
-| `GET` | `/guardrails-evaluate/datasets?limit=` | List datasets with item counts |
-| `DELETE` | `/guardrails-evaluate/datasets/{id}` | Delete a dataset and its runs |
+| `GET` | `/guardrails-evaluate/datasets?versioned_only=true` | List versioned datasets for the page |
+| `GET` | `/guardrails-evaluate/datasets` | Legacy list, including unversioned datasets (scripts) |
+| `POST` | `/guardrails-evaluate/datasets/seed` | Legacy seed endpoint kept for `e2e_guardrails.py` |
+| `POST` | `/guardrails-evaluate/datasets/upload` | Legacy JSON upload endpoint kept for scripts |
+| `POST` | `/guardrails-evaluate/datasets` | Legacy JSON body import (`?replace=`) |
+| `DELETE` | `/guardrails-evaluate/datasets/{id}` | Legacy delete; the page manages datasets on `/guardrails/dataset` |
 | `POST` | `/guardrails-evaluate/runs` | Create a run (queued) |
 | `GET` | `/guardrails-evaluate/runs/{id}` | Run status and metrics |
-| `GET` | `/guardrails-evaluate/datasets/{id}/runs` | Runs of one dataset, newest first |
+| `GET` | `/guardrails-evaluate/datasets/{id}/runs?pipeline_slug=&config_id=` | Filtered runs, newest first |
 | `GET` | `/guardrails-evaluate/runs/{id}/items` | Per-item results |
-| `GET` | `/guardrails/configs` | Config selector |
+| `GET` | `/guardrails/configs?active_only=true&library_only=true&knowledge_product_id=` | Current library configs for the selected pipeline's KP |
 | `GET` | `/api/pipelines` | Pipeline selector (`8007`) |
 
-Client functions live in `frontend/src/guardrailsEvalApi.ts` (`uploadGuardrailsGoldenDataset`,
-`listGuardrailsGoldenDatasets`, `deleteGuardrailsGoldenDataset`, `createGuardrailsEvalRun(datasetId,
-configId, mode, pipelineSlug)`, `getGuardrailsEvalRun`, `listGuardrailsDatasetRuns`,
-`listGuardrailsEvalRunItems`). The seed call is a local wrapper in the page.
+Client functions live in `frontend/src/guardrailsEvalApi.ts` (`listGuardrailsGoldenDatasets({
+`versionedOnly: true })`, `createGuardrailsEvalRun(datasetId, configId, mode, pipelineSlug,
+sampleSize)`, `getGuardrailsEvalRun`, `listGuardrailsDatasetRuns(id, { pipelineSlug, configId })`,
+`listGuardrailsEvalRunItems`).
 
-`POST /runs` body: `{dataset_id, guardrails_config_id, mode, pipeline_slug}`. `mode` is
+`POST /runs` body: `{dataset_id, guardrails_config_id, mode, pipeline_slug, sample_size}`. `mode` is
 `service` or `pipeline`; `pipeline_slug` is required for `pipeline` and answers
-`422 "pipeline_slug is required for pipeline mode"` when missing. The response is
-`{run_id, status}`.
+`422 "pipeline_slug is required for pipeline mode"` when missing; the page sends it for service runs
+too so the run records its context. `sample_size` is optional (1–500); omitted means evaluate every
+row. The response is `{run_id, status}`.
+
+`GET /datasets/{id}/runs` accepts optional `pipeline_slug` and `config_id` query filters.
 
 `GuardrailsEvalRunResponse`: `run_id`, `dataset_id`, `config_id`, `status`, `mode`,
 `pipeline_slug`, `config_snapshot`, `aggregate_metrics`, `error_message`, `created_at`,
@@ -96,14 +119,15 @@ The page sends `both` as two sequential creates, never as a request value.
 ## 4. Backend behaviour
 
 **Serving a run.** `create_guardrails_eval_run` loads the dataset and the `GuardrailsConfig`, freezes
-the config into `config_snapshot` (`config_id`, `name`, `mode`, `guards`, `settings`, `is_active`),
-creates the run with `mode` and `pipeline_slug`, commits and enqueues the worker task. `POST /runs`
-is the only writer; the old synchronous path is gone.
+the config plus `sample_size` into `config_snapshot` (`config_id`, `name`, `mode`, `guards`,
+`settings`, `is_active`, `sample_size`), creates the run with `mode` and `pipeline_slug`, commits and
+enqueues the worker task. `POST /runs` is the only writer; the old synchronous path is gone.
 
-**Worker.** `run_guardrails_evaluation(run_id)` marks the run `running`, reads the dataset items, and
-scores each row, writing the run item as it finishes, so a crashed run keeps what it completed. A
-per-row exception is stored on that item as `failed`. A fatal error calls
-`complete_run(status="failed", error_message=...)` and re-raises.
+**Worker.** `run_guardrails_evaluation(run_id)` marks the run `running`, reads the dataset items,
+applies `_sample(items, sample_size, seed)` when `sample_size` is set (keeping all rows when omitted
+or past the dataset size), and scores each sampled row, writing the run item as it finishes, so a
+crashed run keeps what it completed. A per-row exception is stored on that item as `failed`. A fatal
+error calls `complete_run(status="failed", error_message=...)` and re-raises.
 
 **Service scorer** (`evaluate_guardrails_item`):
 
@@ -168,9 +192,10 @@ row the outcome holds `flagged_guards`, `missed_flags`, `unexpected_flags`, `unv
 | `expected_flags` | [] | Guards that must report a failed validation, blocking or not |
 | `derive_block` | false | Derive the expected block from the config's `on_fail` |
 
-The import route folds these into `metadata`, so no column was added. `GuardrailsEvalItem` reads the
-same names, falling back to `metadata` for rows written before the fields existed. `guard_options()`
-is `acceptable_guards`, else `[expected_guard]`, else `flags_wanted()`.
+The import route folds these into `metadata`, so no column was added. The Guardrails Dataset page
+uses the same parser and folding when it uploads a version's JSON file. `GuardrailsEvalItem` reads
+the same names, falling back to `metadata` for rows written before the fields existed.
+`guard_options()` is `acceptable_guards`, else `[expected_guard]`, else `flags_wanted()`.
 
 **Aggregate metrics** (`aggregate_guardrails_metrics`):
 
@@ -195,9 +220,11 @@ is `acceptable_guards`, else `[expected_guard]`, else `flags_wanted()`.
 An undefined score is `None`, never zero: a run with no benign row did not over-block anything. An
 empty leak list from a `fix` rail counts as a leak, because the unmasked value went through.
 
-**Tables.** `guardrails_golden_datasets`, `guardrails_golden_dataset_items`,
-`guardrails_eval_runs` (now with `mode` and `pipeline_slug`, migration `016_guardrails_eval_mode`),
-`guardrails_eval_run_items`.
+**Tables.** `guardrails_dataset_profiles`, `guardrails_dataset_versions` (profile/version state for
+the Guardrails Dataset page), `guardrails_golden_datasets` (carrying `profile_id`, `version_id`,
+storage fields and `row_count` since migration `022_guardrails_dataset_versions`),
+`guardrails_golden_dataset_items`, `guardrails_eval_runs` (with `mode` and `pipeline_slug`,
+migration `016_guardrails_eval_mode`), `guardrails_eval_run_items`.
 
 **Settings.** `pipeline_base_url` (default `http://127.0.0.1:8001`), `rag_api_key` (empty), and
 `guardrails_golden_dataset_path` (default `../../golden/guardrails-dataset.json`).
@@ -206,8 +233,14 @@ empty leak list from a `fix` rail counts as a leak, because the unmasked value w
 
 - `service` mode takes seconds per run; `pipeline` mode runs a whole chat turn per row, so minutes per
   row. `Both` is two runs executed in order, not one run with a flag.
-- Pipeline mode uses the first pipeline the user selects; the page defaults the select to `resume-q-a`
-  when it exists, else the first pipeline.
+- Pipeline selection is required in every mode because it supplies both the Knowledge Product whose
+  Guard Config configs are listed and the chat route used in pipeline mode. The page defaults the
+  select to `resume-q-a` when it exists, else the first pipeline.
+- Config lookup on Guard Evaluation is KP-scoped and library-only (the active library version's
+  active configs). A KP without a library shows no configs; legacy global configs are importable
+  on Guard Config but are not offered here until imported and activated.
+- View Runs queries `list_runs_for_dataset` with `pipeline_slug` and `config_id` filters alongside
+  the dataset id; API callers that omit the filters still get every run of the dataset.
 - A guardrail reachability problem is recorded as a row error, not a block; `infra_error_rate` names
   the size of the problem.
 - `expected_masked` is observable only where text comes back: the retrieval phase (masked passages)
@@ -217,3 +250,16 @@ empty leak list from a `fix` rail counts as a leak, because the unmasked value w
 - A row's expected guard may be any of `acceptable_guards`, because the config runs its rails in
   order and the first failure wins.
 - Deleting a dataset cascades to its runs and items; the confirm dialog states that.
+- Guardrails Dataset page uploads are versioned records linked through
+  `guardrails_golden_datasets.profile_id` / `version_id`; this page requests `versioned_only=true`
+  and lists every versioned dataset, including non-active versions, while unversioned legacy
+  datasets remain invisible. Activating a version on `/guardrails/dataset` changes only that
+  profile's active marker; it does not filter this list.
+- Replacing a version's dataset on `/guardrails/dataset` deletes the previous dataset and its runs.
+
+## 7. Related pages
+
+- [17 — Guardrails Dataset](./17-guardrails-dataset.md) manages versioned guardrails dataset
+  profiles and uploads.
+- [14 — Guard Config](./14-guard-config.md) manages the Git-backed guard libraries whose active
+  configs appear in the config selector.

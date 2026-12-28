@@ -8,28 +8,86 @@
   "tags": ["rag-platform", "overview"],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
   "time": {"from": "now-6h", "to": "now"},
   "templating": {"list": []},
   "panels": [
     {
+      "id": 10,
+      "type": "stat",
+      "title": "Turns (range)",
+      "gridPos": {"h": 5, "w": 4, "x": 0, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(rag_chat_duration_milliseconds_count[$__range])) or vector(0)", "legendFormat": "turns"}]
+    },
+    {
+      "id": 11,
+      "type": "stat",
+      "title": "Turn p95 latency",
+      "gridPos": {"h": 5, "w": 4, "x": 4, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "ms", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 20000}, {"color": "red", "value": 45000}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le) (rate(rag_chat_duration_milliseconds_bucket[$__rate_interval])))", "legendFormat": "p95"}]
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "Avg chunks / turn",
+      "gridPos": {"h": 5, "w": 4, "x": 8, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 1, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(rate(rag_chat_chunks_sum[$__rate_interval])) / sum(rate(rag_chat_chunks_count[$__rate_interval]))", "legendFormat": "chunks"}]
+    },
+    {
+      "id": 13,
+      "type": "stat",
+      "title": "Test turns (range)",
+      "gridPos": {"h": 5, "w": 4, "x": 12, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "blue", "value": null}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(rag_chat_duration_milliseconds_count{trace_mode=\"test\"}[$__range])) or vector(0)", "legendFormat": "test"}]
+    },
+    {
+      "id": 14,
+      "type": "stat",
+      "title": "Prod turns (range)",
+      "gridPos": {"h": 5, "w": 4, "x": 16, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(rag_chat_duration_milliseconds_count{trace_mode=\"prod\"}[$__range])) or vector(0)", "legendFormat": "prod"}]
+    },
+    {
+      "id": 15,
+      "type": "stat",
+      "title": "LLM errors (range)",
+      "gridPos": {"h": 5, "w": 4, "x": 20, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(rag_llm_errors_total[$__range])) or vector(0)", "legendFormat": "errors"}]
+    },
+    {
       "id": 1,
       "type": "timeseries",
       "title": "Chat turns / second",
-      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 5},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "reqps", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 15}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
-      "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(rate(rag_chat_duration_milliseconds_count[$__rate_interval]))", "legendFormat": "turns"}
-      ]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(rate(rag_chat_duration_milliseconds_count[$__rate_interval]))", "legendFormat": "turns"}]
     },
     {
       "id": 2,
       "type": "timeseries",
       "title": "Turn latency p50 / p95",
-      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 5},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "ms", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
@@ -39,82 +97,112 @@
       ]
     },
     {
+      "id": 16,
+      "type": "timeseries",
+      "title": "Turn p95 latency by trace mode",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 5},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "ms", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}, "overrides": []},
+      "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le, trace_mode) (rate(rag_chat_duration_milliseconds_bucket[$__rate_interval])))", "legendFormat": "{{trace_mode}} p95"}]
+    },
+    {
       "id": 3,
       "type": "timeseries",
-      "title": "Stage latency p95 (retrieve / rerank / generate)",
-      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "title": "Stage latency p50 / p95 (retrieve / rerank / generate)",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 13},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "ms", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le, stage) (rate(rag_stage_duration_milliseconds_bucket[$__rate_interval])))", "legendFormat": "{{stage}} p95"}
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le, stage) (rate(rag_stage_duration_milliseconds_bucket[$__rate_interval])))", "legendFormat": "{{stage}} p95"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.50, sum by (le, stage) (rate(rag_stage_duration_milliseconds_bucket[$__rate_interval])))", "legendFormat": "{{stage}} p50"}
       ]
     },
     {
       "id": 4,
       "type": "timeseries",
-      "title": "Chunks per turn p95",
-      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "title": "Chunks per turn p95 by retrieval mode",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 13},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi"}},
-      "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le) (rate(rag_chat_chunks_bucket[$__rate_interval])))", "legendFormat": "p95"}
-      ]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le, retrieval_mode) (rate(rag_chat_chunks_bucket[$__rate_interval])))", "legendFormat": "{{retrieval_mode}} p95"}]
+    },
+    {
+      "id": 17,
+      "type": "piechart",
+      "title": "Turns by retrieval mode and trace mode (range)",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 21},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "options": {"legend": {"displayMode": "table", "placement": "right", "values": ["value"]}, "pieType": "donut", "reduceOptions": {"calcs": ["lastNotNull"]}, "tooltip": {"mode": "single"}},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (retrieval_mode, trace_mode) (increase(rag_chat_duration_milliseconds_count[$__range]))", "legendFormat": "{{retrieval_mode}} · {{trace_mode}}"}]
     },
     {
       "id": 5,
       "type": "timeseries",
       "title": "LLM errors by kind",
-      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 21},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "bars", "lineWidth": 1, "fillOpacity": 40}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
-      "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (kind) (increase(rag_llm_errors_total[$__rate_interval]))", "legendFormat": "{{kind}}"}
-      ]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (kind) (increase(rag_llm_errors_total[$__rate_interval])) or vector(0)", "legendFormat": "{{kind}}"}]
     },
     {
       "id": 6,
       "type": "timeseries",
       "title": "Guardrail blocks by phase and guard",
-      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 21},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "bars", "lineWidth": 1, "fillOpacity": 40}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
-      "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (phase, guard) (increase(rag_guardrail_blocks_total[$__rate_interval]))", "legendFormat": "{{phase}} / {{guard}}"}
-      ]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (phase, guard) (increase(rag_guardrail_blocks_total[$__rate_interval])) or vector(0)", "legendFormat": "{{phase}} / {{guard}}"}]
     },
     {
       "id": 7,
       "type": "piechart",
       "title": "Turns by trace mode (range)",
-      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 24},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 29},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "right", "values": ["value"]}, "pieType": "donut", "reduceOptions": {"calcs": ["lastNotNull"]}, "tooltip": {"mode": "single"}},
-      "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (trace_mode) (increase(rag_chat_duration_milliseconds_count[$__range]))", "legendFormat": "{{trace_mode}}"}
-      ]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (trace_mode) (increase(rag_chat_duration_milliseconds_count[$__range]))", "legendFormat": "{{trace_mode}}"}]
     },
     {
       "id": 8,
       "type": "logs",
       "title": "Recent errors (rag-api logs)",
-      "gridPos": {"h": 8, "w": 16, "x": 8, "y": 24},
+      "gridPos": {"h": 8, "w": 16, "x": 8, "y": 29},
       "datasource": {"type": "loki", "uid": "${DS_LOKI}"},
       "options": {"showTime": true, "sortOrder": "Descending", "wrapLogMessage": true, "enableLogDetails": true},
-      "targets": [
-        {"refId": "A", "datasource": {"type": "loki", "uid": "${DS_LOKI}"}, "expr": "{service_name=\"rag-api\"} |~ \"(?i)(error|exception|traceback)\"", "queryType": "range"}
-      ]
+      "targets": [{"refId": "A", "datasource": {"type": "loki", "uid": "${DS_LOKI}"}, "expr": "{service_name=\"rag-api\"} |~ \"(?i)(error|exception|traceback)\"", "queryType": "range"}]
+    },
+    {
+      "id": 18,
+      "type": "timeseries",
+      "title": "Log volume (lines / minute)",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 37},
+      "datasource": {"type": "loki", "uid": "${DS_LOKI}"},
+      "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "bars", "lineWidth": 1, "fillOpacity": 35}}, "overrides": []},
+      "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
+      "targets": [{"refId": "A", "datasource": {"type": "loki", "uid": "${DS_LOKI}"}, "expr": "sum(count_over_time({service_name=\"rag-api\"}[1m]))", "queryType": "range", "legendFormat": "logs/min"}]
+    },
+    {
+      "id": 19,
+      "type": "logs",
+      "title": "Recent rag-api logs",
+      "gridPos": {"h": 8, "w": 16, "x": 8, "y": 37},
+      "datasource": {"type": "loki", "uid": "${DS_LOKI}"},
+      "options": {"showTime": true, "sortOrder": "Descending", "wrapLogMessage": true, "enableLogDetails": true},
+      "targets": [{"refId": "A", "datasource": {"type": "loki", "uid": "${DS_LOKI}"}, "expr": "{service_name=\"rag-api\"}", "queryType": "range"}]
     },
     {
       "id": 9,
       "type": "text",
       "title": "Drill down",
-      "gridPos": {"h": 4, "w": 24, "x": 0, "y": 32},
-      "options": {"mode": "markdown", "content": "**Traces** — Explore → Traces, then run:\n\n```\n{ resource.service.name = \"rag-api\" && name = \"rag.chat\" }\n```\n\n**Logs for one trace** — Explore → Logs, then `{service_name=\"rag-api\"} |= \"<trace_id>\"`.\n\n**AI Observability** — the `chat <model>` spans carry `gen_ai.*` attributes; token and latency panels use `gen_ai.client.*` metrics."}
+      "gridPos": {"h": 4, "w": 24, "x": 0, "y": 45},
+      "options": {"mode": "markdown", "content": "**Traces** — open the **RAG Platform · Traces** dashboard (UID `rag-traces`), or Explore → Traces and run:\n\n```\n{ resource.service.name = \"rag-api\" && name = \"rag.chat\" }\n```\n\n**Logs for one trace** — Explore → Logs, then `{service_name=\"rag-api\"} |= \"<trace_id>\"`.\n\n**AI Observability** — the `chat <model>` spans carry `gen_ai.*` attributes; token and latency panels use `gen_ai.client.*` metrics. Grafana gets the redacted trace copy; prompts and answers stay in Arize AX and Langfuse."}
     }
   ]
 }

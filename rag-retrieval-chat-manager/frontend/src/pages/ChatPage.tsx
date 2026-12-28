@@ -29,6 +29,20 @@ import {
 import { IconChat, IconMoreHorizontal } from "../components/Icons";
 import MarkdownMessage from "../components/MarkdownMessage";
 
+const MAX_RETRIEVAL_COUNT = 256;
+const MAX_RERANK_COUNT = 256;
+const DRAFT_OVERRIDE_KEY = "__draft__";
+
+type ChatOverrideSnapshot = {
+    retrievalMode: string;
+    retrieveLimit: number;
+    rerankEnabled: boolean;
+    topK: number;
+    promptId: string;
+    guardrailsId: string;
+    modelSettings: ModelSettings;
+};
+
 const GUARD_CARD: Record<string, { icon: string; title: string; hint: string; tone: string }> = {
     ban_list: {
         icon: "🚫",
@@ -163,7 +177,7 @@ function retrievalModeForPipeline(pipeline: PipelineRecord | null): string {
         if (lexical) return "sparse";
         return "dense";
     }
-    return "hybrid";
+    return "dense";
 }
 
 function sourceFileName(locator: string): string {
@@ -243,6 +257,10 @@ export default function ChatPage() {
     });
     // Bumped by Reset so the seeding effect runs again for the same pipeline.
     const [resetNonce, setResetNonce] = useState(0);
+    // Per-chat working copies. A chat keeps its overrides while the page is open;
+    // closing/End Session/Reset drops them and restores the pipeline values.
+    const overrideKeyRef = useRef<string>(DRAFT_OVERRIDE_KEY);
+    const overridesByChatRef = useRef<Record<string, ChatOverrideSnapshot>>({});
 
     // Settings start collapsed so the conversation gets the vertical space. The
     // choice is remembered, so opening them survives a reload.
@@ -375,19 +393,51 @@ export default function ChatPage() {
           })
         : "";
 
-    // Seed the working copies from the chosen pipeline, and again on Reset.
+    const snapshotOverrides = (): ChatOverrideSnapshot => ({
+        retrievalMode,
+        retrieveLimit,
+        rerankEnabled,
+        topK,
+        promptId: overridePromptId,
+        guardrailsId: overrideGuardrailsId,
+        modelSettings: overrideSettings,
+    });
+
+    const applyOverrideSnapshot = (snapshot: ChatOverrideSnapshot) => {
+        setRetrievalMode(snapshot.retrievalMode);
+        setRetrieveLimit(snapshot.retrieveLimit);
+        setRerankEnabled(snapshot.rerankEnabled);
+        setTopK(snapshot.topK);
+        setOverridePromptId(snapshot.promptId);
+        setOverrideGuardrailsId(snapshot.guardrailsId);
+        setOverrideSettings(snapshot.modelSettings);
+    };
+
+    const seedOverridesFromPipeline = (pipeline: PipelineRecord) => {
+        setOverridePromptId(pipeline.prompt_template_id ?? "");
+        setOverrideGuardrailsId(pipeline.guardrails_config_id ?? "");
+        setOverrideSettings(seedModelSettings(pipeline.model_settings));
+        // The pipeline's retrieval settings seed the panel too, so it opens on what the
+        // assistant endpoint would use for this pipeline and Reset returns to them. A
+        // record written before those columns existed reads as null, hence the fallbacks.
+        setRetrievalMode(retrievalModeForPipeline(pipeline));
+        setRetrieveLimit(pipeline.retrieve_limit ?? 20);
+        setRerankEnabled(pipeline.rerank_enabled ?? true);
+        setTopK(pipeline.rerank_top_k ?? 5);
+    };
+
+    const saveCurrentOverrides = () => {
+        if (!selectedPipeline) return;
+        overridesByChatRef.current[overrideKeyRef.current] = snapshotOverrides();
+    };
+
+    // Load the active chat's own overrides, else seed the pipeline values. A chat's
+    // changes never bleed into another session; Reset/End Session deletes its entry.
     useEffect(() => {
         if (!selectedPipeline) return;
-    setOverridePromptId(selectedPipeline.prompt_template_id ?? "");
-    setOverrideGuardrailsId(selectedPipeline.guardrails_config_id ?? "");
-    setOverrideSettings(seedModelSettings(selectedPipeline.model_settings));
-    // The pipeline's retrieval settings seed the panel too, so it opens on what the
-    // assistant endpoint would use for this pipeline and Reset returns to them. A
-    // record written before those columns existed reads as null, hence the fallbacks.
-    setRetrievalMode(retrievalModeForPipeline(selectedPipeline));
-    setRetrieveLimit(selectedPipeline.retrieve_limit ?? 20);
-    setRerankEnabled(selectedPipeline.rerank_enabled ?? true);
-    setTopK(selectedPipeline.rerank_top_k ?? 5);
+        const stored = overridesByChatRef.current[overrideKeyRef.current];
+        if (stored) applyOverrideSnapshot(stored);
+        else seedOverridesFromPipeline(selectedPipeline);
   }, [savedPipelineSignature, resetNonce]);
 
     // Scroll to bottom on new message
@@ -489,6 +539,9 @@ export default function ChatPage() {
             selectedPipelineIdRef.current = next?.id ?? null;
             // Keep an active conversation only when the same pipeline is still selected.
             if (previousId && next?.id !== previousId) {
+                if (activeSessionId) saveCurrentOverrides();
+                overrideKeyRef.current = DRAFT_OVERRIDE_KEY;
+                delete overridesByChatRef.current[DRAFT_OVERRIDE_KEY];
                 setActiveSessionId(null);
                 setMessages([]);
                 setMessageMetrics({});
@@ -498,6 +551,7 @@ export default function ChatPage() {
                 setMessageMenuId(null);
                 setAgentStatus(null);
                 setStreamingAnswer("");
+                setResetNonce((n) => n + 1);
             }
         } catch (err) {
             if (requestId !== pipelinesRequestRef.current) return;
@@ -514,8 +568,11 @@ export default function ChatPage() {
 
     const selectPipeline = (pipeline: PipelineRecord) => {
         if (pipeline.id === selectedPipelineIdRef.current) return;
+        if (activeSessionId) saveCurrentOverrides();
         selectedPipelineIdRef.current = pipeline.id;
         localStorage.setItem(SELECTED_PIPELINE_KEY, pipeline.id);
+        overrideKeyRef.current = DRAFT_OVERRIDE_KEY;
+        delete overridesByChatRef.current[DRAFT_OVERRIDE_KEY];
         setSelectedPipeline(pipeline);
         // A conversation belongs to the pipeline that produced it.
         setActiveSessionId(null);
@@ -527,6 +584,7 @@ export default function ChatPage() {
         setMessageMenuId(null);
         setAgentStatus(null);
         setStreamingAnswer("");
+        setResetNonce((n) => n + 1);
     };
 
     const selectSession = (session: ChatSession) => {
@@ -534,16 +592,16 @@ export default function ChatPage() {
             ? pipelines.find((p) => p.id === session.pipeline_id) ?? null
             : null;
         const archived = !sessionPipeline;
+        if (activeSessionId) saveCurrentOverrides();
+        else delete overridesByChatRef.current[DRAFT_OVERRIDE_KEY];
         if (sessionPipeline && sessionPipeline.id !== selectedPipelineIdRef.current) {
             selectedPipelineIdRef.current = sessionPipeline.id;
             localStorage.setItem(SELECTED_PIPELINE_KEY, sessionPipeline.id);
             setSelectedPipeline(sessionPipeline);
         }
-        if (!archived) {
-            // Selecting active history shows the pipeline's saved settings, not stale
-            // overrides from the conversation that was open before.
-            setResetNonce((n) => n + 1);
-        }
+        overrideKeyRef.current = session.session_id;
+        // Load this session's own overrides, else seed the pipeline's saved values.
+        setResetNonce((n) => n + 1);
         setMessageMetrics({});
         setPollingMetrics({});
         setSessionMenuId(null);
@@ -671,6 +729,9 @@ export default function ChatPage() {
         // A turn needs a pipeline: without one the request carries no collection and no
         // strategy, and the backend answers from the scrape default. Refuse here instead.
         if (!selectedPipeline) return;
+        if (activeSessionId) saveCurrentOverrides();
+        overrideKeyRef.current = DRAFT_OVERRIDE_KEY;
+        delete overridesByChatRef.current[DRAFT_OVERRIDE_KEY];
         setActiveSessionId(null);
         setMessages([]);
         setMessageMetrics({});
@@ -679,6 +740,8 @@ export default function ChatPage() {
         // The next turn goes into a conversation that now exists. Until + New is pressed the
         // area stays blank, so a turn is never sent into a session nobody opened.
         setComposerReady(true);
+        // Overrides belong to one chat. A new chat starts from the pipeline's saved values.
+        setResetNonce((n) => n + 1);
     };
 
     /**
@@ -704,10 +767,15 @@ export default function ChatPage() {
             }
         }
 
+        delete overridesByChatRef.current[activeSessionId ?? DRAFT_OVERRIDE_KEY];
+        delete overridesByChatRef.current[DRAFT_OVERRIDE_KEY];
+        overrideKeyRef.current = DRAFT_OVERRIDE_KEY;
         setActiveSessionId(null);
         setMessages([]);
         setMessageMetrics({});
         setComposerReady(false);
+        // Ending the chat drops its one-chat-only overrides.
+        setResetNonce((n) => n + 1);
         await loadSessions();
     };
 
@@ -717,9 +785,14 @@ export default function ChatPage() {
         try {
             await deleteChatSession(sessionId);
             setSessions((prev) => prev.filter((s) => s.session_id !== sessionId));
+            delete overridesByChatRef.current[sessionId];
             if (activeSessionId === sessionId) {
+                overrideKeyRef.current = DRAFT_OVERRIDE_KEY;
+                delete overridesByChatRef.current[DRAFT_OVERRIDE_KEY];
                 setActiveSessionId(null);
                 setMessages([]);
+                // Deleting the active chat closes it; restore the pipeline's saved values.
+                setResetNonce((n) => n + 1);
             }
         } catch (err) {
             console.error("Failed to delete conversation", err);
@@ -887,6 +960,10 @@ export default function ChatPage() {
             setMessages(prev => [...prev, asstMsg]);
 
             if (!activeSessionId && resSessionId) {
+                // The draft chat keeps its overrides once the server assigns the session id.
+                overridesByChatRef.current[resSessionId] = snapshotOverrides();
+                delete overridesByChatRef.current[DRAFT_OVERRIDE_KEY];
+                overrideKeyRef.current = resSessionId;
                 setActiveSessionId(resSessionId);
                 loadSessions();
             } else if (resSessionId) {
@@ -986,7 +1063,10 @@ export default function ChatPage() {
         promptOverridden || guardrailsOverridden || settingsOverridden || retrievalOverridden;
 
     // Reset re-seeds from the pipeline; it writes nothing back.
-    const resetOverrides = () => setResetNonce((n) => n + 1);
+    const resetOverrides = () => {
+        delete overridesByChatRef.current[overrideKeyRef.current];
+        setResetNonce((n) => n + 1);
+    };
 
     // Stable sort: chronologically by created_at, with role-based tie-breaker
     const sortedMessages = [...messages].sort((a, b) => {
@@ -1445,10 +1525,17 @@ export default function ChatPage() {
                                         className="input"
                                         type="number"
                                         min={1}
-                                        max={50}
+                                        max={MAX_RETRIEVAL_COUNT}
                                         value={retrieveLimit}
                                         title="How many chunks to fetch before reranking."
-                                        onChange={(e) => setRetrieveLimit(parseInt(e.target.value) || 1)}
+                                        onChange={(e) => {
+                                            const next = Math.min(
+                                                Math.max(parseInt(e.target.value) || 1, 1),
+                                                MAX_RETRIEVAL_COUNT,
+                                            );
+                                            setRetrieveLimit(next);
+                                            setTopK((current) => Math.min(current, next));
+                                        }}
                                     />
                                     <span className="chat-setting-hint">
                                         {rerankEnabled
@@ -1465,7 +1552,12 @@ export default function ChatPage() {
                                         id="chat-override-rerank"
                                         type="checkbox"
                                         checked={rerankEnabled}
-                                        onChange={(e) => setRerankEnabled(e.target.checked)}
+                                        onChange={(e) => {
+                                            setRerankEnabled(e.target.checked);
+                                            if (e.target.checked) {
+                                                setTopK((current) => Math.min(current, retrieveLimit));
+                                            }
+                                        }}
                                     />
                                     <span className="chat-setting-hint">
                                         Reorder the fetched chunks by relevance.
@@ -1482,9 +1574,16 @@ export default function ChatPage() {
                                             className="input"
                                             type="number"
                                             min={1}
-                                            max={50}
+                                            max={Math.min(retrieveLimit, MAX_RERANK_COUNT)}
                                             value={topK}
-                                            onChange={(e) => setTopK(parseInt(e.target.value) || 1)}
+                                            onChange={(e) =>
+                                                setTopK(
+                                                    Math.min(
+                                                        Math.max(parseInt(e.target.value) || 1, 1),
+                                                        Math.min(retrieveLimit, MAX_RERANK_COUNT),
+                                                    ),
+                                                )
+                                            }
                                         />
                                         <span className="chat-setting-hint">
                                             How many reranked chunks reach the prompt.
@@ -1579,8 +1678,9 @@ export default function ChatPage() {
                             </div>
 
                             <div className="chat-config-bar-note">
-                                Values saved on this pipeline. Changes above apply to this page only
-                                and are restored by Reset or a page refresh.
+                                Values saved on this pipeline. Changes above apply to this chat only
+                                until you start a new chat, click End Session / End Chat, or press
+                                Reset.
                                 {selectedGuardrailsConfig && (
                                     <>
                                         {" "}Guardrails mode: {selectedGuardrailsConfig.mode}.

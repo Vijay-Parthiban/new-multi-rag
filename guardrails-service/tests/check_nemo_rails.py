@@ -306,6 +306,32 @@ def main() -> int:
         str(repaired),
     )
 
+    # ── Output direct rails read the answer, not the question ─────────
+    real_direct = nemo._direct_rail
+    seen_text: dict[str, str] = {}
+
+    def _capture_direct(entry, *, phase, text, chunks):
+        seen_text[str(entry.get("id", ""))] = text
+        return {"blocked": False}, nemo._pass_result()
+
+    nemo._direct_rail = _capture_direct
+    try:
+        nemo.check_phase(
+            rails=[FACTS, BAN],
+            phase="output",
+            text="What is the limit?",
+            query="What is the limit?",
+            answer="The limit is one per cent.",
+            chunks=["The limit is one per cent."],
+        )
+    finally:
+        nemo._direct_rail = real_direct
+    check(
+        "output direct rails see the answer, not the question",
+        seen_text.get("self_check_facts") == "The limit is one per cent.",
+        str(seen_text),
+    )
+
     # ── A library rail, end to end, with the judge ───────────────────
     self_check = nemo.check_phase(
         rails=[SELF_IN],

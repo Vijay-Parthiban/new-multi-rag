@@ -62,6 +62,8 @@ The form validates: name required, overlap below size, a text model in text mode
 
 Both embedding defaults are the same multimodal model, `nvidia-embed-nemo3.5-1B-multimodal`. It returns **2048 dimensions**, which matches the existing collections. The older `nvidia-embed-textonly` / `nvidia-embed-multimodal` defaults were end-of-life and were replaced. When a profile is created without an image model, the server stores `DEFAULT_IMAGE_EMBEDDING_MODEL` (the same model).
 
+`collab-embeddinggemma-2` is also served by LiteLLM and accepts both text and page images at **768 dimensions**; it can be selected for either model field when the product's stores are sized for 768 dimensions.
+
 Destination rows live in `ingestion_profile_destinations`: `destination_type`, `enabled`, `config`, unique per profile+type. The four types are `vector_qdrant`, `lexical_opensearch`, `relational_pgvector`, `cache_redisvl`. When `relational_pgvector` is enabled, structured files (`.sql`, `.csv`, `.xlsx`/`.xls`, `.parquet`, `.json`, `.xml`) are loaded as real tables in the product's schema beside `chunks`, with metadata in `_structured_tables`; this is the store that serves the Structured RAG strategy.
 
 ### Chunk strategies
@@ -85,6 +87,7 @@ The catalogue is `apps/api/routes/chunk_strategies.py`. `chunk_size`/`chunk_over
 
 - `text`: the fanout extracts pages, runs any strategy pre-pass, chunks, embeds every text record once with `text_embedding_model`, and writes one document per chunk.
 - `text_images`: the fanout renders each document page to a 150 dpi PNG, writes it to `_pages/<file_key>/page-<n>.png`, embeds it with `image_embedding_model`, and writes one record per page. A page that renders no image falls back to the text path with `text_embedding_model`.
+- `text_images` writes only `vector_qdrant`: the fanout intersects the enabled destinations with `{vector_qdrant}`, so OpenSearch, Postgres and RedisVL remain enabled in the profile but receive no page records.
 - A product with no profile falls back to `recursive`, `1000 / 120`, `text`, and the deployment embedding defaults.
 
 ### Apply Profile and purge
@@ -112,4 +115,5 @@ Response: `{status, profile_id, profile_name, added, updated, removed, purged_fi
 - Changing chunking does not look like a file change to the poller (etag/size), so a plain poll will not re-index. Apply Profile is the trigger.
 - `DELETE` is blocked while any product references the profile (`409`), because the FK is `SET NULL` and a delete would silently orphan the link.
 - `text_images` is page-level only: no chunking runs on that path.
+- Because `text_images` indexes only Qdrant, enabling the other destinations on such a profile does not populate them.
 - pgvector's HNSW index is capped at 2000 dimensions; with a 2048-dimension model the relational writer skips the index and search becomes an exact scan.

@@ -333,6 +333,67 @@ changes; retrieval caches only retrieval, not generation or guarded answers.
 cache without a version key (rejected: stale hits after resync), cache generated answers (rejected:
 guardrails and per-turn model settings must still run).
 
+## ADR-025 — Dataset profiles scope validation and paired offline runs
+
+**Status:** accepted (2026-12-28).
+**Context:** A Knowledge Product has one Core benchmark per author/source and multiple strategy
+profiles that may share a pipeline. The Dataset Validator previously hid traces for Core profiles
+and preview/edit depended on a legacy Fabric profile id; Offline Evaluation showed all Core
+profiles at once and could send a row count larger than the clamped count displayed.
+**Decision:** Profile type is the scope boundary. Core covers every pipeline of its Knowledge
+Product (resolved via `GET /api/pipelines`); strategy covers only its linked `pipeline_slug`.
+Synthetic/Manual source tabs filter both Core and strategy profiles. The Validator preview/edit
+route accepts the synthetic/manual profile id through `golden_datasets.version_id` (legacy Fabric
+ids stay accepted), and its conversation/append queries take one or many slugs. Offline
+Evaluation filters both profile types to the selected pipeline's KP and source, shows every
+strategy profile linked to the pipeline, and computes
+`effectiveRows = min(Rows to test, strategy rows, Core rows)`; that clamped value is sent as
+`sample_size` with the Core dataset in `paired_dataset_id`. Single-turn and multi-turn remain
+separate runs.
+**Consequences:** Core traces expose all KP pipelines and can append from any of them; strategy
+traces stay pipeline-scoped; datasets work without a Fabric profile; paired runs always contain the
+same clamped count from Core and strategy; preview/edit legacy routes remain compatible.
+**Alternatives:** keep Core pipeline-less (rejected: cannot mine KP traces for the shared
+benchmark); require Fabric profiles (rejected: breaks when Fabric profiles are absent); split
+`Rows to test` between profiles (rejected: small samples lose coverage on both sides).
+
+## ADR-026 — Guardrails datasets are versioned profiles independent of Knowledge Products
+
+**Status:** accepted (2026-12-28).
+**Context:** Guard Evaluation needed replaceable, versioned datasets while guard behavior is not
+bound to a single Knowledge Product; legacy seed/upload rows had to keep working.
+**Decision:** Migration `022_guardrails_dataset_versions` adds `guardrails_dataset_profiles` and
+`guardrails_dataset_versions`; each version holds at most one JSON file under
+`guardrails_datasets/<profile>/v<version>/<file>` and links its `guardrails_golden_datasets` row
+through `profile_id`/`version_id`. The Guardrails Dataset page owns profile/version CRUD, upload
+replacement, activation and row preview. Guard Evaluation lists versioned datasets only
+(`versioned_only=true`), loads active Guard Config configs for the selected pipeline's KP (legacy
+globals fallback), and stores a random-row `sample_size` in `config_snapshot` (default 5).
+**Consequences:** upload replacement keeps the existing dataset/runs semantics; activation is only
+a profile marker and never filters Guard Evaluation; legacy unversioned seed/upload rows remain
+reachable through the legacy routes.
+**Alternatives:** bind guardrails datasets to Knowledge Products (rejected: datasets test guards,
+not a single corpus); version only the JSON file in MinIO (rejected: rows and runs need DB
+identity); make Guard Evaluation filter to the active version (rejected: operators need to score
+any uploaded version).
+
+## ADR-027 — Knowledge Product deletion archives linked records
+
+**Status:** accepted (2026-12-28).
+**Context:** Deleting a Knowledge Product left prompt libraries, guard libraries and dataset
+profiles referencing a product that no longer existed; hard deletion would destroy reusable
+version history.
+**Decision:** Migration `021_archive_state` adds `archived_at` to `prompt_libraries`,
+`guard_libraries` and `synthetic_dataset_profiles`. `POST
+/api/internal/knowledge-products/{kp}/archive` stamps those rows, records the product name where
+missing, and clears materialized prompt-template/guard-config rows. Normal list endpoints exclude
+archived rows; `/archived/:section` and archived list/detail endpoints expose them for inspection
+and explicit permanent deletion.
+**Consequences:** deleting a KP no longer loses prompt/guard/dataset history; archived items stay
+out of normal pickers; permanent deletion is a separate confirmed action.
+**Alternatives:** cascade delete (rejected: destructive), leave orphan rows active (rejected:
+stale pickers), soft-delete without a viewer (rejected: no way to inspect or purge).
+
 ## Recreate checklist
 
 - [ ] Each decision above is reflected in code or configuration, not only in prose.

@@ -1,7 +1,8 @@
 """Dataset Validator: validate a dataset profile against a pipeline's collected turns.
 
-A profile of either author, synthetic or manual, links to one RAG pipeline. The page works on
-the profile's ACTIVE version only: its single-turn and multi-turn datasets are what the
+A Core profile of either author covers every RAG pipeline on its Knowledge Product, while
+a strategy profile covers only the pipeline it is linked to. The page works on the
+profile's ACTIVE version only: its single-turn and multi-turn datasets are what the
 validator shows and what a collected conversation is appended to.
 
 The conversations come from `conversation_turns`, which the OpenTelemetry Collector fills
@@ -80,6 +81,7 @@ class ConversationItem(BaseModel):
     session_id: str
     turns: int
     trace_modes: list[str]
+    pipeline_slug: str | None = None
     first_question: str
     first_at: datetime
     last_at: datetime
@@ -163,6 +165,9 @@ def build_item(kind: str, turns: list, row: FeedbackRow, added_at: datetime) -> 
     if (row.question_type or "").strip():
         metadata["question_type"] = row.question_type.strip()
         metadata["evolutions"] = [row.question_type.strip()]
+    source_pipeline = getattr(graded, "pipeline_slug", None)
+    if source_pipeline:
+        metadata["source_pipeline_slug"] = source_pipeline
 
     if kind == "multi_turn":
         # One answer per user turn, in order: the drawer pairs them by index. The graded
@@ -240,13 +245,62 @@ def _profile(db, repo, profile_id: uuid.UUID):
     return profile
 
 
-def _require_pipeline(profile) -> str:
-    if not profile.pipeline_slug:
+def _is_core_profile(profile) -> bool:
+    return (getattr(profile, "profile_type", None) or "core") == "core"
+
+
+async def _profile_pipeline_slugs(settings, profile) -> list[str]:
+    """Every pipeline a Core profile covers, or the one a strategy profile is linked to."""
+    if not _is_core_profile(profile):
+        slug = (profile.pipeline_slug or "").strip()
+        if not slug:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "PROFILE_NOT_LINKED",
+                    "message": "Link this profile to a pipeline first.",
+                },
+            )
+        return [slug]
+
+    import httpx
+    from rag_shared.ingestion_client import (
+        IngestionContractError,
+        IngestionHTTPError,
+        get_ingestion_client,
+    )
+
+    try:
+        pipelines = await get_ingestion_client(settings).list_pipelines_async()
+    except httpx.RequestError as exc:
         raise HTTPException(
-            status_code=409,
-            detail={"code": "PROFILE_NOT_LINKED", "message": "Link this profile to a pipeline first."},
+            status_code=503,
+            detail={
+                "code": "INGESTION_SERVICE_UNAVAILABLE",
+                "message": f"Cannot reach the ingestion service: {exc}",
+            },
+        ) from exc
+    except IngestionContractError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "INGESTION_SERVICE_ERROR", "message": str(exc)[:500]},
+        ) from exc
+    except IngestionHTTPError as exc:
+        raise HTTPException(
+            status_code=exc.status_code if 400 <= exc.status_code < 600 else 502,
+            detail={"code": "INGESTION_SERVICE_ERROR", "message": exc.text[:500]},
+        ) from exc
+    slugs = [
+        slug
+        for pipeline in pipelines
+        if (slug := str(pipeline.get("slug") or "").strip())
+        and (
+            pipeline.get("knowledge_product_id") == profile.knowledge_product_id
+            or (pipeline.get("knowledge_product") or {}).get("id")
+            == profile.knowledge_product_id
         )
-    return profile.pipeline_slug
+    ]
+    return list(dict.fromkeys(slugs))
 
 
 def _active_version(repo, profile):
@@ -324,7 +378,7 @@ async def link_pipeline(
 
 
 @router.get("/profiles/{profile_id}/conversations", response_model=ConversationList)
-def list_conversations(
+async def list_conversations(
     request: Request,
     profile_id: uuid.UUID,
     kind: Kind,
@@ -337,15 +391,16 @@ def list_conversations(
     from rag_db.repositories.evaluation_repository import EvaluationRepository
     from rag_db.repositories.synthetic_dataset_repository import SyntheticDatasetRepository
 
-    with _session_factory(_settings(request))() as db:
+    settings = _settings(request)
+    with _session_factory(settings)() as db:
         repo = SyntheticDatasetRepository(db)
         profile = _profile(db, repo, profile_id)
-        slug = _require_pipeline(profile)
+        slugs = await _profile_pipeline_slugs(settings, profile)
         version = _active_version(repo, profile)
         target = _target(repo, version, kind)
         added = EvaluationRepository(db).source_session_ids(target.id) if target else set()
         items, total = ConversationTurnRepository(db).list_conversations(
-            pipeline_slug=slug,
+            pipeline_slugs=slugs,
             kind=kind,
             mode=mode,
             q=(q or "").strip() or None,
@@ -359,17 +414,20 @@ def list_conversations(
 
 
 @router.get("/profiles/{profile_id}/conversations/{session_id}", response_model=ConversationDetail)
-def get_conversation(request: Request, profile_id: uuid.UUID, session_id: str) -> ConversationDetail:
+async def get_conversation(
+    request: Request, profile_id: uuid.UUID, session_id: str
+) -> ConversationDetail:
     from rag_db.repositories.conversation_turn_repository import ConversationTurnRepository
     from rag_db.repositories.evaluation_repository import EvaluationRepository
     from rag_db.repositories.synthetic_dataset_repository import SyntheticDatasetRepository
 
-    with _session_factory(_settings(request))() as db:
+    settings = _settings(request)
+    with _session_factory(settings)() as db:
         repo = SyntheticDatasetRepository(db)
         profile = _profile(db, repo, profile_id)
-        slug = _require_pipeline(profile)
+        slugs = await _profile_pipeline_slugs(settings, profile)
         turns_repo = ConversationTurnRepository(db)
-        turns = turns_repo.get_conversation(pipeline_slug=slug, session_id=session_id)
+        turns = turns_repo.get_conversation(pipeline_slugs=slugs, session_id=session_id)
         if not turns:
             raise HTTPException(status_code=404, detail="Conversation not found.")
         sources = turns_repo.sources_by_message([t.message_id for t in turns if t.message_id])
@@ -380,7 +438,7 @@ def get_conversation(request: Request, profile_id: uuid.UUID, session_id: str) -
         )
         return ConversationDetail(
             session_id=session_id,
-            pipeline_slug=slug,
+            pipeline_slug=turns[0].pipeline_slug or "",
             added=added,
             turns=[
                 TurnRead(
@@ -418,7 +476,7 @@ async def append_rows(
     with _session_factory(settings)() as db:
         repo = SyntheticDatasetRepository(db)
         profile = _profile(db, repo, profile_id)
-        slug = _require_pipeline(profile)
+        slugs = await _profile_pipeline_slugs(settings, profile)
         version = _active_version(repo, profile)
         turns_repo = ConversationTurnRepository(db)
         eval_repo = EvaluationRepository(db)
@@ -428,7 +486,9 @@ async def append_rows(
         items: list[dict[str, Any]] = []
         skipped: list[SkippedRow] = []
         for row in body.rows:
-            turns = turns_repo.get_conversation(pipeline_slug=slug, session_id=row.session_id)
+            turns = turns_repo.get_conversation(
+                pipeline_slugs=slugs, session_id=row.session_id
+            )
             if not turns:
                 skipped.append(SkippedRow(session_id=row.session_id, reason="conversation_not_found"))
                 continue

@@ -192,6 +192,21 @@ Guard library routes (`routes/guard_libraries.py`, prefix `/api/guard-libraries`
 The Git store is shared with prompt libraries (`PROMPT_GIT_ROOT`). Pipeline activation changes the
 materialized config UUIDs only when configs are added/removed; existing configs keep UUIDs.
 
+### 7.1 Guardrails dataset profiles and versions
+
+`/guardrails/dataset` (`GuardrailsDatasetPage.tsx`, API `/api/guardrails-datasets`) mirrors the
+Uploaded Datasets profile/version workflow without binding a Knowledge Product. A profile names a
+guardrails benchmark; each profile has numbered versions (`guardrails_dataset_versions`) with
+exactly one active marker. Each version holds at most one uploaded JSON guardrails dataset: its
+file lands in MinIO under `guardrails_datasets/<profile>/v<version>/<file>` and its rows become a
+`guardrails_golden_datasets` row carrying `profile_id`, `version_id`, `storage_bucket`,
+`storage_key`, `original_filename`, `source_format` and `row_count`; items go to
+`guardrails_golden_dataset_items`. Uploading again replaces that version's dataset and deletes the
+previous dataset's runs. Activating a version changes only the profile marker; Guard Evaluation
+lists every uploaded version/row, not only the active version. The legacy seed/upload routes remain
+for unversioned datasets, and migration `022_guardrails_dataset_versions` adds the profile/version
+tables and these columns.
+
 ## 8. Traces
 
 `guardrails_traces`, one row per phase that ran, written by `_run_guardrails` in
@@ -208,11 +223,14 @@ traces are written before the message id exists, so question text plus run start
 `pipeline` runs `/api/assistants/{slug}/chat` with `guardrails_config_id` and reads its traces
 (minutes per row).
 
-`POST /guardrails-evaluate/runs` takes `{dataset_id, guardrails_config_id, mode}` and
-`pipeline_slug` (422 `"pipeline_slug is required for pipeline mode"`). It snapshots the config
-(`config_id`, `name`, `mode`, `guards`, `settings`, `is_active`), creates a `queued` run and
-enqueues `eval_worker.tasks.run_guardrails_evaluation`. The page's "Both" is two runs,
-`service` first.
+`POST /guardrails-evaluate/runs` takes `{dataset_id, guardrails_config_id, mode, sample_size?}`
+and `pipeline_slug` (422 `"pipeline_slug is required for pipeline mode"`). It snapshots the config
+(`config_id`, `name`, `mode`, `guards`, `settings`, `is_active`, plus `sample_size`) into
+`config_snapshot`, creates a `queued` run and enqueues
+`eval_worker.tasks.run_guardrails_evaluation`; the worker selects that many random rows from the
+dataset. Guard Evaluation lists versioned guardrails datasets (`versioned_only=true`) and loads the
+active Guard Config configs for the selected pipeline's Knowledge Product (falling back to legacy
+globals when no library exists). The page's "Both" is two runs, `service` first.
 
 The worker marks the run `running`, scores each item in `_score_guardrails_row`, aggregates and
 completes; a fatal error completes `status="failed"` and re-raises. A row exception is stored

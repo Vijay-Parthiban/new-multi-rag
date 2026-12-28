@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -13,7 +14,12 @@ from fastapi.testclient import TestClient
 
 
 from rag_api.main import create_app
-from rag_api.routes.dataset_validator import FeedbackRow, RowRejected, build_item
+from rag_api.routes.dataset_validator import (
+    FeedbackRow,
+    RowRejected,
+    _profile_pipeline_slugs,
+    build_item,
+)
 
 NOW = datetime(2026, 10, 29, tzinfo=timezone.utc)
 
@@ -189,7 +195,12 @@ def _post(
         )
     ]
     mocks = SimpleNamespace(
-        snapshot=AsyncMock(), eval_repo=eval_repo, created=created, repo=repo, version=version
+        snapshot=AsyncMock(),
+        eval_repo=eval_repo,
+        created=created,
+        repo=repo,
+        version=version,
+        turns_repo=turns_repo,
     )
     with ExitStack() as stack:
         for target_path, value in {
@@ -207,12 +218,14 @@ def _post(
     return response, mocks
 
 
-def _profile(slug="resume-q-a", fabric=None):
+def _profile(slug="resume-q-a", fabric=None, profile_type="strategy"):
     return SimpleNamespace(
         id=uuid4(),
         name="Resume",
+        profile_type=profile_type,
         pipeline_slug=slug,
         pipeline_name="Resume pipeline" if slug else None,
+        pipeline_strategy="vector" if profile_type == "strategy" else None,
         knowledge_product_id="kp",
         fabric_profile_id=fabric or uuid4(),
     )
@@ -232,6 +245,48 @@ def test_unlinked_profile_is_409(client):
     response, _ = _post(client, profile=_profile(slug=None))
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "PROFILE_NOT_LINKED"
+
+
+def test_core_profile_lists_only_its_knowledge_product_pipelines():
+    client = MagicMock()
+    client.list_pipelines_async = AsyncMock(
+        return_value=[
+            {"slug": "bob-vector", "knowledge_product_id": "kp-bob"},
+            {"slug": "valero", "knowledge_product_id": "kp-valero"},
+            {"slug": "bob-hybrid", "knowledge_product": {"id": "kp-bob"}},
+            {"slug": None, "knowledge_product_id": "kp-bob"},
+        ]
+    )
+    profile = SimpleNamespace(profile_type="core", knowledge_product_id="kp-bob")
+    with patch("rag_shared.ingestion_client.get_ingestion_client", return_value=client):
+        slugs = asyncio.run(_profile_pipeline_slugs(SimpleNamespace(), profile))
+    assert slugs == ["bob-vector", "bob-hybrid"]
+
+
+def test_strategy_profile_uses_only_its_linked_pipeline():
+    profile = SimpleNamespace(
+        profile_type="strategy",
+        pipeline_slug="bob-vector",
+        knowledge_product_id="kp-bob",
+    )
+    with patch("rag_shared.ingestion_client.get_ingestion_client") as get_client:
+        slugs = asyncio.run(_profile_pipeline_slugs(SimpleNamespace(), profile))
+    assert slugs == ["bob-vector"]
+    get_client.assert_not_called()
+
+
+def test_core_profile_appends_from_every_knowledge_product_pipeline(client):
+    profile = _profile(slug=None, profile_type="core")
+    slugs = ["bob-vector", "bob-hybrid"]
+    with patch(
+        "rag_api.routes.dataset_validator._profile_pipeline_slugs",
+        AsyncMock(return_value=slugs),
+    ):
+        response, m = _post(client, profile=profile)
+    assert response.status_code == 200, response.text
+    m.turns_repo.get_conversation.assert_called_once_with(
+        pipeline_slugs=slugs, session_id="sess"
+    )
 
 
 def test_first_add_creates_the_dataset_and_writes_a_snapshot(client):

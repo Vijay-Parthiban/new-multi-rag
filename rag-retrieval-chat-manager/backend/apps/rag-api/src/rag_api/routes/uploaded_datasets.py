@@ -390,7 +390,7 @@ async def upload_version_dataset(
                     ground_truth_answer=item.ground_truth_answer,
                     expected_sources=item.expected_sources,
                     reference_contexts=item.reference_contexts,
-                    turns=([turn.model_dump() for turn in item.turns] if item.turns else None),
+                    turns=item.user_turns() or None,
                     metadata=item.metadata,
                 )
             fields: dict[str, object] = {"status": "completed"}

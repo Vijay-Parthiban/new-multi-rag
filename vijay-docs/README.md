@@ -1,6 +1,6 @@
 # new-multi-rag — Documentation Index
 
-**Last updated:** 2026-12-24
+**Last updated:** 2026-12-28
 
 This folder is the canonical documentation set for the `new-multi-rag` platform. Each project
 folder holds one document per frontend page plus one overall document. Service READMEs point here
@@ -38,13 +38,14 @@ rather than duplicating architecture content at the repository root.
 | [07 — Chat](./rag-retrieval-chat-manager-docs/07-chat.md) | Chat UI, SSE streaming, guardrail phases, session memory, sources panel |
 | [08 — Prompts](./rag-retrieval-chat-manager-docs/08-prompts.md) | Git-backed prompt libraries per Knowledge Product, version diff/activation and the template-to-guardrail link |
 | [09 — Real Time Monitoring](./rag-retrieval-chat-manager-docs/09-realtime-monitoring.md) | Live statistics, trace rows and detail, Chat Metrics View, Phoenix/Langfuse export |
-| [10 — Dataset Validator](./rag-retrieval-chat-manager-docs/10-dataset-validator.md) | QA generation and validation runs that produce golden datasets |
+| [10 — Dataset Validator](./rag-retrieval-chat-manager-docs/10-dataset-validator.md) | Profile-scoped trace validation, Core vs strategy pipeline coverage and dataset row editing |
 | [11 — Uploaded Datasets](./rag-retrieval-chat-manager-docs/11-uploaded-datasets.md) | Profiles, versions, single- and multi-turn uploads, the dataset-fabric bucket, produced datasets |
 | [12 — Synthetic Datasets](./rag-retrieval-chat-manager-docs/12-synthetic-datasets.md) | Core and strategy profiles, strategy-aware presets, evolutions, single and multi generation, quality fields, output datasets |
 | [13 — Offline Evaluation](./rag-retrieval-chat-manager-docs/13-offline-evaluation.md) | Pipeline-scoped runs, paired Core + strategy datasets, eval-run detail, the full metric set, skip and coverage rules, multi-turn replay |
 | [14 — Guard Config](./rag-retrieval-chat-manager-docs/14-guard-config.md) | Git-backed guard libraries per Knowledge Product, editable versions, activation, validator catalogue, per-guard settings and the shared LLM judge |
 | [15 — Guard Traces](./rag-retrieval-chat-manager-docs/15-guard-traces.md) | Guardrail audit trail, blocked breakdown, per-validator failures, trace drawer |
-| [16 — Guard Evaluation](./rag-retrieval-chat-manager-docs/16-guard-evaluation.md) | Service, pipeline and both modes, dataset schema, detection metrics, rail coverage |
+| [16 — Guard Evaluation](./rag-retrieval-chat-manager-docs/16-guard-evaluation.md) | Service, pipeline and both modes, versioned guardrails datasets, KP-scoped Guard Configs, random-row sampling, detection metrics, rail coverage |
+| [17 — Guardrails Dataset](./rag-retrieval-chat-manager-docs/17-guardrails-dataset.md) | Guardrails dataset profiles, numbered versions, JSON upload/replace, row preview, Guard Evaluation visibility |
 
 ## Service map
 
@@ -60,11 +61,11 @@ rather than duplicating architecture content at the repository root.
 | LiteLLM proxy | 4000 | external (`~/CursorProjects/docker-services/litellm`) |
 | Postgres, Redis, Qdrant, MinIO, OpenSearch, OTel collector | 5432, 6379, 6333, 9000, 9200, 4317 | ingestion compose |
 
-## Current model facts (2026-12-24)
+## Current model facts (2026-12-27)
 
-- Embeddings: `nvidia-embed-nemo3.5-1B-multimodal` (2048 dimensions) for both `text_embedding_model` and `image_embedding_model`. The older `nvidia-embed-textonly` and `nvidia-embed-multimodal` reached end of life on 2026-11-23 and are not served by the proxy. Code defaults and `.env.example` use the 2048 model; check any local `.env` override.
+- Embeddings: `nvidia-embed-nemo3.5-1B-multimodal` (2048 dimensions) for both `text_embedding_model` and `image_embedding_model`. The older `nvidia-embed-textonly` and `nvidia-embed-multimodal` reached end of life on 2026-11-23 and are not served by the proxy. Code defaults and `.env.example` use the 2048 model; check any local `.env` override. `collab-embeddinggemma-2` (768 dimensions) is also served and accepts both text and page images; a profile may select it when its stores are sized for 768 dimensions.
 - The corpus collections are 2048-dimensional. The 8B model returns 4096 and needs a rebuilt collection.
-- The proxy serves a fixed model list; `GET /v1/model/info` is the authority for model names and modes (`chat`, `embedding`, `rerank`, `vision`). Chat and judge models are selected per pipeline or guard; the current retrieval code default and local `.env` use `og-hy4-flash` for chat and judge.
+- The proxy serves a fixed model list; `GET /v1/model/info` is the authority for model names and modes (`chat`, `embedding`, `rerank`, `vision`). Current chat/judge default is `og-muse-ember-1.1`; the vision chat default is `og-muse-ember-1.1-vision`. Chat and judge models are selected per pipeline or guard.
 - `nvidia-rerank` is end of life. Code defaults and `.env.example` use the live `nvidia-nemotron-3.5-rerank-8b`; rerank remains enabled by default in retrieval config, and a pipeline or local `.env` still pinning `nvidia-rerank` must be repointed (chat fails loudly; offline run creation resolves judge/rerank from `GET /v1/model/info`, falls back to live aliases and records `*_model_replaced`).
 - `ragas_context_entity_recall_enabled` defaults to **false** and `eval_row_concurrency` to **4**. The LLM `context_entity_recall` is omitted unless enabled; the judge-free `nonllm_context_recall`/`nonllm_context_precision` pair covers gold passages.
 
@@ -75,13 +76,13 @@ rather than duplicating architecture content at the repository root.
 | Embedding model replacement | 2026-11-23 | Ingestion defaults and the two profile columns moved to `nvidia-embed-nemo3.5-1B-multimodal`; profiles and code defaults changed together |
 | Guard evaluation run modes | 2026-11-23 | A guardrails run records `mode` (service or pipeline) and `pipeline_slug`; pipeline rows run the real chat route and read the traces; rows run on the eval worker |
 | Guard evaluation honesty | 2026-11-24 | `on_fail` is honoured (`fix` continues only when repaired; `noop`/`exception`/errors block); detection metrics, unverified flags, per-rail categories, and `expected_flags`/`derive_block`/`acceptable_guards` in the dataset |
-| Guardrails fail closed | 2026-12-24 | Transport, judge, engine and action errors block; `on_fail=fix` requires a repair and is limited to PII guards; streaming output waits for output rails; retrieval PII masks each passage; `both` includes retrieval; official fact-check flow and prompt token budgets; judge model is `og-hy4-flash` with 4096-token budget |
+| Guardrails fail closed | 2026-12-24 | Transport, judge, engine and action errors block; `on_fail=fix` requires a repair and is limited to PII guards; streaming output waits for output rails; retrieval PII masks each passage; `both` includes retrieval; official fact-check flow and prompt token budgets; judge model is `og-muse-ember-1.1` with 4096-token budget |
 | Validator matrix dataset | 2026-11-26 | `golden/guardrails_rail_matrix.json` evaluates each rail the Guard Config offers, with no use-case labels |
 | Offline evaluation metric set | 2026-11 | Retrieval `ndcg_at_k`, rerank `ndcg*`, judge context precision/recall/entity recall, similarity, factual correctness, BLEU/ROUGE/chrF, latency p50/p95, per-stage coverage and skip reasons |
 | Dataset schema | 2026-11 | One row format for Uploaded and Synthetic datasets: `question`, `ground_truth_answer`, `expected_sources`, `turns`, `metadata`, stored as JSONL in the dataset-fabric bucket |
 | Gold passages | 2026-12 | `golden_dataset_items.reference_contexts` (jsonb, migration 017) holds the row's gold passages; every producer fills it and the judge-free `nonllm_context_recall`/`nonllm_context_precision` pair scores against it |
 | Dataset coverage preview | 2026-12 | `GET /evaluate/datasets/{id}/coverage` states counts, a full/partial/none status per metric family, and warnings before a run starts; the Offline Evaluation page shows it under the kind radios |
-| Evaluation models from the proxy | 2026-12 | Current default chat/judge `og-hy4-flash`, reranker `nvidia-nemotron-3.5-rerank-8b`, embeddings `nvidia-embed-nemo3.5-1B-multimodal`; both roles are resolved against `GET /v1/model/info` and a retired name is replaced and recorded on the run |
+| Evaluation models from the proxy | 2026-12 | Current default chat/judge `og-muse-ember-1.1`, vision `og-muse-ember-1.1-vision`, reranker `nvidia-nemotron-3.5-rerank-8b`, embeddings `nvidia-embed-nemo3.5-1B-multimodal`; judge/rerank roles are resolved against `GET /v1/model/info` and a retired name is replaced and recorded on the run |
 | Evaluation uncertainty and judge health | 2026-12 | A run's means now carry `stderr_*` and `ci95_*`; a timed-out or failed judge call is recorded as `judge_timeout`/`judge_error` and counted in `judge_failures` / `judge_error_rate` instead of silently shrinking the metric set |
 | Grafana Cloud observability | 2026-12 | The collector exports traces and OTLP metrics to the Grafana Cloud OTLP gateway (credentials in gitignored `otel/.env`); the app emits chat/stage latency, chunks, tokens, LLM errors, guardrail blocks and eval run/judge metrics |
 | Grafana logs, redaction and GenAI spans | 2026-12 | App logs go to the collector's `/v1/logs` and on to Grafana with trace/span ids and a secret-redacting, truncating filter; the Grafana trace copy has prompt/answer attributes deleted; completions are `chat <model>` CLIENT spans with `gen_ai.*` attributes and the standard `gen_ai.client.*` metrics |
@@ -96,6 +97,11 @@ rather than duplicating architecture content at the repository root.
 | Prompt libraries | 2026-12 | Prompts are versioned per Knowledge Product in a bare Dulwich Git repo (`prompt_libraries`, `prompt_library_versions`, migration 018); each version is an editable branch/tag snapshot holding multiple templates, activation materializes active `prompt_templates`, the Pipeline dropdown reads only the active version for its Knowledge Product, and chat turns record prompt version/commit |
 | Typed service boundary and result cache | 2026-12 | Retrieval-to-ingestion calls use the pooled validated `IngestionClient` with a short metadata cache; shared contracts define runtime payloads and store fields (`STORE_CONTRACT_VERSION`); retrieval cache entries are versioned by `knowledge:sync:version:{product_id}` and invalidated on fanout changes |
 | End-to-end UI verification | 2026-12-24 | Live browser sweep across all ingestion and retrieval routes with no JS/network errors; Structured RAG chat answered from `csv_orders.csv`; Offline Evaluation showed paired `7/7` coverage and now accepts `structured` pipelines (only `image_vision` remains blocked) |
+| Guardrails Dataset versioning | 2026-12-27 | New `/guardrails/dataset` page: guardrails dataset profiles with numbered versions, JSON upload/replace, row preview and activation; files live in MinIO under `guardrails_datasets/` and rows in `guardrails_golden_datasets`; Guard Evaluation lists versioned datasets only |
+| Guard Evaluation config and sampling | 2026-12-27 | Guard Evaluation loads active configs from Guard Config for the selected pipeline's Knowledge Product (falling back to legacy globals when no library exists) and takes a random-row count (default 5) stored in `config_snapshot.sample_size` and applied by the eval worker |
+| Dataset Validator profile scope | 2026-12-28 | Synthetic/Manual source tabs filter both the Core profile and strategy profiles; Core lists traces from every pipeline on its Knowledge Product and can append from any of them, while a strategy profile lists only its linked pipeline; preview/edit is scoped by the synthetic/manual profile/version (legacy Fabric profile id still accepted) |
+| Offline Evaluation paired profile scope | 2026-12-28 | Synthetic/Manual tabs filter both Core and strategy profiles to the selected pipeline's Knowledge Product; every strategy profile linked to that pipeline appears; `Rows to test` is clamped to the smaller available dataset and sent as `sample_size` per profile; single-turn and multi-turn runs remain separate pipeline-scoped runs |
+| Archived Knowledge Product records | 2026-12-28 | Deleting a KP stamps `archived_at` on linked prompt libraries, guard libraries and dataset profiles and clears materialized active rows; each affected page links to `/archived/:section` for version/dataset inspection and permanent delete |
 
 ## Operations docs
 

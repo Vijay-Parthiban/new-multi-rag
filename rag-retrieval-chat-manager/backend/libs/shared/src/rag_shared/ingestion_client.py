@@ -218,6 +218,15 @@ class IngestionClient:
         self._cache_set(key, data)
         return data
 
+    async def list_pipelines_async(self) -> list[dict[str, Any]]:
+        response = await self.async_request("GET", "/api/pipelines")
+        self._check(response)
+        values = response.json()
+        if not isinstance(values, list):
+            raise IngestionContractError("pipelines list is not a JSON array")
+        models = [self._validate(PipelineRuntimeRead, value) for value in values]
+        return [model.model_dump(mode="json") for model in models]
+
     def _knowledge_dict(self, response: httpx.Response) -> dict[str, Any]:
         self._check(response)
         model = self._validate(KnowledgeProductRead, response.json())

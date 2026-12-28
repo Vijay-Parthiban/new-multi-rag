@@ -286,7 +286,8 @@ def test_multi_turn_refusal_row_keeps_earlier_answerable_turns():
     model = _ReplyModel(
         [
             '{"turns": [{"question": "How many years?", "answer": "Five."}, '
-            '{"question": "What is the salary?"}]}'
+            '{"question": "What is the salary?"}]}',
+            '{"supported": true, "reason": "supported"}',
         ]
     )
     rows, skipped = synthesize_refusal_rows(

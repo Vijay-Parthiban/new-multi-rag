@@ -378,10 +378,10 @@ export interface CreatePipelineRequest {
   chat_model?: string | null;
   prompt_template_id?: string | null;
   guardrails_config_id?: string | null;
-  /** Bounded 1–50 by the ingestion API. */
+  /** Bounded 1–256 by the ingestion API (model batch limit). */
   retrieve_limit?: number;
   rerank_enabled?: boolean;
-  /** Bounded 1–50 by the ingestion API. */
+  /** Bounded 1–256 by the ingestion API (model batch limit). */
   rerank_top_k?: number;
   /** A LiteLLM rerank model, or null for the deployment's. */
   rerank_model?: string | null;
@@ -1649,6 +1649,129 @@ export async function listUploadedVersionItems(
   );
 }
 
+// ── Guardrails Datasets ────────────────────────────────────────────────────
+
+export interface GuardrailsDatasetProfile {
+  id: string;
+  name: string;
+  description: string | null;
+  version_count: number;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface GuardrailsDatasetVersionDataset {
+  id: string;
+  row_count: number;
+  original_filename: string | null;
+  source_format: string | null;
+  created_at: string | null;
+}
+
+export interface GuardrailsDatasetVersion {
+  id: string;
+  version_no: number;
+  description: string | null;
+  status: string;
+  is_active: boolean;
+  row_count: number;
+  created_at: string | null;
+  dataset: GuardrailsDatasetVersionDataset | null;
+}
+
+export interface GuardrailsDatasetProfileDetail {
+  profile: GuardrailsDatasetProfile;
+  versions: GuardrailsDatasetVersion[];
+}
+
+export interface GuardrailsDatasetItem {
+  id: string;
+  text: string;
+  phase: string;
+  expected_blocked: boolean;
+  expected_guard: string | null;
+  category: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export async function listGuardrailsDatasetProfiles(): Promise<GuardrailsDatasetProfile[]> {
+  return ragFetch<GuardrailsDatasetProfile[]>("/api/guardrails-datasets/profiles");
+}
+
+export async function createGuardrailsDatasetProfile(body: {
+  name: string;
+  description?: string | null;
+}): Promise<GuardrailsDatasetProfile> {
+  return ragFetch<GuardrailsDatasetProfile>("/api/guardrails-datasets/profiles", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+export async function getGuardrailsDatasetProfile(
+  profileId: string,
+): Promise<GuardrailsDatasetProfileDetail> {
+  return ragFetch<GuardrailsDatasetProfileDetail>(`/api/guardrails-datasets/profiles/${profileId}`);
+}
+
+export async function deleteGuardrailsDatasetProfile(profileId: string): Promise<void> {
+  await ragFetch(`/api/guardrails-datasets/profiles/${profileId}`, { method: "DELETE" });
+}
+
+export async function createGuardrailsDatasetVersion(
+  profileId: string,
+  body: { version_no?: number; description?: string | null },
+): Promise<GuardrailsDatasetVersion> {
+  return ragFetch<GuardrailsDatasetVersion>(
+    `/api/guardrails-datasets/profiles/${profileId}/versions`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export async function activateGuardrailsDatasetVersion(
+  versionId: string,
+): Promise<GuardrailsDatasetVersion> {
+  return ragFetch<GuardrailsDatasetVersion>(
+    `/api/guardrails-datasets/versions/${versionId}/activate`,
+    { method: "POST" },
+  );
+}
+
+export async function deleteGuardrailsDatasetVersion(versionId: string): Promise<void> {
+  await ragFetch(`/api/guardrails-datasets/versions/${versionId}`, { method: "DELETE" });
+}
+
+export async function uploadGuardrailsVersionDataset(
+  versionId: string,
+  file: File,
+): Promise<GuardrailsDatasetVersion> {
+  const form = new FormData();
+  form.append("file", file);
+  return ragFetch<GuardrailsDatasetVersion>(
+    `/api/guardrails-datasets/versions/${versionId}/dataset`,
+    { method: "POST", body: form },
+  );
+}
+
+export async function deleteGuardrailsVersionDataset(versionId: string): Promise<void> {
+  await ragFetch(`/api/guardrails-datasets/versions/${versionId}/dataset`, { method: "DELETE" });
+}
+
+export async function listGuardrailsVersionItems(
+  versionId: string,
+  offset = 0,
+  limit = 20,
+): Promise<{ count: number; items: GuardrailsDatasetItem[] }> {
+  return ragFetch<{ count: number; items: GuardrailsDatasetItem[] }>(
+    `/api/guardrails-datasets/versions/${versionId}/items?offset=${offset}&limit=${limit}`,
+  );
+}
+
 // ── Dataset Validator ──────────────────────────────────────────────────────
 
 export type ValidatorMode = "all" | "test" | "prod";
@@ -1657,6 +1780,7 @@ export interface ValidatorConversation {
   session_id: string;
   turns: number;
   trace_modes: string[];
+  pipeline_slug?: string | null;
   first_question: string;
   first_at: string;
   last_at: string;
@@ -1968,6 +2092,63 @@ export async function compareEvaluationRuns(
 ): Promise<RunComparisonResponse> {
   return ragFetch<RunComparisonResponse>(
     `/evaluate/runs/${runId}/compare?against=${encodeURIComponent(against)}`,
+  );
+}
+
+/** One run as shown on the Knowledge Product performance leaderboard. */
+export interface LeaderboardRunItem {
+  run_id: string;
+  dataset_id: string;
+  dataset_name: string;
+  dataset_kind: string;
+  paired_dataset_id: string | null;
+  paired_dataset_name: string | null;
+  pipeline_slug: string | null;
+  rag_strategy: string | null;
+  status: string;
+  config: Record<string, any>;
+  aggregate_metrics: Record<string, any> | null;
+  error_message: string | null;
+  progress: {
+    items_total: number;
+    items_completed: number;
+    items_failed: number;
+  };
+  created_at: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+export interface LeaderboardResponse {
+  kind: DatasetKind;
+  count: number;
+  items: LeaderboardRunItem[];
+}
+
+export interface LeaderboardCompareResponse {
+  run: LeaderboardRunItem;
+  baseline: LeaderboardRunItem;
+  matched_items: number;
+  baseline_completed_items: number;
+  candidate_completed_items: number;
+  stages: Record<string, Record<string, MetricComparison>>;
+}
+
+export async function getLeaderboardRuns(
+  kind: DatasetKind,
+  pipelineSlugs: string[],
+): Promise<LeaderboardResponse> {
+  const params = new URLSearchParams({ kind });
+  for (const slug of pipelineSlugs) params.append("pipeline_slugs", slug);
+  return ragFetch<LeaderboardResponse>(`/evaluate/leaderboard?${params.toString()}`);
+}
+
+export async function compareLeaderboardRuns(
+  runId: string,
+  against: string,
+): Promise<LeaderboardCompareResponse> {
+  return ragFetch<LeaderboardCompareResponse>(
+    `/evaluate/leaderboard/compare?run_id=${encodeURIComponent(runId)}&against=${encodeURIComponent(against)}`,
   );
 }
 
@@ -2486,10 +2667,12 @@ export async function createGuardrailsConfig(body: {
 export async function listGuardrailsConfigs(
   activeOnly = false,
   knowledgeProductId?: string,
+  libraryOnly = false,
 ): Promise<{ count: number; items: GuardrailsConfig[] }> {
   const params = new URLSearchParams();
   if (activeOnly) params.set("active_only", "true");
   if (knowledgeProductId) params.set("knowledge_product_id", knowledgeProductId);
+  if (libraryOnly) params.set("library_only", "true");
   const qs = params.toString();
   return ragFetch<{ count: number; items: GuardrailsConfig[] }>(`/guardrails/configs${qs ? `?${qs}` : ""}`);
 }

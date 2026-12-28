@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import uuid
-from typing import Literal
+from typing import Any, Literal
 
 from qdrant_client import AsyncQdrantClient, QdrantClient
 from qdrant_client.http import models as qmodels
@@ -223,9 +223,16 @@ class QdrantVectorStore:
         limit: int = 5,
         mode: SearchMode = "hybrid",
         query_filter: qmodels.Filter | None = None,
+        exclude_payload_keys: tuple[str, ...] = (),
     ) -> qmodels.QueryResponse:
         return self._do_search(
-            self._client, dense_vector, sparse_vector, limit, mode, query_filter
+            self._client,
+            dense_vector,
+            sparse_vector,
+            limit,
+            mode,
+            query_filter,
+            exclude_payload_keys,
         )
 
     async def async_search(
@@ -236,10 +243,17 @@ class QdrantVectorStore:
         limit: int = 5,
         mode: SearchMode = "hybrid",
         query_filter: qmodels.Filter | None = None,
+        exclude_payload_keys: tuple[str, ...] = (),
     ) -> qmodels.QueryResponse:
         client = self._get_async_client()
         return await self._do_search_async(
-            client, dense_vector, sparse_vector, limit, mode, query_filter
+            client,
+            dense_vector,
+            sparse_vector,
+            limit,
+            mode,
+            query_filter,
+            exclude_payload_keys,
         )
 
     def _do_search(
@@ -250,7 +264,13 @@ class QdrantVectorStore:
         limit: int,
         mode: SearchMode,
         query_filter: qmodels.Filter | None,
+        exclude_payload_keys: tuple[str, ...] = (),
     ) -> qmodels.QueryResponse:
+        with_payload: Any = (
+            qmodels.PayloadSelectorExclude(exclude=list(exclude_payload_keys))
+            if exclude_payload_keys
+            else True
+        )
         if mode == "hybrid":
             if dense_vector is None or sparse_vector is None:
                 raise ValueError("hybrid search requires both dense_vector and sparse_vector")
@@ -274,7 +294,7 @@ class QdrantVectorStore:
                     query=qmodels.FusionQuery(fusion=qmodels.Fusion.RRF),
                     query_filter=query_filter,
                     limit=limit,
-                    with_payload=True,
+                    with_payload=with_payload,
                     with_vectors=False,
                 )
             except UnexpectedResponse as e:
@@ -289,7 +309,7 @@ class QdrantVectorStore:
                         using=DENSE_VECTOR_NAME,
                         limit=limit,
                         query_filter=query_filter,
-                        with_payload=True,
+                        with_payload=with_payload,
                         with_vectors=False,
                     )
                 raise
@@ -303,7 +323,7 @@ class QdrantVectorStore:
                 using=DENSE_VECTOR_NAME,
                 limit=limit,
                 query_filter=query_filter,
-                with_payload=True,
+                with_payload=with_payload,
                 with_vectors=False,
             )
 
@@ -316,7 +336,7 @@ class QdrantVectorStore:
                 using=SPARSE_VECTOR_NAME,
                 limit=limit,
                 query_filter=query_filter,
-                with_payload=True,
+                with_payload=with_payload,
                 with_vectors=False,
             )
         except UnexpectedResponse as e:
@@ -335,7 +355,13 @@ class QdrantVectorStore:
         limit: int,
         mode: SearchMode,
         query_filter: qmodels.Filter | None,
+        exclude_payload_keys: tuple[str, ...] = (),
     ) -> qmodels.QueryResponse:
+        with_payload: Any = (
+            qmodels.PayloadSelectorExclude(exclude=list(exclude_payload_keys))
+            if exclude_payload_keys
+            else True
+        )
         if mode == "hybrid":
             if dense_vector is None or sparse_vector is None:
                 raise ValueError("hybrid search requires both dense_vector and sparse_vector")
@@ -359,7 +385,7 @@ class QdrantVectorStore:
                     query=qmodels.FusionQuery(fusion=qmodels.Fusion.RRF),
                     query_filter=query_filter,
                     limit=limit,
-                    with_payload=True,
+                    with_payload=with_payload,
                     with_vectors=False,
                 )
             except UnexpectedResponse as e:
@@ -374,7 +400,7 @@ class QdrantVectorStore:
                         using=DENSE_VECTOR_NAME,
                         limit=limit,
                         query_filter=query_filter,
-                        with_payload=True,
+                        with_payload=with_payload,
                         with_vectors=False,
                     )
                 raise
@@ -388,7 +414,7 @@ class QdrantVectorStore:
                 using=DENSE_VECTOR_NAME,
                 limit=limit,
                 query_filter=query_filter,
-                with_payload=True,
+                with_payload=with_payload,
                 with_vectors=False,
             )
 
@@ -401,7 +427,7 @@ class QdrantVectorStore:
                 using=SPARSE_VECTOR_NAME,
                 limit=limit,
                 query_filter=query_filter,
-                with_payload=True,
+                with_payload=with_payload,
                 with_vectors=False,
             )
         except UnexpectedResponse as e:

@@ -57,6 +57,8 @@ class CreateGuardrailsEvalRunRequest(BaseModel):
     mode: Literal["service", "pipeline"] = "service"
     # Pipeline mode only: the assistant whose chat route the row goes through.
     pipeline_slug: str | None = None
+    # Optional random subset of rows. None keeps the legacy "evaluate every row" behavior.
+    sample_size: int | None = Field(default=None, ge=1, le=500)
 
 
 class CreateGuardrailsEvalRunResponse(BaseModel):
@@ -237,11 +239,12 @@ def seed_guardrails_dataset(
 def list_guardrails_datasets(
     settings: Settings = Depends(get_settings),
     limit: int = Query(50, ge=1, le=200),
+    versioned_only: bool = Query(False),
 ) -> DatasetListResponse:
     session_factory = get_session_factory(settings)
     with session_factory() as db:
         repo = GuardrailsEvaluationRepository(db)
-        rows = repo.list_datasets()[:limit]
+        rows = repo.list_datasets(versioned_only=versioned_only)[:limit]
         items = [
             DatasetSummary(
                 dataset_id=ds.id,
@@ -305,6 +308,7 @@ async def create_guardrails_eval_run(
             "guards": list(cfg.guards or []),
             "settings": getattr(cfg, "settings", None) or {},
             "is_active": bool(cfg.is_active),
+            "sample_size": body.sample_size,
         }
         run = eval_repo.create_run(
             dataset_id=body.dataset_id,
@@ -354,13 +358,21 @@ def list_guardrails_dataset_runs(
     settings: Settings = Depends(get_settings),
     skip: int = Query(0, ge=0),
     limit: int = Query(20, ge=1, le=100),
+    pipeline_slug: str | None = Query(None),
+    config_id: uuid.UUID | None = Query(None),
 ) -> GuardrailsEvalRunListResponse:
     session_factory = get_session_factory(settings)
     with session_factory() as db:
         repo = GuardrailsEvaluationRepository(db)
         if not repo.get_dataset(dataset_id):
             raise HTTPException(status_code=404, detail="Dataset not found")
-        rows, count = repo.list_runs_for_dataset(dataset_id, skip=skip, limit=limit)
+        rows, count = repo.list_runs_for_dataset(
+            dataset_id,
+            skip=skip,
+            limit=limit,
+            pipeline_slug=pipeline_slug,
+            config_id=config_id,
+        )
         return GuardrailsEvalRunListResponse(
             count=count,
             items=[

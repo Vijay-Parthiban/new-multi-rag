@@ -11,12 +11,14 @@ import ChatPage from "../pages/ChatPage";
 import EvaluationsPage from "../pages/EvaluationsPage";
 import EvalRunDetailPage from "../pages/EvalRunDetailPage";
 import GoldenEvaluationsPage from "../pages/GoldenEvaluationsPage";
+import LeaderboardPage from "../pages/LeaderboardPage";
 import DatasetValidatorPage from "../pages/DatasetValidatorPage";
 import UploadedDatasetsPage from "../pages/UploadedDatasetsPage";
 import SyntheticDatasetPage from "../pages/SyntheticDatasetPage";
 import PromptsPage from "../pages/PromptsPage";
 import GuardrailsConfigPage from "../pages/GuardrailsConfigPage";
 import GuardrailsTracesPage from "../pages/GuardrailsTracesPage";
+import GuardrailsDatasetPage from "../pages/GuardrailsDatasetPage";
 import GuardrailsEvaluationPage from "../pages/GuardrailsEvaluationPage";
 import ArchivedPage from "../pages/ArchivedPage";
 import SourcesPage from "../pages/SourcesPage";
@@ -36,6 +38,8 @@ const NAV: { to: string; label: string; icon: typeof IconHome; end?: boolean }[]
   { to: "/uploaded-datasets", label: "Uploaded Datasets", icon: IconUpload },
   { to: "/synthetic-datasets", label: "Synthetic Datasets", icon: IconSparkles },
   { to: "/golden-evaluations", label: "Offline Evaluation", icon: IconEvaluation },
+  { to: "/leaderboard", label: "Performance Leaderboard", icon: IconEvaluation },
+  { to: "/guardrails/dataset", label: "Guardrails Dataset", icon: IconUpload },
   { to: "/guardrails/config", label: "Guard Config", icon: IconGuardrails },
   { to: "/guardrails/traces", label: "Guard Traces", icon: IconGuardrails },
   { to: "/guardrails/evaluation", label: "Guard Evaluation", icon: IconGuardrails },
@@ -162,9 +166,11 @@ export default function AppLayout() {
   const isUploadedDatasets = path === "/uploaded-datasets";
   const isSyntheticDatasets = path === "/synthetic-datasets";
   const isGoldenEvaluations = path === "/golden-evaluations";
+  const isLeaderboard = path === "/leaderboard";
   // The run detail page lives under the evaluation page, so it must be matched before the
   // exact comparison below and must not also switch the evaluation page on.
   const isEvalRunDetail = /^\/golden-evaluations\/runs\/[^/]+/.test(path);
+  const isGuardrailsDataset = path === "/guardrails/dataset";
   const isGuardrailsConfig = path === "/guardrails/config";
   const isGuardrailsTraces = path === "/guardrails/traces";
   const isGuardrailsEvaluation = path === "/guardrails/evaluation";
@@ -199,14 +205,18 @@ export default function AppLayout() {
                           ? "synthetic-datasets"
                           : isGoldenEvaluations
                             ? "golden-evaluations"
-                            : isEvalRunDetail
-                              ? "eval-run-detail"
-                              : isGuardrailsConfig
-                                ? "guardrails-config"
-                                : isGuardrailsTraces
-                                  ? "guardrails-traces"
-                                  : isGuardrailsEvaluation
-                                    ? "guardrails-evaluation"
+                            : isLeaderboard
+                              ? "leaderboard"
+                              : isEvalRunDetail
+                                ? "eval-run-detail"
+                              : isGuardrailsDataset
+                                ? "guardrails-dataset"
+                                : isGuardrailsConfig
+                                  ? "guardrails-config"
+                                  : isGuardrailsTraces
+                                    ? "guardrails-traces"
+                                    : isGuardrailsEvaluation
+                                      ? "guardrails-evaluation"
                                     : isArchived
                                       ? "archived"
                                       : null;
@@ -346,9 +356,21 @@ export default function AppLayout() {
           </PersistentPage>
         )}
 
+        {show("leaderboard") && (
+          <PersistentPage visible={isLeaderboard}>
+            <LeaderboardPage />
+          </PersistentPage>
+        )}
+
         {show("eval-run-detail") && (
           <PersistentPage visible={isEvalRunDetail}>
             <EvalRunDetailPage />
+          </PersistentPage>
+        )}
+
+        {show("guardrails-dataset") && (
+          <PersistentPage visible={isGuardrailsDataset}>
+            <GuardrailsDatasetPage />
           </PersistentPage>
         )}
 

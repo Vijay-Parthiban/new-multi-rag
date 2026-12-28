@@ -13,8 +13,8 @@ from rag_db.models.chat import ChatMessage, ChatPipelineTrace
 from rag_db.models.conversation_turn import ConversationTurn
 
 
-def _visible(slug: str):
-    """Turns of one pipeline that are real conversation.
+def _visible(slugs: list[str]):
+    """Turns of one or more pipelines that are real conversation.
 
     A blocked turn is not conversation (the app already refuses to keep it in memory),
     and a turn whose chat message the user deleted must not come back here.
@@ -23,10 +23,16 @@ def _visible(slug: str):
         ChatMessage.id == ConversationTurn.message_id, ChatMessage.deleted_at.is_not(None)
     )
     return and_(
-        ConversationTurn.pipeline_slug == slug,
+        ConversationTurn.pipeline_slug.in_(slugs),
         ConversationTurn.blocked.is_(False),
         ~deleted,
     )
+
+
+def _slugs(pipeline_slug: str | None, pipeline_slugs: list[str] | None) -> list[str]:
+    if pipeline_slugs is not None:
+        return [slug for slug in pipeline_slugs if slug]
+    return [pipeline_slug] if pipeline_slug else []
 
 
 def _like(text: str) -> str:
@@ -53,18 +59,22 @@ class ConversationTurnRepository:
     def list_conversations(
         self,
         *,
-        pipeline_slug: str,
+        pipeline_slug: str | None = None,
+        pipeline_slugs: list[str] | None = None,
         kind: str,
         mode: str = "all",
         q: str | None = None,
         limit: int = 25,
         offset: int = 0,
     ) -> tuple[list[dict[str, Any]], int]:
-        """Sessions of one pipeline, newest first, with their turn count.
+        """Sessions of one pipeline or a set of pipelines, newest first.
 
         A session is classified by its full turn count, so the mode and text filters sit in
         HAVING, not WHERE: a one-turn session stays one turn however it is filtered.
         """
+        slugs = _slugs(pipeline_slug, pipeline_slugs)
+        if not slugs:
+            return [], 0
         turns = func.count()
         grouped = (
             select(
@@ -72,9 +82,10 @@ class ConversationTurnRepository:
                 turns.label("turns"),
                 func.min(ConversationTurn.started_at).label("first_at"),
                 func.max(ConversationTurn.started_at).label("last_at"),
+                func.min(ConversationTurn.pipeline_slug).label("pipeline_slug"),
                 func.array_agg(func.distinct(ConversationTurn.trace_mode)).label("modes"),
             )
-            .where(_visible(pipeline_slug))
+            .where(_visible(slugs))
             .group_by(ConversationTurn.session_id)
             .having(turns == 1 if kind == "single_turn" else turns >= 2)
         )
@@ -99,7 +110,7 @@ class ConversationTurnRepository:
         first_question: dict[str, str] = {}
         for session_id, question in self._session.execute(
             select(ConversationTurn.session_id, ConversationTurn.question)
-            .where(_visible(pipeline_slug), ConversationTurn.session_id.in_([r.session_id for r in rows]))
+            .where(_visible(slugs), ConversationTurn.session_id.in_([r.session_id for r in rows]))
             .order_by(ConversationTurn.started_at, ConversationTurn.created_at)
         ):
             first_question.setdefault(session_id, question)
@@ -109,6 +120,7 @@ class ConversationTurnRepository:
                 "session_id": r.session_id,
                 "turns": r.turns,
                 "trace_modes": sorted(r.modes),
+                "pipeline_slug": r.pipeline_slug,
                 "first_question": first_question.get(r.session_id, ""),
                 "first_at": r.first_at,
                 "last_at": r.last_at,
@@ -116,11 +128,20 @@ class ConversationTurnRepository:
             for r in rows
         ], total
 
-    def get_conversation(self, *, pipeline_slug: str, session_id: str) -> list[ConversationTurn]:
+    def get_conversation(
+        self,
+        *,
+        pipeline_slug: str | None = None,
+        pipeline_slugs: list[str] | None = None,
+        session_id: str,
+    ) -> list[ConversationTurn]:
+        slugs = _slugs(pipeline_slug, pipeline_slugs)
+        if not slugs:
+            return []
         return list(
             self._session.scalars(
                 select(ConversationTurn)
-                .where(_visible(pipeline_slug), ConversationTurn.session_id == session_id)
+                .where(_visible(slugs), ConversationTurn.session_id == session_id)
                 .order_by(ConversationTurn.started_at, ConversationTurn.created_at)
             )
         )

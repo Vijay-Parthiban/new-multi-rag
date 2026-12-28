@@ -22,7 +22,7 @@ new-multi-rag/
       apps/rag-api/             FastAPI, port 8001, routes/rag_api/routes/
       apps/eval-worker/         RQ consumer on queue `eval`
       libs/shared/              rag_shared: settings, types, ingestion client, guardrail client, tracing, metrics, logs, GenAI spans
-      libs/database/            rag_db: models, repositories, Alembic head 020
+      libs/database/            rag_db: models, repositories, Alembic head 022
       libs/vector-core/         Qdrant, OpenSearch, pgvector, embedding clients
       libs/retrieval-core/      Retriever, KpRetriever, hit mapping
       libs/reranker-core/       LiteLLM reranker and no-op reranker

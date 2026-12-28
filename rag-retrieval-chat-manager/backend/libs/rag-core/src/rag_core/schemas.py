@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Literal
 
 from pydantic import BaseModel, Field
+from shared_contracts.pipelines import MAX_RERANK_COUNT, MAX_RETRIEVAL_COUNT
 
 from rag_shared.types import KpStores, RerankedChunk, RetrievedChunk, SearchMode
 
@@ -50,10 +51,10 @@ class StrategyConfig(BaseModel):
 
 class PipelineConfig(BaseModel):
     retrieval_mode: SearchMode = SearchMode.HYBRID
-    retrieve_limit: int = 20
+    retrieve_limit: int = Field(default=20, ge=1, le=MAX_RETRIEVAL_COUNT)
     rerank_enabled: bool = True
     rerank_model: str | None = None
-    top_k: int = 5
+    top_k: int = Field(default=5, ge=1, le=MAX_RERANK_COUNT)
     generation_model: str | None = None
     vision_model: str | None = None
     fusion_model: str | None = None
@@ -82,9 +83,12 @@ class PipelineConfig(BaseModel):
 
         A reranker returns its best ``top_k``. With reranking off, nothing reorders
         or discards what the search returned, so the whole retrieval reaches the
-        model and ``top_k`` selects nothing.
+        model and ``top_k`` selects nothing. The configured counts decide for every
+        strategy, including image vision, and a rerank count cannot exceed the
+        retrieval count that produced the candidates.
         """
-        return self.top_k if self.rerank_enabled else self.retrieve_limit
+        limit = self.top_k if self.rerank_enabled else self.retrieve_limit
+        return min(limit, self.retrieve_limit)
 
     def sampling_kwargs(self) -> dict[str, float | int | None]:
         """Sampling arguments for the answering call, ready to unpack.
@@ -108,10 +112,10 @@ class PipelineRequest(BaseModel):
     source_type: str | None = Field(default=None, description="Optional source_type filter.")
     source_id: str | None = Field(default=None, description="Optional scrape/ingest job id filter.")
     retrieval_mode: SearchMode = SearchMode.HYBRID
-    retrieve_limit: int = Field(default=20, ge=1, le=50)
+    retrieve_limit: int = Field(default=20, ge=1, le=MAX_RETRIEVAL_COUNT)
     rerank_enabled: bool = True
     rerank_model: str | None = Field(default=None, description="Optional LiteLLM rerank model.")
-    top_k: int = Field(default=5, ge=1, le=50)
+    top_k: int = Field(default=5, ge=1, le=MAX_RERANK_COUNT)
     generation_model: str | None = Field(default=None, description="Optional LiteLLM text chat model.")
     vision_model: str | None = Field(default=None, description="Optional vision LLM for image chunks.")
     fusion_model: str | None = Field(default=None, description="Optional LLM to merge text and vision answers.")

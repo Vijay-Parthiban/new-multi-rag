@@ -127,13 +127,14 @@ survives a restart when Redis memory is enabled.
 |---|---|
 | Golden dataset schema (CSV/JSON/JSONL aliases, `turns`) | `eval_core/dataset_schema.py` |
 | Uploaded datasets: profiles, versions, storage | `routes/uploaded_datasets.py` |
-| Dataset validator: conversations, rows, output datasets | `routes/dataset_validator.py` |
+| Dataset validator: conversations, rows, output datasets; profile/version preview/edit scope | `routes/dataset_validator.py`, `routes/dataset_profiles.py` |
+| Validator profile scoping: Core covers all KP pipelines, strategy linked pipeline, source filter filters both; multi-slug conversation repository | `dataset_validator.py::_profile_pipeline_slugs`, `conversation_turn_repository.py`, `DatasetValidatorPage.tsx` |
 | Synthetic datasets: evolutions, single/multi, quality fields, Core/strategy profiles and strategy presets | `routes/synthetic_datasets.py`, `eval_core/synthesis.py`, `eval_core/synthesis_strategy.py`, migration `019` |
 | Pages: uploaded, synthetic, validator | `pages/*` |
 
 **Acceptance:** each source produces a dataset the Offline Evaluation page can select; rows follow
 the canonical schema with `reference_contexts`; files land in `dataset-fabric`.
-**Status:** Done; every producer populates `reference_contexts` (migration `017`), synthetic regeneration is copy-on-write, and the Dataset Validator enriches rows from the graded turn's trace.
+**Status:** Done; every producer populates `reference_contexts` (migration `017`), synthetic regeneration is copy-on-write, the Dataset Validator enriches rows from the graded turn's trace, and its Core/strategy profile scoping and profile/version-scoped preview/edit were verified on 2026-12-28.
 
 ## M10 — Offline evaluation
 
@@ -146,9 +147,10 @@ the canonical schema with `reference_contexts`; files land in `dataset-fabric`.
 | Aggregate with coverage, percentiles, standard error/95% CI, judge health | `repositories/evaluation_repository.py` |
 | Judge wave, concurrency default 4, timeouts | `eval_core/ragas_client.py`, `run_config` (`eval_row_concurrency=4`) |
 | Evaluation pages and run detail | `GoldenEvaluationsPage`, `EvalRunDetailPage` |
+| Profile/source filtering, paired row clamping and full metrics/row UI verified | `GoldenEvaluationsPage.tsx` (`effectiveRows` → `sample_size`), `EvalRunDetailPage.tsx` |
 
 **Acceptance:** a run reports retrieval, rerank, judge, judge-free context and latency blocks; undefined metrics are absent with reasons (including `no_reference_contexts`, `judge_timeout`, `judge_error`); the aggregate carries `stderr_*`/`ci95_*`, coverage and `judge_failures`/`judge_error_rate`; the coverage preview states per-family status before a run; a multi-turn row replays its turns; retired judge/rerank aliases are recorded when replaced.
-**Status:** Done; metric set as in `design/10-evaluation-spec.md`. Offline runs do not apply a pipeline prompt template or guardrails config (see known gaps). The Offline Evaluation page now accepts `structured` (2026-12-24 fix); only `image_vision` is refused.
+**Status:** Done; metric set as in `design/10-evaluation-spec.md`. Offline runs do not apply a pipeline prompt template or guardrails config (see known gaps). The Offline Evaluation page accepts `structured` (only `image_vision` refused), filters Core/strategy profiles by the selected pipeline's Knowledge Product and source tab, shows every strategy profile linked to that pipeline, and sends clamped `effectiveRows` as paired `sample_size`; single-turn and multi-turn runs are separate. Verified 2026-12-28 with BoB Vector 5+5 paired runs and full metrics/row views.
 
 ## M11 — Guard evaluation
 
@@ -160,10 +162,11 @@ the canonical schema with `reference_contexts`; files land in `dataset-fabric`.
 | Detection metrics, unverified flags, rail skip | `guardrails_runner.py` |
 | Rail matrix dataset | `golden/guardrails_rail_matrix.json` |
 | Evaluation page with mode picker and polling | `GuardrailsEvaluationPage.tsx` |
+| Guardrails dataset profiles/versions; versioned dataset selector, KP-scoped active Guard Config selector and sample-size setting | `routes/guardrails_datasets.py`, migration `022`, `GuardrailsDatasetPage.tsx`, `GuardrailsEvaluationPage.tsx` |
 
 **Acceptance:** service run per rail; pipeline run reads traces; a rail absent from the config is
 skipped; a rail behind an earlier block is unverified.
-**Status:** Done; page Both issues two sequential runs; pipeline mode depends on the chat path being healthy (model quota, embeddings).
+**Status:** Done; page Both issues two sequential runs; pipeline mode depends on the chat path being healthy (model quota, embeddings). Guard Evaluation consumes versioned Guardrails Dataset uploads (`versioned_only=true`), active Guard Config configs for the selected pipeline's KP (legacy globals fallback) and a stored `config_snapshot.sample_size` (default 5). Verified on 2026-12-27/28 in browser and unit tests.
 
 ## M12 — Hardening and documentation
 
@@ -175,8 +178,9 @@ skipped; a rail behind an earlier block is unverified.
 | Typed ingestion boundary, store contracts and sync-versioned retrieval result cache | `libs/shared/src/rag_shared/ingestion_client.py`, `shared-contracts/shared_contracts/storage.py`, `libs/rag-core/src/rag_core/result_cache.py` |
 | Live browser verification of all ingestion/retrieval routes and Structured RAG chat | `design/13-testing-and-acceptance.md` §11 |
 
-**Status:** Done for the current scope; verified 2026-12-24 with 438 retrieval unit tests,
-89 ingestion tests, frontend build and a full browser route sweep.
+**Status:** Done for the current scope; verified 2026-12-28 with retrieval/dataset/offline/guardrails
+test files, frontend `npx tsc -b`, and browser verification of Dataset Validator, Offline
+Evaluation single/multi paired runs and Guardrails Dataset/Guard Evaluation flows.
 
 ## Known gaps carried into the next iteration
 
@@ -202,9 +206,9 @@ Each milestone ends with its acceptance check from this file and the matching se
 
 - [ ] Milestones completed in the order above.
 - [ ] Every acceptance check run, not assumed.
-- [ ] Migration heads: ingestion `021`, retrieval `020`.
+- [ ] Migration heads: ingestion `021`, retrieval `022`.
 - [ ] One `eval` worker, output drained to a file/supervisor, `eval_row_concurrency=4`.
 - [ ] Structured RAG and Adaptive RAG acceptance checks pass; prompt/guard libraries activate and materialize their active version.
-- [ ] Coverage preview, reference-context non-LLM metrics, model-catalog resolution and copy-on-write regeneration are in place.
+- [ ] Coverage preview, reference-context non-LLM metrics, model-catalog resolution, profile/version-scoped validation/preview, paired row clamping and copy-on-write regeneration are in place; guardrails dataset profiles/versions and archive stamps are in place.
 - [ ] Typed `IngestionClient`, store-contract constants and sync-versioned retrieval cache are in place; the browser smoke record is current.
 - [ ] Known gaps listed and reproduced before they are "fixed".

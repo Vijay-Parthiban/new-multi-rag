@@ -759,17 +759,29 @@ export default function GoldenEvaluationsPage() {
 
   // What the selected pipeline actually reads, and how large the selected set is.
   const stores = useMemo(() => pipelineStores(selectedPipeline), [selectedPipeline]);
-  const selectedProfile = useMemo(
-    () => profiles.find((p) => p.id === profileId) ?? null,
-    [profiles, profileId],
-  );
-  const selectedCoreProfile = useMemo(
-    () => profiles.find((p) => p.id === coreProfileId) ?? null,
-    [profiles, coreProfileId],
-  );
-  const coreProfiles = useMemo(
-    () => profiles.filter((profile) => profile.profileType === "core"),
-    [profiles],
+  const selectedProfile = useMemo(() => {
+    const profile = profiles.find((p) => p.id === profileId) ?? null;
+    return profile &&
+      profile.profileType === "strategy" &&
+      profile.source === profileSource &&
+      profile.pipelineSlug === selectedPipeline?.slug
+      ? profile
+      : null;
+  }, [profiles, profileId, profileSource, selectedPipeline?.slug]);
+  const selectedCoreProfile = useMemo(() => {
+    const profile = profiles.find((p) => p.id === coreProfileId) ?? null;
+    return profile &&
+      profile.profileType === "core" &&
+      profile.source === profileSource
+      ? profile
+      : null;
+  }, [profiles, coreProfileId, profileSource]);
+  const coreProfilesForSource = useMemo(
+    () =>
+      profiles.filter(
+        (profile) => profile.profileType === "core" && profile.source === profileSource,
+      ),
+    [profiles, profileSource],
   );
   const strategyProfilesForSource = useMemo(
     () =>
@@ -897,7 +909,7 @@ export default function GoldenEvaluationsPage() {
     : datasetBlocked
       ? MEMORY_BLOCK_MESSAGE
       : selectedPipeline && !selectedCoreProfile
-        ? "No Core profile exists for this Knowledge Product. Create one on Synthetic Datasets or Uploaded Datasets first."
+        ? `No ${profileSource} Core profile exists for this Knowledge Product. Create one on Synthetic Datasets or Uploaded Datasets first.`
         : selectedPipeline && !selectedProfile
           ? "Select a strategy profile linked to this pipeline; every run evaluates Core and strategy profiles together."
           : pairBlocked
@@ -906,11 +918,10 @@ export default function GoldenEvaluationsPage() {
 
   const loadProfiles = useCallback(async (pipeline: PipelineRecord | null, source: ProfileSource) => {
     const slug = pipeline?.slug ?? null;
-    // Evaluation datasets belong to the Knowledge Product, not to one strategy
-    // pipeline. Every strategy over the same product can score the same rows.
-    const productId = pipeline?.is_assistant
-      ? pipeline?.knowledge_product?.id ?? pipeline?.knowledge_product_id ?? null
-      : null;
+    // A Core profile belongs to the Knowledge Product; a strategy profile belongs to the
+    // selected pipeline. Both stay inside the selected pipeline's Knowledge Product.
+    const productId =
+      pipeline?.knowledge_product?.id ?? pipeline?.knowledge_product_id ?? null;
     if (!slug && !productId) {
       setProfiles([]);
       setProfileId(null);
@@ -921,10 +932,17 @@ export default function GoldenEvaluationsPage() {
     const matches = (profile: {
       knowledge_product_id?: string | null;
       pipeline_slug?: string | null;
-    }) =>
-      productId
-        ? profile.knowledge_product_id === productId
-        : profile.pipeline_slug === slug;
+      profile_type?: "core" | "strategy";
+    }) => {
+      if ((profile.profile_type ?? "core") === "strategy") {
+        return (
+          Boolean(slug) &&
+          profile.pipeline_slug === slug &&
+          (!productId || profile.knowledge_product_id === productId)
+        );
+      }
+      return Boolean(productId) && profile.knowledge_product_id === productId;
+    };
     const linked = [
       ...synthetic
         .filter(matches)
@@ -978,14 +996,18 @@ export default function GoldenEvaluationsPage() {
     const withRows = items.filter((profile) => profile.datasets.length > 0);
     setCoreProfileId((prev) => {
       const previous = prev ? items.find((profile) => profile.id === prev) : null;
-      if (previous && previous.profileType === "core") return previous.id;
+      if (
+        previous &&
+        previous.profileType === "core" &&
+        previous.source === source
+      ) {
+        return previous.id;
+      }
       const preferredCore =
         withRows.find(
           (profile) => profile.profileType === "core" && profile.source === source,
         ) ??
-        withRows.find((profile) => profile.profileType === "core") ??
-        items.find((profile) => profile.profileType === "core" && profile.source === source) ??
-        items.find((profile) => profile.profileType === "core");
+        items.find((profile) => profile.profileType === "core" && profile.source === source);
       return preferredCore?.id ?? null;
     });
     setProfileId((prev) => {
@@ -1200,11 +1222,11 @@ export default function GoldenEvaluationsPage() {
         (parsedRetrieveLimit !== null &&
           (!Number.isFinite(parsedRetrieveLimit) ||
             parsedRetrieveLimit < 1 ||
-            parsedRetrieveLimit > 50)) ||
+            parsedRetrieveLimit > 256)) ||
         (parsedTopK !== null &&
-          (!Number.isFinite(parsedTopK) || parsedTopK < 1 || parsedTopK > 50))
+          (!Number.isFinite(parsedTopK) || parsedTopK < 1 || parsedTopK > 256))
       ) {
-        setError("Retrieval overrides must be between 1 and 50.");
+        setError("Retrieval overrides must be between 1 and 256.");
         return;
       }
       // The backend resolves the pipeline's strategy, stores, retrieval settings,
@@ -1213,8 +1235,9 @@ export default function GoldenEvaluationsPage() {
       // copy in this request.
       const created = await createEvaluationRun(selectedDatasetId, {
         pipeline_slug: selectedPipeline.slug,
-        // The row limit is sampled from both the strategy profile and the Core profile.
-        sample_size: rowsToTest,
+        // The runner samples this count from each paired dataset, so send the clamped
+        // count the page displays for both Core and strategy.
+        sample_size: effectiveRows,
         seed:
           sampleSeed.trim() === "" || !Number.isFinite(Number(sampleSeed))
             ? null
@@ -1371,20 +1394,37 @@ export default function GoldenEvaluationsPage() {
               </p>
             ) : (
               <>
+                <div className="dv-source" role="group" aria-label="Profile author">
+                  {(["synthetic", "manual"] as ProfileSource[]).map((option) => (
+                    <button
+                      key={option}
+                      type="button"
+                      className={`dv-source-opt${
+                        profileSource === option ? " dv-source-opt--on" : ""
+                      }`}
+                      aria-pressed={profileSource === option}
+                      onClick={() => setProfileSource(option)}
+                    >
+                      {option === "synthetic" ? "Synthetic profiles" : "Manual profiles"}
+                    </button>
+                  ))}
+                </div>
+
                 <div className="dv-contents">
                   <h4 className="dv-contents-title">
                     Core profile ·{" "}
                     {selectedPipeline.knowledge_product?.name ??
                       selectedPipeline.knowledge_product_id}
                   </h4>
-                  {coreProfiles.length === 0 ? (
+                  {coreProfilesForSource.length === 0 ? (
                     <p className="muted" style={{ margin: 0, fontSize: "0.78rem", lineHeight: 1.5 }}>
-                      No Core profile exists for this Knowledge Product yet. Create one on
-                      Synthetic Datasets or Uploaded Datasets.
+                      No {profileSource} Core profile exists for this Knowledge Product yet.
+                      Create one on {profileSource === "synthetic" ? "Synthetic" : "Uploaded"}{" "}
+                      Datasets.
                     </p>
                   ) : (
                     <div className="sd-cards" style={{ marginTop: 0 }}>
-                      {coreProfiles.map((profile) => (
+                      {coreProfilesForSource.map((profile) => (
                         <button
                           key={profile.id}
                           type="button"
@@ -1441,23 +1481,8 @@ export default function GoldenEvaluationsPage() {
                     }}
                   >
                     <h4 className="dv-contents-title">
-                      Profiles linked to {selectedPipeline.name}
+                      Strategy profiles linked to {selectedPipeline.name}
                     </h4>
-                    <div className="dv-source" role="group" aria-label="Profile author">
-                      {(["synthetic", "manual"] as ProfileSource[]).map((option) => (
-                        <button
-                          key={option}
-                          type="button"
-                          className={`dv-source-opt${
-                            profileSource === option ? " dv-source-opt--on" : ""
-                          }`}
-                          aria-pressed={profileSource === option}
-                          onClick={() => setProfileSource(option)}
-                        >
-                          {option === "synthetic" ? "Synthetic profiles" : "Manual profiles"}
-                        </button>
-                      ))}
-                    </div>
                   </div>
                   {strategyProfilesForSource.length === 0 ? (
                     <p className="muted" style={{ margin: 0, fontSize: "0.78rem", lineHeight: 1.5 }}>
@@ -1648,7 +1673,7 @@ export default function GoldenEvaluationsPage() {
                     className="input"
                     type="number"
                     min={1}
-                    max={50}
+                    max={256}
                     placeholder={String(selectedPipeline?.retrieve_limit ?? "")}
                     value={retrieveLimitOverride}
                     onChange={(e) => setRetrieveLimitOverride(e.target.value)}
@@ -1660,7 +1685,7 @@ export default function GoldenEvaluationsPage() {
                     className="input"
                     type="number"
                     min={1}
-                    max={50}
+                    max={256}
                     placeholder={String(selectedPipeline?.rerank_top_k ?? "")}
                     value={topKOverride}
                     onChange={(e) => setTopKOverride(e.target.value)}

@@ -103,6 +103,19 @@ type Draft = {
   strategyConfig: StrategyConfigDraft;
 };
 
+const MAX_RETRIEVAL_COUNT = 256;
+const MAX_RERANK_COUNT = 256;
+
+function countsValid(draft: Draft): boolean {
+  return (
+    draft.retrieveLimit >= 1 &&
+    draft.retrieveLimit <= MAX_RETRIEVAL_COUNT &&
+    draft.rerankTopK >= 1 &&
+    draft.rerankTopK <= MAX_RERANK_COUNT &&
+    (!draft.rerankEnabled || draft.rerankTopK <= draft.retrieveLimit)
+  );
+}
+
 const EMPTY_DRAFT: Draft = {
   name: "",
   description: "",
@@ -590,11 +603,21 @@ function PipelineFields({
           className="input"
           type="number"
           min={1}
-          max={50}
+          max={MAX_RETRIEVAL_COUNT}
           required
           value={draft.retrieveLimit}
           aria-describedby={`${idPrefix}-retrieve-limit-hint`}
-          onChange={(e) => setDraft({ ...draft, retrieveLimit: parseInt(e.target.value) || 1 })}
+          onChange={(e) => {
+            const nextLimit = Math.min(
+              Math.max(parseInt(e.target.value) || 1, 1),
+              MAX_RETRIEVAL_COUNT,
+            );
+            setDraft({
+              ...draft,
+              retrieveLimit: nextLimit,
+              rerankTopK: Math.min(draft.rerankTopK, nextLimit),
+            });
+          }}
         />
         <p className="field-hint" id={`${idPrefix}-retrieve-limit-hint`}>
           How many chunks the search returns.
@@ -606,7 +629,15 @@ function PipelineFields({
             type="checkbox"
             checked={draft.rerankEnabled}
             aria-describedby={`${idPrefix}-rerank-hint`}
-            onChange={(e) => setDraft({ ...draft, rerankEnabled: e.target.checked })}
+            onChange={(e) =>
+              setDraft({
+                ...draft,
+                rerankEnabled: e.target.checked,
+                rerankTopK: e.target.checked
+                  ? Math.min(draft.rerankTopK, draft.retrieveLimit)
+                  : draft.rerankTopK,
+              })
+            }
           />
           Rerank the retrieved chunks
         </label>
@@ -652,13 +683,19 @@ function PipelineFields({
               className="input"
               type="number"
               min={1}
-              // More than the search returned cannot be reranked, so the browser holds the
-              // field to the retrieval count above.
-              max={draft.retrieveLimit}
+              max={Math.min(draft.retrieveLimit, MAX_RERANK_COUNT)}
               required
               value={draft.rerankTopK}
               aria-describedby={`${idPrefix}-rerank-top-k-hint`}
-              onChange={(e) => setDraft({ ...draft, rerankTopK: parseInt(e.target.value) || 1 })}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  rerankTopK: Math.min(
+                    Math.max(parseInt(e.target.value) || 1, 1),
+                    Math.min(draft.retrieveLimit, MAX_RERANK_COUNT),
+                  ),
+                })
+              }
             />
             <p className="field-hint" id={`${idPrefix}-rerank-top-k-hint`}>
               How many of the retrieved chunks reach the chat model after reranking. At most the
@@ -1072,7 +1109,8 @@ export default function PipelinesPage() {
     draft.description.trim().length >= 8 &&
     draft.knowledgeProductId.length > 0 &&
     draft.ragStrategy.length > 0 &&
-    draft.chatModel.length > 0;
+    draft.chatModel.length > 0 &&
+    countsValid(draft);
 
   async function handleCreate(e: FormEvent) {
     e.preventDefault();
@@ -1184,7 +1222,8 @@ export default function PipelinesPage() {
       editDraft.description.trim().length >= 8 &&
       editDraft.knowledgeProductId.length > 0 &&
       editDraft.ragStrategy.length > 0 &&
-      editDraft.chatModel.length > 0;
+      editDraft.chatModel.length > 0 &&
+      countsValid(editDraft);
     if (!complete) return;
     setSavingEdit(true);
     setFormError(null);

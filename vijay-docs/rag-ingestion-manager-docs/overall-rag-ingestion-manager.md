@@ -92,10 +92,10 @@ Dataset artifacts from the retrieval side are written to the `dataset-fabric` bu
 | `embedding_model` | `nvidia-embed-nemo3.5-1B-multimodal` |
 | `multimodal_embedding_model` | `nvidia-embed-nemo3.5-1B-multimodal` |
 | `sparse_embedding_model` | `Qdrant/bm25` |
-| `summary_model` | `Gpt-oss-20b` |
-| `caption_model` | `groq-vision` |
+| `summary_model` | `og-muse-ember-1.1` |
+| `caption_model` | `og-muse-ember-1.1-vision` |
 
-Both defaults moved off the end-of-life `nvidia-embed-textonly` / `nvidia-embed-multimodal` to `nvidia-embed-nemo3.5-1B-multimodal`. It returns **2048 dimensions**, matching the existing collections. The vector dimension is derived from the model output, never stored in a config. A failed text embedding falls back to FastEmbed `BAAI/bge-small-en-v1.5` (384 dims); because of that fallback the fanout rejects a mixed-length batch. An image embedding has no fallback and raises.
+Both embedding defaults moved off the end-of-life `nvidia-embed-textonly` / `nvidia-embed-multimodal` to `nvidia-embed-nemo3.5-1B-multimodal`. It returns **2048 dimensions**, matching the existing collections. `collab-embeddinggemma-2` is also served and accepts text and page images at **768 dimensions**. The vector dimension is derived from the model output, never stored in a config. A failed text embedding falls back to FastEmbed `BAAI/bge-small-en-v1.5` (384 dims); because of that fallback the fanout rejects a mixed-length batch. An image embedding has no fallback and raises.
 
 Other connection defaults: `qdrant_url` `http://localhost:6333`, `opensearch_url` `http://opensearch:9200`, `redis_url` `redis://localhost:6379/0`, `minio_endpoint` `minio:9000`.
 

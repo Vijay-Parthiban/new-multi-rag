@@ -69,6 +69,40 @@ def test_nvidia_reranker_vl_documents_and_rankings(mock_openai_cls):
 
 
 @patch("reranker_core.litellm_reranker.OpenAI")
+def test_vl_reranker_sends_plain_caption_without_loaded_image(mock_openai_cls):
+    from reranker_core.litellm_reranker import LiteLLMReranker
+
+    mock_client = MagicMock()
+    mock_openai_cls.return_value = mock_client
+    mock_client.post.return_value = {
+        "results": [{"index": 0, "relevance_score": 0.8}],
+    }
+
+    settings = MagicMock()
+    settings.litellm_base_url = "http://localhost:4000"
+    settings.openai_api_key = "sk-test"
+
+    chunk = RetrievedChunk(
+        id="i",
+        content="Mexico wholesale volume growth chart",
+        source_type="file_ingest",
+        source_id="doc",
+        source_locator="report.pdf",
+        chunk_index=0,
+        chunk_type="image",
+        title="report.pdf",
+        retrieval_score=0.9,
+        metadata={"image_ref": {"bucket": "source", "key": "page.png"}},
+    )
+    LiteLLMReranker(settings, model_name="collab/Nemotron-3.5-Rerank-1B-BF16").rerank(
+        "Mexico growth", [chunk], top_k=1
+    )
+
+    payload = mock_client.post.call_args.kwargs["body"]
+    assert payload["documents"] == ["Mexico wholesale volume growth chart"]
+
+
+@patch("reranker_core.litellm_reranker.OpenAI")
 def test_litellm_reranker_parse_scores(mock_openai_cls):
     from reranker_core.litellm_reranker import LiteLLMReranker
 

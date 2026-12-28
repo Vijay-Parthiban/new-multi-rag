@@ -9,8 +9,9 @@ Folder **RAG Platform** (`rag-platform`):
 
 | Dashboard | UID | Panels |
 |---|---|---|
-| Overview | `rag-platform-overview` | turns/s, turn p50/p95, stage p95, chunks p95, LLM errors, guardrail blocks, trace-mode split, recent error logs, trace drill-down |
-| GenAI / LLM | `rag-genai-llm` | tokens/s by model and type, completion p50/p95, calls/s, failures by `error.type`, avg input/output tokens, empty completions |
+| Overview | `rag-platform-overview` | range totals, test/prod split, turn p50/p95 overall and by trace mode, stage p50/p95, chunks p95 by retrieval mode, retrieval/trace-mode mix, LLM errors, guardrail blocks, log volume, error and recent logs |
+| GenAI / LLM | `rag-genai-llm` | total tokens/calls/errors, tokens/s by model and type, completion p50/p95, calls/s, failures, avg input/output tokens, token/call split by model, error kinds |
+| Traces | `rag-traces` | Tempo TraceQL trace tables for recent chats, LLM calls, test/prod chats, slow turns (> 10 s), and async metrics spans; includes a redaction legend |
 | Offline Evaluation | `rag-offline-evaluation` | runs and failed rows, row p50/p95, run p95 by row count, judge failures by metric/reason |
 
 Rule group **rag-platform** (7 rules, `alerts/rules.json`):
@@ -47,8 +48,8 @@ Grafana's Prometheus layer drops the dots (`gen_ai.client.token.usage` becomes
   accepted by the stack API (they answer `401 Invalid API key`); this repo's
   `.env.grafana` currently holds one of those, so it cannot apply these files as-is.
 - A Prometheus/Mimir datasource (Grafana Cloud Metrics). Loki is optional: if no Loki
-  datasource exists, the Overview dashboard drops its logs panel. Tempo is optional and
-  only referenced in the drill-down text.
+  datasource exists, the Overview dashboard drops its logs panels. Tempo is required for
+  the Traces dashboard; if missing, its TraceQL panels are dropped.
 
 ## Apply
 

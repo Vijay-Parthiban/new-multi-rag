@@ -11,11 +11,15 @@ from shared_contracts.knowledge import (
     TestConnectionRequest,
 )
 from shared_contracts.pipelines import (
+    MAX_EMBEDDING_BATCH,
+    MAX_RERANK_COUNT,
+    MAX_RETRIEVAL_COUNT,
     PipelineConfigContract,
     PipelineDestinationConfig,
     PipelineKnowledgeProduct,
     PipelineRuntimeRead,
     RAGTraceContract,
+    retrieval_counts_error,
 )
 from shared_contracts.search import HybridRetrievalRequest, SearchHitContract
 from shared_contracts.sources import SourceRecordBase, SourceRecordCreate, SourceRecordRead
@@ -53,6 +57,10 @@ __all__ = [
     "PipelineKnowledgeProduct",
     "PipelineRuntimeRead",
     "RAGTraceContract",
+    "MAX_EMBEDDING_BATCH",
+    "MAX_RERANK_COUNT",
+    "MAX_RETRIEVAL_COUNT",
+    "retrieval_counts_error",
     "OPENSEARCH_DOC_FIELDS",
     "POSTGRES_CHUNK_READ_COLUMNS",
     "POSTGRES_CHUNK_WRITE_COLUMNS",

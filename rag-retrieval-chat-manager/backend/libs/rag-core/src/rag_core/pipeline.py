@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterator
 from generation_core import Generator
 from generation_core.prompt_builder import EMPTY_ANSWER, NO_SOURCES_ANSWER
 from rag_shared.config import Settings
+from rag_shared.image_store import hydrate_image_chunks
 from rag_shared.types import GRADED_STRATEGIES, KpStrategy, RerankedChunk
 from reranker_core import Reranker, build_reranker
 from retrieval_core import Retriever
@@ -532,6 +533,9 @@ class RAGPipeline:
                 grader_scored=grader_scored,
             )
         reranked = graded
+        t0 = time.perf_counter()
+        reranked = hydrate_image_chunks(self._settings, reranked)
+        latency["images"] = int((time.perf_counter() - t0) * 1000)
 
         t0 = time.perf_counter()
         generation = self._generator.generate(
@@ -757,6 +761,9 @@ class RAGPipeline:
             )
             return
         reranked = graded
+        t0 = time.perf_counter()
+        reranked = hydrate_image_chunks(self._settings, reranked)
+        latency["images"] = int((time.perf_counter() - t0) * 1000)
 
         t0 = time.perf_counter()
         stream_grounding_verdict: bool | None = None

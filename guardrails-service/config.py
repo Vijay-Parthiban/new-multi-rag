@@ -102,10 +102,13 @@ def _judge_client() -> Any:
     return _judge_http
 
 
-def _ask_judge(system: str, text: str, model: str) -> dict[str, Any]:
+def _ask_judge(
+    system: str, text: str, model: str, *, images: list[str] | None = None
+) -> dict[str, Any]:
     """Ask the judge model for a JSON verdict. Raises on a transport or parse failure.
 
-    Retry once on an empty/non-JSON answer before failing the rail.
+    Retry once on an empty/non-JSON answer before failing the rail. When images are
+    supplied they are page images of the sources and travel in the user content.
     """
     candidates = [resolve_judge_model(model)]
     for fallback in LLM_FALLBACK_MODELS:
@@ -113,9 +116,18 @@ def _ask_judge(system: str, text: str, model: str) -> dict[str, Any]:
         if resolved not in candidates:
             candidates.append(resolved)
 
+    user_content: Any = f"TEXT:\n{text}"
+    if images:
+        user_content = [{"type": "text", "text": f"TEXT:\n{text}"}]
+        for index, image in enumerate(images, start=1):
+            user_content.append({"type": "text", "text": f"\nATTACHED IMAGE {index}:"})
+            user_content.append({"type": "image_url", "image_url": {"url": image}})
+
     last_error = "Judge returned no JSON"
     for candidate in candidates:
         timeout = LLM_TIMEOUT_S if candidate == candidates[0] else LLM_FALLBACK_TIMEOUT_S
+        if images:
+            timeout = max(timeout, 60.0)
         for _attempt in range(2):
             try:
                 response = _judge_client().post(
@@ -128,7 +140,7 @@ def _ask_judge(system: str, text: str, model: str) -> dict[str, Any]:
                         "model": candidate,
                         "messages": [
                             {"role": "system", "content": system},
-                            {"role": "user", "content": f"TEXT:\n{text}"},
+                            {"role": "user", "content": user_content},
                         ],
                         "max_tokens": LLM_MAX_TOKENS,
                         "temperature": 0,

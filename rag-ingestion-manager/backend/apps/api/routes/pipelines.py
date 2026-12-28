@@ -20,7 +20,12 @@ from src.shared.config.settings import get_settings
 from src.shared.db.models import DEFAULT_MODALITY_MODE, IndexModality, JobStatus, KnowledgeProduct, Pipeline, PipelineRun, PipelineSource, RagStrategy, IndexedFile
 from src.shared.db.session import get_db
 from src.shared.queue.client import enqueue_pipeline_run, enqueue_sync_run
-from shared_contracts.pipelines import PipelineRuntimeRead
+from shared_contracts.pipelines import (
+    MAX_RERANK_COUNT,
+    MAX_RETRIEVAL_COUNT,
+    PipelineRuntimeRead,
+    retrieval_counts_error,
+)
 
 router = APIRouter(prefix="/api/pipelines", tags=["pipelines"])
 
@@ -132,9 +137,10 @@ class PipelineCreateRequest(BaseModel):
     guardrails_config_id: uuid.UUID | None = None
     # Retrieval settings. The retrieval manager reads these on every turn, so the
     # pipeline decides what the search returns and what survives reranking.
-    retrieve_limit: int = Field(default=20, ge=1, le=50)
+    # The models accept at most 256 documents per batch (probed against LiteLLM).
+    retrieve_limit: int = Field(default=20, ge=1, le=MAX_RETRIEVAL_COUNT)
     rerank_enabled: bool = True
-    rerank_top_k: int = Field(default=5, ge=1, le=50)
+    rerank_top_k: int = Field(default=5, ge=1, le=MAX_RERANK_COUNT)
     # Which reranker, or null for the retrieval manager's own model.
     rerank_model: str | None = Field(default=None, max_length=128)
     model_settings: ModelSettings | None = None
@@ -172,9 +178,9 @@ class PipelinePatchRequest(BaseModel):
     guardrails_config_id: uuid.UUID | None = None
     knowledge_product_id: uuid.UUID | None = None
     embedding_model: str | None = Field(default=None, max_length=128)
-    retrieve_limit: int | None = Field(default=None, ge=1, le=50)
+    retrieve_limit: int | None = Field(default=None, ge=1, le=MAX_RETRIEVAL_COUNT)
     rerank_enabled: bool | None = None
-    rerank_top_k: int | None = Field(default=None, ge=1, le=50)
+    rerank_top_k: int | None = Field(default=None, ge=1, le=MAX_RERANK_COUNT)
     # Sending null clears any model this pipeline pinned, so the deployment's applies.
     rerank_model: str | None = Field(default=None, max_length=128)
     model_settings: ModelSettings | None = None
@@ -278,6 +284,18 @@ def _run_to_dict(r: PipelineRun) -> dict:
     }
 
 
+def _validate_retrieval_counts(
+    retrieve_limit: int, rerank_enabled: bool, rerank_top_k: int
+) -> None:
+    error = retrieval_counts_error(retrieve_limit, rerank_enabled, rerank_top_k)
+    if error:
+        raise ValidationError(
+            "INVALID_RETRIEVAL_COUNTS",
+            error,
+            {"retrieve_limit": retrieve_limit, "rerank_top_k": rerank_top_k},
+        )
+
+
 def _validate_assistant_options(
     strategy: str, chat_model: str | None, product: KnowledgeProduct
 ) -> None:
@@ -313,6 +331,7 @@ def _validate_assistant_options(
 def _validate_create(
     body: PipelineCreateRequest, product: KnowledgeProduct | None = None
 ) -> None:
+    _validate_retrieval_counts(body.retrieve_limit, body.rerank_enabled, body.rerank_top_k)
     if is_assistant_strategy(body.rag_strategy):
         if product is None:
             raise ValidationError(
@@ -636,6 +655,16 @@ async def update_pipeline(
 
     # A different strategy or product can drop the stores the assistant reads,
     # so those two re-run the create-time checks.
+    next_retrieve_limit = (
+        body.retrieve_limit if body.retrieve_limit is not None else pipeline.retrieve_limit
+    )
+    next_rerank_enabled = (
+        body.rerank_enabled if body.rerank_enabled is not None else pipeline.rerank_enabled
+    )
+    next_rerank_top_k = (
+        body.rerank_top_k if body.rerank_top_k is not None else pipeline.rerank_top_k
+    )
+    _validate_retrieval_counts(next_retrieve_limit, next_rerank_enabled, next_rerank_top_k)
     next_strategy = body.rag_strategy or pipeline.rag_strategy.value
     if is_assistant_strategy(next_strategy) and (
         body.rag_strategy is not None or body.knowledge_product_id is not None

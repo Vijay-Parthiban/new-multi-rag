@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -45,16 +45,73 @@ class GuardrailsTrace(Base):
     config: Mapped["GuardrailsConfig | None"] = relationship(back_populates="traces")
 
 
+class GuardrailsDatasetProfile(Base):
+    """A named upload profile for guardrails datasets, independent of a Knowledge Product."""
+
+    __tablename__ = "guardrails_dataset_profiles"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    name: Mapped[str] = mapped_column(String, unique=True, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+    versions: Mapped[list["GuardrailsDatasetVersion"]] = relationship(
+        back_populates="profile", cascade="all, delete-orphan"
+    )
+
+
+class GuardrailsDatasetVersion(Base):
+    __tablename__ = "guardrails_dataset_versions"
+    __table_args__ = (
+        UniqueConstraint("profile_id", "version_no", name="uq_guardrails_version_no"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    profile_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("guardrails_dataset_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    version_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String, nullable=False, server_default="empty")
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    row_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    profile: Mapped["GuardrailsDatasetProfile"] = relationship(back_populates="versions")
+    dataset: Mapped["GuardrailsGoldenDataset | None"] = relationship(back_populates="version")
+
+
 class GuardrailsGoldenDataset(Base):
     __tablename__ = "guardrails_golden_datasets"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String, unique=True, nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    profile_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("guardrails_dataset_profiles.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("guardrails_dataset_versions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    storage_bucket: Mapped[str | None] = mapped_column(String, nullable=True)
+    storage_key: Mapped[str | None] = mapped_column(String, nullable=True)
+    original_filename: Mapped[str | None] = mapped_column(String, nullable=True)
+    source_format: Mapped[str | None] = mapped_column(String, nullable=True)
+    row_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     items: Mapped[list["GuardrailsGoldenDatasetItem"]] = relationship(back_populates="dataset", cascade="all, delete-orphan")
     runs: Mapped[list["GuardrailsEvalRun"]] = relationship(back_populates="dataset", cascade="all, delete-orphan")
+    version: Mapped["GuardrailsDatasetVersion | None"] = relationship(back_populates="dataset")
 
 
 class GuardrailsGoldenDatasetItem(Base):

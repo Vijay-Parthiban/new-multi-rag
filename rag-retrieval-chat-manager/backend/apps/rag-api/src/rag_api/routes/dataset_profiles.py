@@ -527,9 +527,7 @@ async def upload_dataset(
                     ground_truth_answer=item.ground_truth_answer,
                     expected_sources=item.expected_sources,
                     reference_contexts=item.reference_contexts,
-                    turns=(
-                        [turn.model_dump() for turn in item.turns] if item.turns else None
-                    ),
+                    turns=item.user_turns() or None,
                     metadata=item.metadata,
                 )
             db.commit()
@@ -550,6 +548,35 @@ async def upload_dataset(
         raise
 
 
+def _dataset_in_profile_scope(db, dataset_id: uuid.UUID, profile_id: uuid.UUID):
+    """The dataset plus its owning synthetic/manual profile and version, when scoped that way.
+
+    A dataset belongs either to a legacy Dataset Fabric profile (`dataset.profile_id`) or
+    to a synthetic/manual profile's version. The Dataset Validator opens the latter, so
+    the path may carry either id.
+    """
+    from rag_db.repositories.evaluation_repository import EvaluationRepository
+    from rag_db.repositories.synthetic_dataset_repository import SyntheticDatasetRepository
+
+    dataset = EvaluationRepository(db).get_dataset(dataset_id)
+    if not dataset:
+        raise HTTPException(status_code=404, detail="Dataset not found in this profile.")
+    if dataset.profile_id == profile_id:
+        return dataset, None, None
+    if dataset.version_id is None:
+        raise HTTPException(status_code=404, detail="Dataset not found in this profile.")
+    profiles = SyntheticDatasetRepository(db)
+    profile = profiles.get_profile(profile_id)
+    if profile is not None:
+        version = next(
+            (item for item in profiles.list_versions(profile.id) if item.id == dataset.version_id),
+            None,
+        )
+        if version is not None:
+            return dataset, profile, version
+    raise HTTPException(status_code=404, detail="Dataset not found in this profile.")
+
+
 @router.get("/{profile_id}/datasets/{dataset_id}", response_model=DatasetPreviewRead)
 def preview_dataset(
     request: Request, profile_id: uuid.UUID, dataset_id: uuid.UUID
@@ -559,11 +586,8 @@ def preview_dataset(
 
     settings = _settings(request)
     with _session_factory(settings)() as db:
-        repo = EvaluationRepository(db)
-        dataset = repo.get_dataset(dataset_id)
-        if not dataset or dataset.profile_id != profile_id:
-            raise HTTPException(status_code=404, detail="Dataset not found in this profile.")
-        items = repo.list_dataset_items(dataset_id)
+        dataset, _profile, _version = _dataset_in_profile_scope(db, dataset_id, profile_id)
+        items = EvaluationRepository(db).list_dataset_items(dataset_id)
         return DatasetPreviewRead(
             dataset_id=dataset.id,
             profile_id=profile_id,
@@ -596,9 +620,9 @@ async def update_dataset_item(
     sent = body.model_fields_set
     with _session_factory(settings)() as db:
         repo = EvaluationRepository(db)
-        dataset = repo.get_dataset(dataset_id)
-        if not dataset or dataset.profile_id != profile_id:
-            raise HTTPException(status_code=404, detail="Dataset not found in this profile.")
+        dataset, owner_profile, owner_version = _dataset_in_profile_scope(
+            db, dataset_id, profile_id
+        )
         item = repo.get_dataset_item(item_id)
         if not item or item.dataset_id != dataset_id:
             raise HTTPException(status_code=404, detail="Dataset row not found.")
@@ -712,11 +736,24 @@ async def update_dataset_item(
             payload.metadata.pop("reference_context", None)
         # The row keeps the user turns; the answers it aims at live in
         # `metadata.expected_turns`, which the payload filled from the assistant turns.
-        user_turns = [turn.model_dump() for turn in (payload.turns or []) if turn.role == "user"]
-        item.turns = user_turns or None
+        item.turns = payload.user_turns() or None
         item.metadata_ = payload.metadata
         db.flush()
-        await store_snapshot(settings, db, repo, dataset, profile_id=profile_id, kind=dataset.kind)
+        if owner_profile is not None and owner_version is not None:
+            await store_snapshot(
+                settings,
+                db,
+                repo,
+                dataset,
+                profile_id=owner_profile.id,
+                kind=dataset.kind,
+                kp_id=owner_profile.knowledge_product_id,
+                version_no=owner_version.version_no,
+            )
+        else:
+            await store_snapshot(
+                settings, db, repo, dataset, profile_id=profile_id, kind=dataset.kind
+            )
         return _item_preview(item)
 
 

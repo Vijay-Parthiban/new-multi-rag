@@ -7,28 +7,66 @@
   "tags": ["rag-platform", "genai"],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "30s",
   "time": {"from": "now-6h", "to": "now"},
   "templating": {"list": []},
   "panels": [
     {
+      "id": 9,
+      "type": "stat",
+      "title": "Total tokens (range)",
+      "gridPos": {"h": 5, "w": 6, "x": 0, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(gen_ai_client_token_usage_sum[$__range])) or vector(0)", "legendFormat": "tokens"}]
+    },
+    {
+      "id": 10,
+      "type": "stat",
+      "title": "LLM calls (range)",
+      "gridPos": {"h": 5, "w": 6, "x": 6, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(gen_ai_client_operation_duration_seconds_count[$__range])) or vector(0)", "legendFormat": "calls"}]
+    },
+    {
+      "id": 11,
+      "type": "stat",
+      "title": "Avg tokens / call",
+      "gridPos": {"h": 5, "w": 6, "x": 12, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(rate(gen_ai_client_token_usage_sum[$__rate_interval])) / sum(rate(gen_ai_client_operation_duration_seconds_count[$__rate_interval]))", "legendFormat": "tokens/call"}]
+    },
+    {
+      "id": 12,
+      "type": "stat",
+      "title": "LLM errors (range)",
+      "gridPos": {"h": 5, "w": 6, "x": 18, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}}, "overrides": []},
+      "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(rag_llm_errors_total[$__range])) or vector(0)", "legendFormat": "errors"}]
+    },
+    {
       "id": 1,
       "type": "timeseries",
       "title": "Tokens / second by model and direction",
-      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 5},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 15}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
-      "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (gen_ai_request_model, gen_ai_token_type) (rate(gen_ai_client_token_usage_sum[$__rate_interval]))", "legendFormat": "{{gen_ai_request_model}} / {{gen_ai_token_type}}"}
-      ]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (gen_ai_request_model, gen_ai_token_type) (rate(gen_ai_client_token_usage_sum[$__rate_interval]))", "legendFormat": "{{gen_ai_request_model}} / {{gen_ai_token_type}}"}]
     },
     {
       "id": 2,
       "type": "timeseries",
       "title": "Completion duration p50 / p95 by model",
-      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 5},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "s", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
@@ -41,68 +79,88 @@
       "id": 3,
       "type": "timeseries",
       "title": "Completions / second by model",
-      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 13},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "reqps", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi"}},
-      "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (gen_ai_request_model) (rate(gen_ai_client_operation_duration_seconds_count[$__rate_interval]))", "legendFormat": "{{gen_ai_request_model}}"}
-      ]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (gen_ai_request_model) (rate(gen_ai_client_operation_duration_seconds_count[$__rate_interval]))", "legendFormat": "{{gen_ai_request_model}}"}]
     },
     {
       "id": 4,
       "type": "timeseries",
       "title": "Failed operations by error type",
-      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 13},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "bars", "lineWidth": 1, "fillOpacity": 40}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
-      "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (error_type) (increase(gen_ai_client_operation_duration_seconds_count{error_type=~\".+\"}[$__rate_interval]))", "legendFormat": "{{error_type}}"}
-      ]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (error_type) (increase(gen_ai_client_operation_duration_seconds_count{error_type=~\".+\"}[$__rate_interval]))", "legendFormat": "{{error_type}}"}]
     },
     {
       "id": 5,
       "type": "stat",
       "title": "Average input tokens per completion",
-      "gridPos": {"h": 6, "w": 8, "x": 0, "y": 16},
+      "gridPos": {"h": 6, "w": 8, "x": 0, "y": 21},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
-      "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(rate(gen_ai_client_token_usage_sum{gen_ai_token_type=\"input\"}[$__rate_interval])) / sum(rate(gen_ai_client_token_usage_count{gen_ai_token_type=\"input\"}[$__rate_interval]))", "legendFormat": "avg input"}
-      ]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(rate(gen_ai_client_token_usage_sum{gen_ai_token_type=\"input\"}[$__rate_interval])) / sum(rate(gen_ai_client_token_usage_count{gen_ai_token_type=\"input\"}[$__rate_interval]))", "legendFormat": "avg input"}]
     },
     {
       "id": 6,
       "type": "stat",
       "title": "Average output tokens per completion",
-      "gridPos": {"h": 6, "w": 8, "x": 8, "y": 16},
+      "gridPos": {"h": 6, "w": 8, "x": 8, "y": 21},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "decimals": 0}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
-      "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(rate(gen_ai_client_token_usage_sum{gen_ai_token_type=\"output\"}[$__rate_interval])) / sum(rate(gen_ai_client_token_usage_count{gen_ai_token_type=\"output\"}[$__rate_interval]))", "legendFormat": "avg output"}
-      ]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(rate(gen_ai_client_token_usage_sum{gen_ai_token_type=\"output\"}[$__rate_interval])) / sum(rate(gen_ai_client_token_usage_count{gen_ai_token_type=\"output\"}[$__rate_interval]))", "legendFormat": "avg output"}]
     },
     {
       "id": 7,
       "type": "stat",
       "title": "Empty completions (last 1h)",
-      "gridPos": {"h": 6, "w": 8, "x": 16, "y": 16},
+      "gridPos": {"h": 6, "w": 8, "x": 16, "y": 21},
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
-      "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(rag_llm_errors_total{kind=\"empty_completion\"}[1h]))", "legendFormat": "empty"}
-      ]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(rag_llm_errors_total{kind=\"empty_completion\"}[1h])) or vector(0)", "legendFormat": "empty"}]
+    },
+    {
+      "id": 13,
+      "type": "piechart",
+      "title": "Tokens by model (range)",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 27},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "options": {"legend": {"displayMode": "table", "placement": "right", "values": ["value"]}, "pieType": "donut", "reduceOptions": {"calcs": ["lastNotNull"]}, "tooltip": {"mode": "single"}},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (gen_ai_request_model) (increase(gen_ai_client_token_usage_sum[$__range]))", "legendFormat": "{{gen_ai_request_model}}"}]
+    },
+    {
+      "id": 14,
+      "type": "piechart",
+      "title": "LLM calls by model (range)",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 27},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
+      "options": {"legend": {"displayMode": "table", "placement": "right", "values": ["value"]}, "pieType": "donut", "reduceOptions": {"calcs": ["lastNotNull"]}, "tooltip": {"mode": "single"}},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (gen_ai_request_model) (increase(gen_ai_client_operation_duration_seconds_count[$__range]))", "legendFormat": "{{gen_ai_request_model}}"}]
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "LLM errors by kind",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 27},
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "bars", "lineWidth": 1, "fillOpacity": 40}}, "overrides": []},
+      "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (kind) (increase(rag_llm_errors_total[$__rate_interval])) or vector(0)", "legendFormat": "{{kind}}"}]
     },
     {
       "id": 8,
       "type": "text",
       "title": "Conventions",
-      "gridPos": {"h": 4, "w": 24, "x": 0, "y": 22},
-      "options": {"mode": "markdown", "content": "Completion spans: `chat <model>` (CLIENT), with `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.*`, `gen_ai.conversation.id`.\n\nMetrics: `gen_ai.client.token.usage` (`gen_ai.token.type` = input/output) and `gen_ai.client.operation.duration` (seconds). Prompt and answer text are redacted on the Grafana trace copy; read it in Phoenix or Langfuse."}
+      "gridPos": {"h": 5, "w": 24, "x": 0, "y": 35},
+      "options": {"mode": "markdown", "content": "Completion spans: `chat <model>` (CLIENT), with `gen_ai.request.model`, `gen_ai.response.model`, `gen_ai.usage.*`, `gen_ai.conversation.id`.\n\nMetrics: `gen_ai.client.token.usage` (`gen_ai.token.type` = input/output) and `gen_ai.client.operation.duration` (seconds). Grafana receives the redacted trace copy; prompts and answers stay in Arize AX and Langfuse."}
     }
   ]
 }
