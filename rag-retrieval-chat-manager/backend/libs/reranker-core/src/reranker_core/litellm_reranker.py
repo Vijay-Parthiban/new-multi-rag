@@ -59,6 +59,28 @@ def build_rerank_request_body(
     return body
 
 
+def _image_source_label(chunk: RetrievedChunk, caption: str) -> str:
+    locator = str(getattr(chunk, "source_locator", None) or "").replace("\\", "/").strip()
+    name = locator.rsplit("/", 1)[-1] if locator else ""
+    parts: list[str] = []
+    if name:
+        parts.append(f"source: {name}")
+    meta = getattr(chunk, "metadata", None) or {}
+    for key in ("page_index", "page_number", "page", "page_num", "page_label"):
+        value = meta.get(key)
+        if value in (None, ""):
+            continue
+        try:
+            page = int(value)
+        except (TypeError, ValueError):
+            continue
+        if key == "page_index":
+            page += 1
+        parts.append(f"page: {page}")
+        break
+    return f"[{'; '.join(parts)}]\n{caption}" if parts else caption
+
+
 def build_rerank_documents(
     chunks: list[RetrievedChunk],
     *,
@@ -67,7 +89,7 @@ def build_rerank_documents(
     documents: list[str | dict[str, str]] = []
     for chunk in chunks:
         if is_image_chunk(chunk):
-            caption = passage_text_for_chunk(chunk)
+            caption = _image_source_label(chunk, passage_text_for_chunk(chunk))
             data_uri = image_data_uri(chunk) if vl else None
             if data_uri:
                 # Page images stay in MinIO until generation; sending full-page

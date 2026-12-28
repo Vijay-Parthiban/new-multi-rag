@@ -63,7 +63,7 @@ def test_nvidia_reranker_vl_documents_and_rankings(mock_openai_cls):
     assert payload["model"] == "nvidia-rerank"
     assert "top_n" not in payload
     assert payload["documents"][0] == {"text": "text chunk"}
-    assert payload["documents"][1]["text"] == "https://example.com"
+    assert payload["documents"][1]["text"] == "[source: example.com]\nhttps://example.com"
     assert payload["documents"][1]["image"] == "data:image/png;base64,abc"
     assert result[0].rerank_score == 0.9
 
@@ -92,14 +92,16 @@ def test_vl_reranker_sends_plain_caption_without_loaded_image(mock_openai_cls):
         chunk_type="image",
         title="report.pdf",
         retrieval_score=0.9,
-        metadata={"image_ref": {"bucket": "source", "key": "page.png"}},
+        metadata={"image_ref": {"bucket": "source", "key": "page.png"}, "page_index": 9},
     )
     LiteLLMReranker(settings, model_name="collab/Nemotron-3.5-Rerank-1B-BF16").rerank(
         "Mexico growth", [chunk], top_k=1
     )
 
     payload = mock_client.post.call_args.kwargs["body"]
-    assert payload["documents"] == ["Mexico wholesale volume growth chart"]
+    assert payload["documents"] == [
+        "[source: report.pdf; page: 10]\nMexico wholesale volume growth chart"
+    ]
 
 
 @patch("reranker_core.litellm_reranker.OpenAI")
@@ -174,7 +176,7 @@ def test_litellm_reranker_uses_caption_for_image_chunks(mock_openai_cls):
 
     payload = mock_client.post.call_args.kwargs["body"]
     assert payload["documents"][0] == "text chunk"
-    assert payload["documents"][1] == "Homepage screenshot"
+    assert payload["documents"][1] == "[source: page]\nHomepage screenshot"
     assert "base64" not in str(payload["documents"][1])
 
 
