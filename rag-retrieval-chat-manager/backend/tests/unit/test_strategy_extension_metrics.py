@@ -103,7 +103,43 @@ def test_structured_extension_metrics_score_sql_result_and_schema():
     assert skipped == {}
 
 
+def test_structured_sql_exact_match_normalizes_identifier_quotes():
+    result = _result(
+        structured_sql='SELECT revenue_usd FROM "kp_sales"."sales_orders" LIMIT 1;',
+    )
+    scores, _ = strategy_extension_metrics(
+        strategy="structured",
+        result=result,
+        metadata={"expected_sql": "select revenue_usd from kp_sales.sales_orders limit 1"},
+    )
+    assert scores["sql_valid"] == 1.0
+    assert scores["sql_exact_match"] == 1.0
+
+
 def test_structured_error_and_wrong_result_score_zero():
+    result = _result(
+        structured_sql="SELECT 1",
+        structured_rows=[],
+        structured_tables=["orders"],
+        structured_columns=["n"],
+        structured_error="SQL execution failed",
+    )
+    scores, _ = strategy_extension_metrics(
+        strategy="structured",
+        result=result,
+        metadata={
+            "expected_result": [{"n": 1}],
+            "expected_tables": ["orders"],
+            "expected_columns": ["n"],
+        },
+    )
+    assert scores["sql_valid"] == 0.0
+    assert scores["execution_accuracy"] == 0.0
+    assert scores["table_recall"] == 0.0
+    assert scores["column_recall"] == 0.0
+
+
+def test_structured_error_does_not_match_empty_expected_result():
     result = _result(
         structured_sql="SELECT 1",
         structured_rows=[],
@@ -112,9 +148,8 @@ def test_structured_error_and_wrong_result_score_zero():
     scores, _ = strategy_extension_metrics(
         strategy="structured",
         result=result,
-        metadata={"expected_result": [{"n": 1}]},
+        metadata={"expected_result": []},
     )
-    assert scores["sql_valid"] == 0.0
     assert scores["execution_accuracy"] == 0.0
 
 

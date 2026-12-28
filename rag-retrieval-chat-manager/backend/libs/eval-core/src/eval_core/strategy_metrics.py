@@ -44,7 +44,8 @@ def _norm(value: Any) -> str:
 
 
 def _norm_sql(value: Any) -> str:
-    return _norm(value).rstrip(";").strip()
+    text = re.sub(r'"([a-z_][a-z0-9_]*)"', r"\1", _norm(value))
+    return text.rstrip(";").strip()
 
 
 def _blank(value: Any) -> bool:
@@ -327,17 +328,24 @@ def strategy_extension_metrics(
             scores["sql_exact_match"] = (
                 1.0 if sql and _norm_sql(sql) == _norm_sql(ext.expected_sql) else 0.0
             )
+        sql_ok = bool(sql) and not error
         if ext.has_expected_result:
             actual_rows = getattr(result, "structured_rows", None) or []
-            scores["execution_accuracy"] = _match_expected_result(
-                ext.expected_result, actual_rows
+            scores["execution_accuracy"] = (
+                _match_expected_result(ext.expected_result, actual_rows)
+                if sql_ok
+                else 0.0
             )
         if ext.expected_tables:
-            actual_tables = {
-                _norm(table)
-                for table in (getattr(result, "structured_tables", None) or [])
-                if table
-            }
+            actual_tables = (
+                {
+                    _norm(table)
+                    for table in (getattr(result, "structured_tables", None) or [])
+                    if table
+                }
+                if sql_ok
+                else set()
+            )
             expected_tables = {_norm(table) for table in ext.expected_tables}
             scores["table_recall"] = (
                 len(expected_tables & actual_tables) / len(expected_tables)
@@ -345,11 +353,15 @@ def strategy_extension_metrics(
                 else 0.0
             )
         if ext.expected_columns:
-            actual_columns = {
-                _norm(column)
-                for column in (getattr(result, "structured_columns", None) or [])
-                if column
-            }
+            actual_columns = (
+                {
+                    _norm(column)
+                    for column in (getattr(result, "structured_columns", None) or [])
+                    if column
+                }
+                if sql_ok
+                else set()
+            )
             expected_columns = {_norm(column) for column in ext.expected_columns}
             scores["column_recall"] = (
                 len(expected_columns & actual_columns) / len(expected_columns)

@@ -221,7 +221,7 @@ arrive as strings):
 |---|---|---|
 | `expected_route` | `adaptive`, `self_rag`, `corrective` | `route_accuracy` against `adaptive_route` or `route` |
 | `expected_subqueries` | `adaptive` | `subquery_recall` against `adaptive_queries`; `adaptive_rounds` always reports rounds run |
-| `expected_sql` | `structured` | `sql_exact_match` (whitespace/case/semicolon normalised); `sql_valid` reports execution validity |
+| `expected_sql` | `structured` | `sql_exact_match` (whitespace/case/semicolon and identifier quoting normalised); `sql_valid` reports execution validity |
 | `expected_result` | `structured` | `execution_accuracy` (order-insensitive row comparison against `structured_rows`) |
 | `expected_tables`, `expected_columns` | `structured` | `table_recall`, `column_recall` against executed SQL metadata |
 | `expected_behavior` | all strategies | `behavior_match` plus `over_refusal_rate` / `under_refusal_rate` |
