@@ -65,6 +65,28 @@ def test_reasoning_vision_truncation_retries_with_larger_budget(mock_openai) -> 
 
 
 @patch("generation_core.vision_generator.OpenAI")
+def test_vision_prompt_requires_image_citation_labels(mock_openai) -> None:
+    client = MagicMock()
+    mock_openai.return_value = client
+    client.chat.completions.create.return_value = _response(
+        "The value is 73% [Image 1].",
+        finish_reason="stop",
+    )
+
+    generator = VisionGenerator(
+        base_url="http://localhost:4000",
+        api_key="sk-test",
+        model="vision-model",
+    )
+    answer = generator.generate("What is the value?", [_image_chunk()], max_tokens=1024)
+
+    assert answer == "The value is 73% [Image 1]."
+    prompt = client.chat.completions.create.call_args.kwargs["messages"][0]["content"][0]["text"]
+    assert "Cite the source image for every factual claim" in prompt
+    assert "[Image 1]" in prompt
+
+
+@patch("generation_core.vision_generator.OpenAI")
 def test_normal_vision_answer_does_not_retry(mock_openai) -> None:
     client = MagicMock()
     mock_openai.return_value = client

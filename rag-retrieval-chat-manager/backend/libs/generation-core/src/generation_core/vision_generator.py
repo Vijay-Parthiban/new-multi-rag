@@ -49,6 +49,8 @@ class VisionGenerator:
                 "text": (
                     "Answer the question using ONLY the screenshot context below. "
                     "Describe only what is visible or inferable from the images. "
+                    "Cite the source image for every factual claim using its exact "
+                    "label, for example [Image 1]. "
                     "If no images are provided or they do not contain information "
                     "relevant to the question, say clearly that you could not find "
                     "relevant sources to answer the question. Do not guess.\n\n"
