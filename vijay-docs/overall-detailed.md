@@ -204,11 +204,13 @@ Evaluation opens `/archived/:section` to inspect versions/datasets and permanent
 - `ragas_context_entity_recall_enabled` defaults to false (slow/expensive); the judge-free
   `nonllm_context_recall`/`nonllm_context_precision` pair scores `reference_contexts` without the
   judge. `eval_row_concurrency` defaults to 4.
-- Offline evaluation cannot score `image_vision` (`422 STRATEGY_NOT_EVALUABLE`), scores only the
-  final answer of multi-turn rows, and does not apply a pipeline's prompt template or guardrails
-  config. `structured` is evaluable and the page accepts it; synthetic rows do not emit
-  `question_type`/`category` metadata, so the per-category aggregate is empty unless
-  `additional_metadata` supplies it.
+- Offline evaluation accepts every assistant strategy including `image_vision` and `structured`;
+  `image_vision` skips text-context judges with `image_evidence_not_in_text_context` and scores
+  reference/custom plus visual-citation metrics. Optional strategy extension fields in row metadata
+  drive route, SQL/result, citation and refusal metrics; absent fields are skipped, not zeroed.
+  Offline evaluation scores only the final answer of multi-turn rows and does not apply a pipeline's
+  prompt template or guardrails config. Synthetic rows do not emit `question_type`/`category`
+  metadata, so the per-category aggregate is empty unless `additional_metadata` supplies it.
 - Uploaded dataset re-upload within a version and dataset/version deletion cascade evaluation runs;
   synthetic Regenerate is copy-on-write. Guardrails datasets have profile/version history but one
   JSON dataset per version; replacing it deletes the previous dataset and its runs. Prompts and guard

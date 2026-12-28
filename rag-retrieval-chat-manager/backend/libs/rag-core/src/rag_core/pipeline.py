@@ -325,8 +325,9 @@ class RAGPipeline:
         latency: dict[str, int],
         chunk_filter: ChunkFilter | None,
         rounds: int,
-    ) -> tuple[list, list, list]:
+    ) -> tuple[list, list, list, list[str]]:
         """Retrieve once, then add follow-up queries for Adaptive RAG's multi-step route."""
+        queries: list[str] = [query]
         t0 = time.perf_counter()
         retrieved = self.retrieve(
             query,
@@ -358,6 +359,7 @@ class RAGPipeline:
                 )
                 if not followup or followup == query:
                     break
+                queries.append(followup)
                 t0 = time.perf_counter()
                 extra = self.retrieve(
                     followup,
@@ -384,7 +386,7 @@ class RAGPipeline:
                 )
             retrieved = all_retrieved
 
-        return retrieved, reranked, reranked
+        return retrieved, reranked, reranked, queries
 
     def chat(
         self,
@@ -428,6 +430,11 @@ class RAGPipeline:
                     effective_query=effective_query,
                     strategy=cfg.strategy,
                     route="structured_error",
+                    structured_sql=structured.sql,
+                    structured_rows=structured.rows,
+                    structured_columns=structured.columns,
+                    structured_tables=structured.used_tables or structured.tables,
+                    structured_error=structured.error,
                 )
             chunks = structured.chunks
             t0 = time.perf_counter()
@@ -455,6 +462,11 @@ class RAGPipeline:
                 strategy=cfg.strategy,
                 pre_grade_chunks=chunks,
                 route="structured",
+                structured_sql=structured.sql,
+                structured_rows=structured.rows,
+                structured_columns=structured.columns,
+                structured_tables=structured.used_tables or structured.tables,
+                structured_error=structured.error,
             )
 
         adaptive_route: str | None = None
@@ -481,13 +493,18 @@ class RAGPipeline:
                     effective_query=effective_query,
                     strategy=cfg.strategy,
                     route=NO_RETRIEVAL,
+                    adaptive_route=NO_RETRIEVAL,
+                    adaptive_queries=[],
+                    adaptive_rounds=0,
                 )
 
+        adaptive_queries: list[str] = []
+        adaptive_rounds = 0
         adaptive_multi = (
             adaptive_route == MULTI_STEP and self._adaptive_rounds(cfg) > 1
         )
         if adaptive_multi:
-            retrieved, reranked, pre_grade = self._adaptive_collect(
+            retrieved, reranked, pre_grade, adaptive_queries = self._adaptive_collect(
                 query,
                 cfg,
                 source_type,
@@ -496,8 +513,12 @@ class RAGPipeline:
                 chunk_filter,
                 self._adaptive_rounds(cfg),
             )
+            adaptive_rounds = len(adaptive_queries)
             graded, grader_scored = reranked, None
         else:
+            if cfg.strategy == KpStrategy.ADAPTIVE:
+                adaptive_queries = [query]
+                adaptive_rounds = 1
             t0 = time.perf_counter()
             retrieved = self.retrieve(
                 query,
@@ -531,6 +552,9 @@ class RAGPipeline:
                 pre_grade_chunks=pre_grade,
                 route="abstained",
                 grader_scored=grader_scored,
+                adaptive_route=adaptive_route,
+                adaptive_queries=adaptive_queries,
+                adaptive_rounds=adaptive_rounds,
             )
         reranked = graded
         t0 = time.perf_counter()
@@ -572,6 +596,9 @@ class RAGPipeline:
             grader_scored=grader_scored,
             grounding_verdict=grounding_verdict,
             revised=revised,
+            adaptive_route=adaptive_route,
+            adaptive_queries=adaptive_queries,
+            adaptive_rounds=adaptive_rounds,
         )
 
     def stream_chat(
@@ -711,7 +738,7 @@ class RAGPipeline:
             adaptive_route == MULTI_STEP and self._adaptive_rounds(cfg) > 1
         )
         if adaptive_multi:
-            retrieved, reranked, pre_grade = self._adaptive_collect(
+            retrieved, reranked, pre_grade, _ = self._adaptive_collect(
                 query,
                 cfg,
                 source_type,

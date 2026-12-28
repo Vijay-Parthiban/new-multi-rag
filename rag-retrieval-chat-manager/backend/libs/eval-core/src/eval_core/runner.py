@@ -20,6 +20,10 @@ from eval_core.ragas_client import (
 from eval_core.rerank_metrics import compute_rerank_metrics
 from eval_core.retrieval_metrics import compute_retrieval_metrics
 from eval_core.source_match import ExpectedSource, parse_expected_sources
+from eval_core.strategy_metrics import (
+    extension_metric_names,
+    strategy_extension_metrics,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -345,6 +349,14 @@ class GoldenItemEvaluator:
             passage_text_for_chunk(c) if is_image_chunk(c) else c.content
             for c in result.reranked_chunks
         ]
+        strategy = getattr(result, "strategy", None)
+        if hasattr(strategy, "value"):
+            strategy = strategy.value
+        strategy = str(strategy or "").lower() or None
+        extension_names = extension_metric_names(strategy, item.metadata)
+        # Image-vision answers are grounded in page images; extracted-text context judges
+        # would read the wrong evidence, so skip those and use reference + visual checks.
+        scoring_contexts = [] if strategy == "image_vision" else contexts
 
         # Every metric that reads the reference or the gold passages. The reasons a metric
         # cannot run are stored beside the scores, so a missing key reads as "not
@@ -391,7 +403,7 @@ class GoldenItemEvaluator:
             self._settings,
             question=question_for_scoring,
             answer=result.answer,
-            contexts=contexts,
+            contexts=scoring_contexts,
             reference=reference,
             reference_contexts=reference_contexts,
             label=item.label,
@@ -406,9 +418,6 @@ class GoldenItemEvaluator:
         # was never attempted.
         if judge_failures:
             skipped = {**judge_failures, **skipped}
-        strategy = getattr(result, "strategy", None)
-        if hasattr(strategy, "value"):
-            strategy = strategy.value
         route = getattr(result, "route", "normal") or "normal"
         strategy_scores, strategy_skips = _strategy_metrics(
             strategy=strategy,
@@ -419,6 +428,24 @@ class GoldenItemEvaluator:
             grounding_verdict=getattr(result, "grounding_verdict", None),
             revised=bool(getattr(result, "revised", False)),
         )
+        extension_scores, extension_skips = strategy_extension_metrics(
+            strategy=strategy,
+            result=result,
+            metadata=item.metadata,
+            expected_sources=item.expected_sources,
+            answer=result.answer,
+        )
+        strategy_scores = {**strategy_scores, **extension_scores}
+        strategy_skips = {**strategy_skips, **extension_skips}
+        if strategy == "image_vision":
+            for key in (
+                *llm_context_metrics,
+                *NONLLM_CONTEXT_METRICS,
+                *context_generation_names,
+                "context_relevance",
+                "response_groundedness",
+            ):
+                skipped[key] = "image_evidence_not_in_text_context"
         skipped = {**skipped, **strategy_skips}
         retrieval_metrics.update(retrieval_scores)
         generation_metrics = {**generation_metrics, **triad}
@@ -446,6 +473,7 @@ class GoldenItemEvaluator:
             *TRIAD_METRICS,
             *conversation_metric_names,
             *STRATEGY_METRIC_NAMES,
+            *extension_names,
         ]
         for block, names in (
             (retrieval_metrics, retrieval_names + context_metric_names),

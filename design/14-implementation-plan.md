@@ -150,7 +150,7 @@ the canonical schema with `reference_contexts`; files land in `dataset-fabric`.
 | Profile/source filtering, paired row clamping and full metrics/row UI verified | `GoldenEvaluationsPage.tsx` (`effectiveRows` → `sample_size`), `EvalRunDetailPage.tsx` |
 
 **Acceptance:** a run reports retrieval, rerank, judge, judge-free context and latency blocks; undefined metrics are absent with reasons (including `no_reference_contexts`, `judge_timeout`, `judge_error`); the aggregate carries `stderr_*`/`ci95_*`, coverage and `judge_failures`/`judge_error_rate`; the coverage preview states per-family status before a run; a multi-turn row replays its turns; retired judge/rerank aliases are recorded when replaced.
-**Status:** Done; metric set as in `design/10-evaluation-spec.md`. Offline runs do not apply a pipeline prompt template or guardrails config (see known gaps). The Offline Evaluation page accepts `structured` (only `image_vision` refused), filters Core/strategy profiles by the selected pipeline's Knowledge Product and source tab, shows every strategy profile linked to that pipeline, and sends clamped `effectiveRows` as paired `sample_size`; single-turn and multi-turn runs are separate. Verified 2026-12-28 with BoB Vector 5+5 paired runs and full metrics/row views.
+**Status:** Done; metric set as in `design/10-evaluation-spec.md`. Offline runs do not apply a pipeline prompt template or guardrails config (see known gaps). The Offline Evaluation page accepts every assistant strategy including `structured` and `image_vision`, filters Core/strategy profiles by the selected pipeline's Knowledge Product and source tab, shows every strategy profile linked to that pipeline, and sends clamped `effectiveRows` as paired `sample_size`; single-turn and multi-turn runs are separate. `image_vision` skips text-context judges with `image_evidence_not_in_text_context`; optional strategy extension metrics score only when their metadata fields are present. Verified 2026-12-28 with BoB Vector 5+5 paired runs and full metrics/row views; image-vision/extension behavior covered by unit tests.
 
 ## M11 — Guard evaluation
 
@@ -185,7 +185,7 @@ Evaluation single/multi paired runs and Guardrails Dataset/Guard Evaluation flow
 ## Known gaps carried into the next iteration
 
 1. Multi-turn rows replay every user turn but score only the final answer; no conversation-level or per-turn metrics exist.
-2. `image_vision` cannot be scored offline (422 `STRATEGY_NOT_EVALUABLE` on the run route and page).
+2. `image_vision` skips text-context judges offline (`image_evidence_not_in_text_context`); reference/custom and visual-citation metrics score. Strategy extension metrics require optional metadata fields; gold SQL is not executed.
 3. Offline evaluation uses the pipeline's retrieval strategy, stores, models and session memory, but not its prompt template or guardrails config; those are measured only live or through Guard Evaluation. Run config also does not pin prompt/guard versions.
 4. GraphRAG is still not implemented. Adaptive routing and Structured RAG are implemented (ingestion migrations `020`/`021`, `structured_loader.py`, `adaptive.py`, `structured.py`); structured synthetic profiles currently use the `general` preset rather than a specialized generator.
 5. Uploaded dataset re-upload inside a version and dataset/version deletion cascade evaluation runs; synthetic Regenerate is copy-on-write. Prompt and guard configs have Git-backed libraries (migrations `018`/`020`); pipelines and ingestion profiles still have no version history.

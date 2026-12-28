@@ -9,6 +9,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from eval_core.strategy_metrics import EXTENSION_KEYS
+
 TURN_ROLES = frozenset({"user", "assistant"})
 
 
@@ -319,6 +321,14 @@ def _normalize_item(raw_item: dict[str, Any]) -> dict[str, Any]:
     extra_metadata = raw_item.get("additional_metadata") or raw_item.get("custom_column_key_values")
     if isinstance(extra_metadata, dict):
         metadata.update(extra_metadata)
+    # Optional strategy-extension fields. JSON/JSONL can carry lists and result tables
+    # directly; CSV carries them as strings and the evaluator parses them. They stay in
+    # metadata so the unified core row shape does not grow strategy-specific columns.
+    raw_keys = {str(key).strip().lower(): key for key in raw_item}
+    for extension_key in EXTENSION_KEYS:
+        source_key = raw_keys.get(extension_key)
+        if source_key is not None and raw_item[source_key] is not None:
+            metadata.setdefault(extension_key, raw_item[source_key])
     consumed_aliases = {alias for aliases in _COLUMN_ALIASES.values() for alias in aliases}
     for key, value in raw_item.items():
         lowered = str(key).strip().lower()

@@ -903,21 +903,6 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
     queue = request.app.state.queue
     session_factory = get_session_factory(settings)
 
-    # The page-image strategy answers from page images. Retrieval-to-generation scoring reads
-    # text passages, so it has nothing to measure for that strategy. The page freezes its run
-    # button for the same reason; this is the authority.
-    def reject_image_vision(strategy: str | None) -> None:
-        if strategy == KpStrategy.IMAGE_VISION:
-            raise HTTPException(
-                status_code=422,
-                detail={
-                    "code": "STRATEGY_NOT_EVALUABLE",
-                    "message": "Image Vision RAG is not supported by offline evaluation.",
-                },
-            )
-
-    reject_image_vision(body.config.rag_strategy)
-
     # The pipeline's own retrieval settings, resolved once here. Resolving before the
     # store means the saved config names the numbers that actually ran, which is what
     # the run detail, the stage attribution and the rerank verdict all read.
@@ -948,7 +933,6 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
         stores = pipeline["_stores"]
         product = pipeline.get("knowledge_product") or {}
         strategy = str(pipeline["rag_strategy"])
-        reject_image_vision(strategy)
 
         # Pipeline values are the defaults. Explicitly supplied request fields stay as
         # run-level overrides, which lets a caller normalise retrieval depth or the

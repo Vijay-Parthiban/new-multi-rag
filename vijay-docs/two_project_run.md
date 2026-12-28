@@ -261,8 +261,10 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
   is a profile marker, not a filter. Replacing a version's file replaces its dataset and runs.
 - Offline runs apply the pipeline's retrieval strategy, stores, models and session memory, but not
   its prompt template or guardrails config; guardrails are measured live and by Guard Evaluation.
-  `structured` is evaluable and the Offline Evaluation page accepts it; only `image_vision` is
-  refused.
+  `structured` and `image_vision` are evaluable and accepted by the Offline Evaluation page.
+  `image_vision` skips text-context judges with `image_evidence_not_in_text_context` and scores
+  reference/custom plus visual-citation metrics; optional strategy extension fields add route,
+  SQL/result, citation and refusal metrics without changing the unified core schema.
   Judge/rerank aliases are resolved against LiteLLM `/v1/model/info` at run creation and
   replacements are stored (`judge_model_replaced`, `rerank_model_replaced`); judge failures are
   recorded as `judge_timeout`/`judge_error` and counted (`judge_failures`, `judge_error_rate`);

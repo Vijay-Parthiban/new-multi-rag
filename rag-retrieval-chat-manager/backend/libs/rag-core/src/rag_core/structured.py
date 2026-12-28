@@ -32,7 +32,9 @@ class StructuredResult:
     chunks: list[RerankedChunk] = field(default_factory=list)
     sql: str | None = None
     rows: list[dict[str, Any]] = field(default_factory=list)
+    columns: list[str] = field(default_factory=list)
     tables: list[str] = field(default_factory=list)
+    used_tables: list[str] = field(default_factory=list)
     latency_ms: dict[str, int] = field(default_factory=dict)
     error: str | None = None
 
@@ -260,6 +262,8 @@ def answer_structured(
         chunks=[chunk],
         sql=sql,
         rows=rows,
+        columns=columns,
         tables=table_names,
+        used_tables=used[:8],
         latency_ms=latency,
     )

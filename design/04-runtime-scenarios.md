@@ -129,7 +129,7 @@ separate.
 ```
 GET /evaluate/datasets/{id}/coverage → preview_coverage(rows)   before a run
 POST /evaluate/runs → create_eval_run
-  │ validate strategy (image_vision is rejected); resolve defaults,
+  │ validate request/dataset; resolve defaults,
   │   pipeline embedding models + session memory; resolve paired Core/strategy datasets
   │ resolve judge/rerank via eval_core.model_catalog (LiteLLM /v1/model/info;
   │   fallback model + replaced alias recorded on the run)

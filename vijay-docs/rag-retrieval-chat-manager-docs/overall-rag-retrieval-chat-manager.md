@@ -320,7 +320,10 @@ cd ../frontend && node node_modules/vite/bin/vite.js --force --host 0.0.0.0 --po
 
 ## 10. Known gaps and limits
 
-- `image_vision` cannot be scored offline: the route refuses it with `422 STRATEGY_NOT_EVALUABLE`.
+- `image_vision` is evaluable offline: text-context judges are skipped with
+  `image_evidence_not_in_text_context`; reference/custom and visual-citation metrics still score.
+  Optional strategy extension fields in row metadata drive route, SQL/result, citation and
+  refusal metrics; absent expected fields are skipped, not zeroed.
 - A multi-turn run needs an enabled Redis destination on the pipeline's Knowledge Product; without
   one the run is stateless whatever the dataset kind, and the page refuses to start it.
 - The OpenAI-compatible route is single-turn; multi-turn memory needs the `session_id` extension.

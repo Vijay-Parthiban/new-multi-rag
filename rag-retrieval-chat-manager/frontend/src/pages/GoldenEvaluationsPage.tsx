@@ -46,9 +46,6 @@ import {
 
 const PAGE_SIZE = 10;
 
-// The strategies this page can score. Retrieval-to-generation metrics read text passages;
-// the page-image strategy answers from page images, so it has nothing for them to read. The
-// route refuses it as well, so this is the copy and the frozen button, not the only gate.
 const EVALUABLE_STRATEGIES: readonly string[] = [
   "vector",
   "lexical",
@@ -57,13 +54,8 @@ const EVALUABLE_STRATEGIES: readonly string[] = [
   "corrective",
   "adaptive",
   "structured",
+  "image_vision",
 ];
-
-// Named once, so the check and the message can never disagree about which strategy it is.
-const VISION_STRATEGY = "image_vision";
-
-const VISION_BLOCK_MESSAGE =
-  "Image Vision RAG cannot be evaluated offline. Retrieval-to-generation scoring reads text passages, and this pipeline answers from page images. Pick a vector, keyword, hybrid, self-reflective, corrective, adaptive or structured pipeline.";
 
 // The two radios the page offers. A kind the selected profile does not hold is frozen,
 // not hidden, so the page says which dataset is missing.
@@ -903,9 +895,7 @@ export default function GoldenEvaluationsPage() {
       selectedDatasetCount === 0 ||
       selectedCoreDatasetCount === 0);
   const blockMessage = strategyBlocked
-    ? strategy === VISION_STRATEGY
-      ? VISION_BLOCK_MESSAGE
-      : `This page cannot evaluate the '${strategy}' strategy. Pick a vector, keyword, hybrid, self-reflective, corrective, adaptive or structured pipeline.`
+    ? `This page cannot evaluate the '${strategy}' strategy.`
     : datasetBlocked
       ? MEMORY_BLOCK_MESSAGE
       : selectedPipeline && !selectedCoreProfile

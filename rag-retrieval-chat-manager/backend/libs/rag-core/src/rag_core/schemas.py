@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 from shared_contracts.pipelines import MAX_RERANK_COUNT, MAX_RETRIEVAL_COUNT
@@ -204,3 +204,13 @@ class ChatResult(BaseModel):
     # the check did not run or could not produce a verdict.
     grounding_verdict: bool | None = None
     revised: bool = False
+    # Adaptive routing diagnostics, exposed for offline strategy metrics.
+    adaptive_route: str | None = None
+    adaptive_queries: list[str] = Field(default_factory=list)
+    adaptive_rounds: int = 0
+    # Structured RAG read-only SQL diagnostics, exposed for offline strategy metrics.
+    structured_sql: str | None = None
+    structured_rows: list[Any] = Field(default_factory=list)
+    structured_columns: list[str] = Field(default_factory=list)
+    structured_tables: list[str] = Field(default_factory=list)
+    structured_error: str | None = None

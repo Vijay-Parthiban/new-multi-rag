@@ -89,12 +89,16 @@ separate rows/runs with their own dataset names; they are never merged. Changing
 dataset/profile/kind does not change the run list; changing pipeline does. Run rows carry
 `benchmark_scope: "core"` or `"strategy"`.
 
-Two gates freeze the run button, each with an `alert alert-warn` that states the reason:
+One gate freezes the run button with an `alert alert-warn`:
 
 | Gate | Condition | Copy summary |
 |---|---|---|
-| Strategy | `rag_strategy` is `image_vision` | Image Vision RAG cannot be evaluated offline; scoring reads text passages. `structured` is evaluable and scores its returned rows/citations through the same pipeline path; the page gate matches the route and does not freeze `structured` |
 | Memory | multi-turn dataset and the pipeline has no session memory | Enable a Redis destination on its Knowledge Product, or pick a single-turn dataset |
+
+Every assistant strategy is selectable and accepted by the run route, including `image_vision` and
+`structured`. `image_vision` scores reference/custom metrics and visual citation metrics against
+`expected_sources` pages; text-context judges are skipped with `image_evidence_not_in_text_context`
+rather than scoring page text as evidence.
 
 The run panel's **Retrieval** line reads the selected pipeline's chunk count, rerank switch,
 reranker model and top count; when reranking is off it reads "rerank off, all of them reach the
@@ -149,8 +153,8 @@ sensitivity) on top of standard.
    session memory and active prompt template as the run defaults. Explicit request fields are
    run-level overrides. `retrieval_mode` is derived from the strategy and stores (`lexical` →
    `sparse`, both stores for hybrid/patterns → `hybrid`, etc.).
-2. Refuses `image_vision` with `422 STRATEGY_NOT_EVALUABLE`, whether named in the request or found
-   on the resolved pipeline.
+2. Accepts every assistant strategy, including `image_vision`; resolves the pipeline's stores,
+   retrieval settings and pair as above.
 3. Resolves the session-memory handle from `pipeline_slug`: `_resolve_assistant` returns
    `pipeline["_session_memory"]`, and the `(prefix, ttl)` tuple is written into the stored config.
    The Redis namespace never reaches the browser.
@@ -290,7 +294,16 @@ Custom metrics, computed in-process with no judge and no `ragas_enabled`:
 |---|---|
  | `behavior_match` | 1.0 when the answer matches `metadata.expected_behavior` (`refuse_or_abstain` wants an abstention; every other value wants a real answer) |
  | `keypoint_coverage` | fraction of `metadata.keypoints_covered` values present in the answer; absent, not zero, when the row's keypoints are bare tags |
- | `abstention_rate` | 1.0 when the row took the reasoning pattern's `abstained` route, otherwise 0.0 |
+| `abstention_rate` | 1.0 when the row took the reasoning pattern's `abstained` route, otherwise 0.0 |
+| `route_accuracy` | 1.0 when `adaptive_route` / `route` matches `metadata.expected_route` (`adaptive`, `self_rag`, `corrective`) |
+| `adaptive_rounds` | retrieval rounds actually run (`adaptive`) |
+| `subquery_recall` | share of `metadata.expected_subqueries` matched by generated `adaptive_queries` |
+| `sql_valid` | 1.0 when the structured path returned SQL without an execution error |
+| `sql_exact_match` | normalised SQL equality against `metadata.expected_sql` |
+| `execution_accuracy` | order-insensitive result-set equality against `metadata.expected_result` |
+| `table_recall`, `column_recall` | share of `metadata.expected_tables` / `metadata.expected_columns` present in the structured result |
+| `visual_citation_recall`, `visual_citation_precision` | page-aware source citation scores for `image_vision` against `expected_sources` |
+| `over_refusal_rate`, `under_refusal_rate` | abstained when the row expects an answer / answered when it expects `refuse_or_abstain` (`metadata.expected_behavior`) |
  | `grader_keep_rate` | share of pre-grade passages kept by the relevance grader (`self_rag` / `corrective` only) |
  | `grader_reject_rate` | share of pre-grade passages rejected by the relevance grader |
  | `grounding_rate` | 1.0 when the self-reflective grounding verdict is GROUNDED, 0.0 when UNGROUNDED |
@@ -298,6 +311,13 @@ Custom metrics, computed in-process with no judge and no `ragas_enabled`:
 
 The per-row `route` string (`normal` / `abstained`) is stored beside these metrics and feeds the
 OTel trace; the aggregate keeps the numeric `abstention_rate`.
+
+Optional strategy extension fields live in row `metadata`; top-level JSON/JSONL keys with these
+names fold into `metadata` on import, and CSV columns arrive as strings. Absent expected fields are
+skipped, never zeroed, so a strategy-neutral Core dataset keeps scoring the unified core metrics.
+`ChatResult` carries the extra execution fields (`adaptive_route`, `adaptive_queries`,
+`adaptive_rounds`, `structured_sql`, `structured_rows`, `structured_columns`, `structured_tables`,
+`structured_error`) per row for these metrics and diagnostics.
 
 Stage timings are copied from the pipeline: `retrieve_ms` in retrieval, `rerank_ms` in reranking,
 `generate_ms`, `grade_ms`, `grounding_ms`, `revise_ms` and `total_ms` in generation. `total_ms`
@@ -325,6 +345,10 @@ absent from the means instead of averaging in as a zero:
  | `not_self_reflective` | grounding/revision metrics | a corrective strategy does not check or revise grounding |
  | `grader_fail_open` | grader keep/reject metrics | the relevance grader failed open and kept every passage |
  | `grounding_unavailable` | grounding/revision metrics | the self-reflective check did not produce a verdict |
+| `image_evidence_not_in_text_context` | passage-reading judge metrics on `image_vision` | visual answers have no text passages; reference, custom and visual citation metrics still run |
+| `route_unavailable` | `route_accuracy` | the pipeline did not expose an adaptive or route result |
+| `no_adaptive_queries` | `subquery_recall` | adaptive ran no subqueries |
+| `no_expected_pages` | `visual_citation_recall`, `visual_citation_precision` | expected sources carry no page number |
 
 A judge failure is recorded, not hidden: the metric is absent from the mean **and** its name
 carries `judge_timeout`/`judge_error`, so the run shows the measurement gap. The aggregate adds
@@ -437,8 +461,10 @@ version, commit and rendered `system_prompt` into the stored config.
 
 ## 7. Limits and notes
 
-- `image_vision` is refused by the route, not only by the page; retrieval-to-generation scoring reads
-  text passages.
+- `image_vision` rows skip text-context judges (`image_evidence_not_in_text_context`); reference
+  generation, custom checks and visual citation metrics still score. Strategy extension metrics only
+  run when their optional metadata fields are present; gold SQL is compared as text/result data and
+  is not executed against the product database.
 - A multi-turn dataset needs an enabled Redis destination on the pipeline's Knowledge Product. A slug
   that resolves to a product without one runs stateless, whatever the dataset kind.
 - Judge output budget is 35000 tokens (`JUDGE_MAX_TOKENS`). A failed judge call is recorded as

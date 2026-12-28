@@ -84,6 +84,9 @@ def test_adaptive_no_retrieval_answers_directly() -> None:
     assert retriever.queries == []
     assert generator.direct_calls == ["Hello"]
     assert result.reranked_chunks == []
+    assert result.adaptive_route == NO_RETRIEVAL
+    assert result.adaptive_queries == []
+    assert result.adaptive_rounds == 0
 
 
 def test_strategy_config_reaches_relevance_grader() -> None:
@@ -153,3 +156,6 @@ def test_adaptive_multi_step_runs_followup_retrieval_and_merges_chunks() -> None
     assert [chunk.id for chunk in result.reranked_chunks] == ["a", "b"]
     assert generator.generate_calls
     assert "retrieve_round_2" in result.latency_ms
+    assert result.adaptive_route == MULTI_STEP
+    assert result.adaptive_queries == ["Compare both passages", "second query"]
+    assert result.adaptive_rounds == 2

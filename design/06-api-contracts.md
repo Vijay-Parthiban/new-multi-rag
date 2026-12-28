@@ -213,7 +213,7 @@ Prefix `/evaluate` (`evaluate.py`). Caller: `GoldenEvaluationsPage.tsx`, `EvalRu
 | `GET` | `/evaluate/stats`, `/evaluate/pipeline-defaults` | 200 | Recent run aggregates; deployment retrieval defaults |
 | `POST` | `/evaluate/runs` | 200 | `{dataset_id, config}` → `{run_id,status:"queued"}` |
 
-`POST /evaluate/runs` rejects `rag_strategy=image_vision` with `422 STRATEGY_NOT_EVALUABLE`; `404` for an unknown dataset. Before storing the run it resolves the judge and reranker through LiteLLM `GET /v1/model/info` (fallback + replaced alias stored in `config`), resolves pipeline embedding models and session memory when `pipeline_slug` is given, and pins `ragas_enabled`. `config.paired_dataset_id` names a same-kind Core profile dataset sampled and scored with the strategy-profile dataset in one run; each item records `benchmark_scope` (`core`/`strategy`), and `config.dataset_scopes` maps the dataset ids to those labels. The page sends the clamped per-profile count as `sample_size`; the worker samples `min(dataset_count, sample_size)` from each dataset. `row_concurrency` is 1–16 and defaults to `settings.eval_row_concurrency` (4). A duplicate dataset import with `replace=false` is `409`.
+`POST /evaluate/runs` accepts every assistant strategy, including `image_vision` and `structured`; `404` for an unknown dataset. Before storing the run it resolves the judge and reranker through LiteLLM `GET /v1/model/info` (fallback + replaced alias stored in `config`), resolves pipeline embedding models and session memory when `pipeline_slug` is given, and pins `ragas_enabled`. `config.paired_dataset_id` names a same-kind Core profile dataset sampled and scored with the strategy-profile dataset in one run; each item records `benchmark_scope` (`core`/`strategy`), and `config.dataset_scopes` maps the dataset ids to those labels. The page sends the clamped per-profile count as `sample_size`; the worker samples `min(dataset_count, sample_size)` from each dataset. `row_concurrency` is 1–16 and defaults to `settings.eval_row_concurrency` (4). A duplicate dataset import with `replace=false` is `409`.
 
 ## 12. Retrieval — dataset fabric and validators
 | Group | Paths | Status | Key errors |
@@ -289,5 +289,5 @@ The OpenAI route translates these frames into `chat.completion.chunk` objects an
 - [ ] Emit ingestion errors as `{"error":{code,message,details}}` and coded retrieval errors as `{"detail":{code,message}}`.
 - [ ] Keep `/api/pipelines/by-slug/{slug}` returning `is_assistant`, stores and `knowledge_product` for the retrieval resolver.
 - [ ] Keep the SSE frame types and the OpenAI translation; a blocked turn is a 200 with `route: "blocked"`.
-- [ ] Keep `image_vision` refused by `/evaluate/runs` with `422 STRATEGY_NOT_EVALUABLE` and `mode=pipeline` refused without a slug.
+- [ ] Keep `image_vision` accepted by `/evaluate/runs` (text-context judges skipped with `image_evidence_not_in_text_context`) and `mode=pipeline` refused without a slug.
 - [ ] Do not add a single-trace GET under `/guardrails`; the list route is the only trace reader.

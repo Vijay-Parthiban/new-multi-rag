@@ -1,9 +1,16 @@
 # Offline Evaluation — implementation audit, industry parity, and synthesizer-schema fit
 
-**Date:** 2026-10-20 · **Scope:** `rag-retrieval-chat-manager` — the Offline Evaluation page, its route,
+**Date:** 2026-10-20 (updated 2026-12-28) · **Scope:** `rag-retrieval-chat-manager` — the Offline Evaluation page, its route,
 worker, evaluator, and dataset loader. **Question answered:** how the evaluation runs today; where it
 stands against current industry practice; and whether a dataset produced by RAGAS `TestsetGenerator`
 or the DeepEval `Synthesizer` would load and score correctly.
+
+> **2026-12-28 implementation update:** `image_vision` is now accepted by `/evaluate/runs` and the
+> page; text-context judges are skipped with `image_evidence_not_in_text_context`, while
+> reference/custom and visual-citation metrics score. Optional metadata extensions now cover
+> adaptive route/round/subquery, structured SQL/result/schema, refusal calibration and visual
+> citations without changing the unified core dataset schema. The original audit below predates
+> those changes.
 
 ---
 
@@ -33,7 +40,7 @@ or the DeepEval `Synthesizer` would load and score correctly.
 ```mermaid
 flowchart TD
   A["Page: dataset + pipeline"] -->|POST /evaluate/runs| B["create_eval_run<br/>evaluate.py:590"]
-  B -->|"rag_strategy == image_vision"| X["422 STRATEGY_NOT_EVALUABLE<br/>evaluate.py:605"]
+  B -->|"image_vision"| X["text-context judges skipped<br/>image_evidence_not_in_text_context"]
   B -->|"pipeline_slug"| C["_resolve_assistant<br/>resolves session memory"]
   B --> D["save config on evaluation_runs<br/>enqueue RQ job"]
   D --> E["run_evaluation<br/>tasks.py:140"]
@@ -50,8 +57,9 @@ flowchart TD
   M --> N["GET /evaluate/runs/{id}<br/>triad + diagnosis per row"]
 ```
 
-**Gates.** `image_vision` is refused server-side with `422 STRATEGY_NOT_EVALUABLE`
-(`evaluate.py:605`), and the page freezes the Run button for the same reason. When the request names a
+**Gates.** `image_vision` is accepted server-side and selectable in the page; its text-context
+judges record `image_evidence_not_in_text_context` instead of scoring empty text. The only Offline
+Evaluation run gate is a multi-turn dataset without enabled session memory. When the request names a
 `pipeline_slug`, the route resolves that pipeline's Knowledge Product and copies its Redis session
 memory prefix and TTL into the run config, so a multi-turn run drives the production memory namespace.
 
@@ -160,7 +168,7 @@ Industry references: RAGAS 0.4 metrics and `@experiment` reporting; DeepEval RAG
 | Confidence intervals | no | no (ARES-style research) | no | no |
 | Parallel item execution | **no** | yes (`RunConfig`) | yes | yes |
 | Multi-turn scoring of every turn | **no** (last turn only) | yes (whole conversation) | yes (whole conversation) | n/a |
-| Vision / multimodal | refused by design | multimodal metrics | multimodal metrics | no |
+| Vision / multimodal | accepted offline; visual citations + reference/custom metrics, text-context judges skipped | multimodal metrics | multimodal metrics | no |
 
 **Reading it.** On the generation half the project is current: the triad it uses *is* the TruLens
 triad, implemented with the RAGAS 0.4 `collections` API. The reranker instrumentation (`mrr_delta`,
