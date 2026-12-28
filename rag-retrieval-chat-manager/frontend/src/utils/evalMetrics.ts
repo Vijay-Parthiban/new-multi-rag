@@ -71,6 +71,9 @@ export function skipReasonLabel(reason: string | undefined): string {
     no_visual_citations: "answer cites no Image N reference",
     no_adaptive_queries: "no adaptive queries recorded",
     route_unavailable: "route not recorded",
+    incorrect_label: "label is incorrect; retrieval judge skipped",
+    unanswerable_category: "unanswerable/out-of-corpus row; retrieval judge skipped",
+    ragas_disabled: "RAGAS judge metrics disabled for this run",
   };
   return labels[reason] ?? reason.replace(/_/g, " ");
 }
@@ -480,6 +483,15 @@ const DEFS: MetricDef[] = [
     headline: true,
     kind: "quality",
     description: "Whether the pipeline followed the row's expected behavior.",
+  },
+  {
+    key: "keypoint_coverage",
+    label: "Keypoint coverage",
+    stage: "generation",
+    group: "Strategy & custom",
+    headline: false,
+    kind: "quality",
+    description: "Share of the row's expected keypoints present in the answer.",
   },
   {
     key: "abstention_rate",

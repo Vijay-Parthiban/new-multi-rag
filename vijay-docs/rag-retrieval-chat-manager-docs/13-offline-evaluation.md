@@ -350,6 +350,9 @@ absent from the means instead of averaging in as a zero:
 | `no_adaptive_queries` | `subquery_recall` | adaptive ran no subqueries |
 | `no_expected_pages` | `visual_citation_recall`, `visual_citation_precision` | expected sources carry no page number |
 | `no_visual_citations` | `visual_citation_precision` | the answer cites no `Image N` reference |
+| `incorrect_label` | LLM context precision/recall | the row is labelled `incorrect` |
+| `unanswerable_category` | LLM context precision/recall | the row category is `out_of_corpus` or `unanswerable` |
+| `ragas_disabled` | every RAGAS judge metric | the run has `ragas_enabled=false` outside the fast tier |
 
 A judge failure is recorded, not hidden: the metric is absent from the mean **and** its name
 carries `judge_timeout`/`judge_error`, so the run shows the measurement gap. The aggregate adds

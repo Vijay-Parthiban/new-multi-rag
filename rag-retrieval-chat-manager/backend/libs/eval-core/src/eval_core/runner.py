@@ -16,6 +16,7 @@ from eval_core.ragas_client import (
     DEEP_GENERATION_METRICS,
     TRIAD_METRICS,
     compute_row_metrics,
+    retrieval_judge_skip_reason,
 )
 from eval_core.rerank_metrics import compute_rerank_metrics
 from eval_core.retrieval_metrics import compute_retrieval_metrics
@@ -116,6 +117,7 @@ def _skip_reasons(
     generation: list[str],
     generation_context: list[str] | tuple[str, ...] = (),
     refusal: bool = False,
+    retrieval_skip_reason: str | None = None,
 ) -> dict[str, str]:
     """Why each metric this row cannot score is absent, by name.
 
@@ -140,28 +142,28 @@ def _skip_reasons(
     if not contexts:
         for key in [*context, *nonllm, *generation_context]:
             skipped[key] = "no_contexts"
+    if retrieval_skip_reason:
+        for key in context:
+            skipped.setdefault(key, retrieval_skip_reason)
     return skipped
 
 
 def _tier_skip_reasons(
     *,
     judge_enabled: bool,
+    ragas_enabled: bool = True,
     retrieval: list[str],
     generation: list[str],
     generation_context: list[str] | tuple[str, ...],
     triad: list[str],
     conversation: list[str],
 ) -> dict[str, str]:
-    """Judge-backed metrics skipped by the fast evaluation tier.
-
-    Deterministic retrieval/rerank metrics, non-LLM context metrics, custom checks and
-    strategy metrics still run in the fast tier; only LLM-judge families are marked as
-    intentionally excluded, with a reason the aggregate can report.
-    """
-    if judge_enabled:
+    """Judge-backed metrics skipped by the fast tier or disabled RAGAS."""
+    if judge_enabled and ragas_enabled:
         return {}
+    reason = "tier_fast" if not judge_enabled else "ragas_disabled"
     keys = [*retrieval, *generation, *generation_context, *triad, *conversation]
-    return {key: "tier_fast" for key in keys if key}
+    return {key: reason for key in keys if key}
 
 
 @dataclass
@@ -375,12 +377,16 @@ class GoldenItemEvaluator:
             generation=reference_generation_names,
             generation_context=context_generation_names,
             refusal=(item.metadata.get("expected_behavior") == "refuse_or_abstain"),
+            retrieval_skip_reason=retrieval_judge_skip_reason(
+                label=item.label, category=item.category
+            ),
         )
         # Tier exclusions are recorded, not silently erased. Static input skips win
         # because those metrics were never applicable to the row in the first place.
         skipped = {
             **_tier_skip_reasons(
                 judge_enabled=self._evaluation_tier != "fast",
+                ragas_enabled=bool(getattr(self._settings, "ragas_enabled", True)),
                 retrieval=list(llm_context_metrics),
                 generation=list(reference_generation_names),
                 generation_context=list(context_generation_names),

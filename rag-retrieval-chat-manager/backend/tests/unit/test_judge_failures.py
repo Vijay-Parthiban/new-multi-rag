@@ -71,7 +71,7 @@ def test_a_failed_judge_call_becomes_a_skip_reason_on_its_block(monkeypatch):
         metadata={},
     )
 
-    out = GoldenItemEvaluator(Settings(ragas_enabled=False))._score(result, item, [1, 5], None)
+    out = GoldenItemEvaluator(Settings(ragas_enabled=True))._score(result, item, [1, 5], None)
 
     assert out.retrieval_metrics["skipped"]["context_precision"] == "judge_timeout"
     assert out.generation_metrics["skipped"]["response_groundedness"] == "judge_error"
@@ -103,7 +103,7 @@ def test_a_skipped_context_metric_cannot_leak_a_numeric_score(monkeypatch):
         metadata={"expected_behavior": "refuse_or_abstain"},
     )
 
-    out = GoldenItemEvaluator(Settings(ragas_enabled=False))._score(
+    out = GoldenItemEvaluator(Settings(ragas_enabled=True))._score(
         result, item, [1, 5], None
     )
 
@@ -142,7 +142,7 @@ def test_score_uses_the_rewritten_effective_query_for_judges(monkeypatch):
         metadata={},
     )
 
-    GoldenItemEvaluator(Settings(ragas_enabled=False))._score(result, item, [1, 5], None)
+    GoldenItemEvaluator(Settings(ragas_enabled=True))._score(result, item, [1, 5], None)
 
     assert captured["question"] == "What is the candidate's education?"
 

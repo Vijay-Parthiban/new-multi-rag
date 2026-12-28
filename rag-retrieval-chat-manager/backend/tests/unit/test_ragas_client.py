@@ -11,6 +11,7 @@ from eval_core.ragas_client import (
     compute_generation_metrics,
     get_ragas_openai_client,
     reset_ragas_openai_client,
+    retrieval_judge_skip_reason,
 )
 
 
@@ -31,6 +32,13 @@ class _MetricResult:
 )
 def test_should_skip_precision_recall(label, category, expected) -> None:
     assert _should_skip_precision_recall(label=label, category=category) is expected
+
+
+def test_retrieval_judge_skip_reason_names_the_reason() -> None:
+    assert retrieval_judge_skip_reason(label="incorrect", category=None) == "incorrect_label"
+    assert retrieval_judge_skip_reason(label=None, category="unanswerable") == "unanswerable_category"
+    assert retrieval_judge_skip_reason(label=None, category="out_of_corpus") == "unanswerable_category"
+    assert retrieval_judge_skip_reason(label="correct", category="factual") is None
 
 
 @patch("eval_core.ragas_client.build_ragas_embeddings")

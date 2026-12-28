@@ -259,6 +259,9 @@ A metric with missing input is absent with a reason, never zero:
 | `no_adaptive_queries` | `subquery_recall` when adaptive ran no subqueries |
 | `no_expected_pages` | `visual_citation_recall`, `visual_citation_precision` when expected sources carry no page |
 | `no_visual_citations` | `visual_citation_precision` when the answer cites no `Image N` reference |
+| `incorrect_label` | LLM context precision/recall when the row is labelled `incorrect` |
+| `unanswerable_category` | LLM context precision/recall when the row category is `out_of_corpus` or `unanswerable` |
+| `ragas_disabled` | every RAGAS judge metric when the run has `ragas_enabled=false` outside the fast tier |
 
 Context precision and recall are also skipped for `label == "incorrect"` and for category
 `out_of_corpus` or `unanswerable`, where the whole retrieval judge block is empty. Reasons are

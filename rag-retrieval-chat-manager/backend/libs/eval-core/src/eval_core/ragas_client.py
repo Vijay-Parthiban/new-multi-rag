@@ -295,10 +295,18 @@ def _merge_failures(
         output[FAILURES_KEY] = failed
 
 
-def _should_skip_precision_recall(*, label: str | None, category: str | None) -> bool:
+def retrieval_judge_skip_reason(
+    *, label: str | None, category: str | None
+) -> str | None:
     if label == "incorrect":
-        return True
-    return category in SKIP_PRECISION_RECALL_CATEGORIES
+        return "incorrect_label"
+    if category in SKIP_PRECISION_RECALL_CATEGORIES:
+        return "unanswerable_category"
+    return None
+
+
+def _should_skip_precision_recall(*, label: str | None, category: str | None) -> bool:
+    return retrieval_judge_skip_reason(label=label, category=category) is not None
 
 
 def _normalize_contexts(contexts: list[str]) -> list[str]:

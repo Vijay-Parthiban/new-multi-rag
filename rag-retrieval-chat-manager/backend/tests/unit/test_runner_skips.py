@@ -20,6 +20,7 @@ def _reasons(
     contexts=(),
     refusal=False,
     generation_context=(),
+    retrieval_skip_reason=None,
 ):
     return _skip_reasons(
         expected=expected,
@@ -33,6 +34,7 @@ def _reasons(
         nonllm=list(NONLLM_CONTEXT_METRICS),
         generation=GENERATION,
         generation_context=list(generation_context),
+        retrieval_skip_reason=retrieval_skip_reason,
     )
 
 
@@ -82,6 +84,15 @@ def test_no_contexts_skips_context_dependent_generation_metrics():
     assert "answer_correctness" not in reasons
 
 
+def test_inapplicable_row_records_retrieval_judge_skip_reason():
+    reasons = _reasons(
+        reference_contexts=["p"],
+        contexts=["p"],
+        retrieval_skip_reason="unanswerable_category",
+    )
+    assert reasons == {key: "unanswerable_category" for key in LLM_CONTEXT_METRICS}
+
+
 def test_fast_tier_records_judge_metrics_as_tier_skipped():
     reasons = _tier_skip_reasons(
         judge_enabled=False,
@@ -98,6 +109,24 @@ def test_fast_tier_records_judge_metrics_as_tier_skipped():
     assert reasons["answer_relevancy"] == "tier_fast"
     assert reasons["conversation_completeness"] == "tier_fast"
     assert "nonllm_context_recall" not in reasons
+
+
+def test_disabled_ragas_records_ragas_disabled_skip_reason():
+    assert _tier_skip_reasons(
+        judge_enabled=True,
+        ragas_enabled=False,
+        retrieval=["context_precision"],
+        generation=["answer_correctness"],
+        generation_context=["faithfulness"],
+        triad=["answer_relevancy"],
+        conversation=["conversation_completeness"],
+    ) == {
+        "context_precision": "ragas_disabled",
+        "answer_correctness": "ragas_disabled",
+        "faithfulness": "ragas_disabled",
+        "answer_relevancy": "ragas_disabled",
+        "conversation_completeness": "ragas_disabled",
+    }
 
 
 def test_fast_tier_keeps_deterministic_metrics_available():
