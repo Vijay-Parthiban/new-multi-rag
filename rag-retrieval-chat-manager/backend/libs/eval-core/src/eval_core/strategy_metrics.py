@@ -36,6 +36,7 @@ EXTENSION_KEYS = (
 )
 
 _SQL_WS = re.compile(r"\s+")
+_VISUAL_CITATION = re.compile(r"\bimage\s*#?(\d+)\b", re.IGNORECASE)
 
 
 def _norm(value: Any) -> str:
@@ -210,10 +211,31 @@ def _visual_pages(result: Any, expected_sources: list[Any]) -> tuple[list[tuple[
     return expected, actual
 
 
+def _cited_visual_pages(result: Any, answer: str | None) -> list[tuple[str, int]]:
+    """Pages the answer cites by Image N; top-k evidence is not a citation."""
+    chunks = list(getattr(result, "reranked_chunks", None) or [])
+    cited: list[tuple[str, int]] = []
+    seen: set[tuple[str, int]] = set()
+    for match in _VISUAL_CITATION.finditer(answer or ""):
+        index = int(match.group(1)) - 1
+        if not 0 <= index < len(chunks):
+            continue
+        chunk = chunks[index]
+        page = _chunk_page(chunk)
+        locator = str(getattr(chunk, "source_locator", "") or "")
+        if page is None or not locator:
+            continue
+        key = (normalize_source(locator), page)
+        if key not in seen:
+            seen.add(key)
+            cited.append(key)
+    return cited
+
+
 def _visual_citations(
-    result: Any, expected_sources: list[Any]
+    result: Any, expected_sources: list[Any], answer: str | None = None
 ) -> tuple[dict[str, float], dict[str, str]]:
-    expected, actual = _visual_pages(result, expected_sources)
+    expected, evidence = _visual_pages(result, expected_sources)
     if not expected:
         return {}, {
             "visual_citation_recall": "no_expected_pages",
@@ -222,17 +244,21 @@ def _visual_citations(
     matched_expected = sum(
         1
         for name, page in expected
-        if any(page == actual_page and _same_source(name, actual_name) for actual_name, actual_page in actual)
+        if any(page == actual_page and _same_source(name, actual_name) for actual_name, actual_page in evidence)
     )
+    actual = _cited_visual_pages(result, answer)
     matched_actual = sum(
         1
         for actual_name, actual_page in actual
         if any(actual_page == page and _same_source(actual_name, name) for name, page in expected)
     )
-    return {
-        "visual_citation_recall": matched_expected / len(expected),
-        "visual_citation_precision": matched_actual / len(actual) if actual else 0.0,
-    }, {}
+    scores = {"visual_citation_recall": matched_expected / len(expected)}
+    skipped: dict[str, str] = {}
+    if actual:
+        scores["visual_citation_precision"] = matched_actual / len(actual)
+    else:
+        skipped["visual_citation_precision"] = "no_visual_citations"
+    return scores, skipped
 
 
 def _route_actual(strategy: str, result: Any) -> str | None:
@@ -331,14 +357,16 @@ def strategy_extension_metrics(
                 else 0.0
             )
 
+    answer_text = answer if answer is not None else (getattr(result, "answer", "") or "")
     if strategy == "image_vision":
-        visual_scores, visual_skips = _visual_citations(result, expected_sources or [])
+        visual_scores, visual_skips = _visual_citations(
+            result, expected_sources or [], answer_text
+        )
         scores.update(visual_scores)
         skipped.update(visual_skips)
 
     behavior = _norm((metadata or {}).get("expected_behavior"))
     if behavior:
-        answer_text = answer if answer is not None else (getattr(result, "answer", "") or "")
         did_abstain = (
             _norm(getattr(result, "route", None)) == "abstained"
             or answered_abstention(answer_text)

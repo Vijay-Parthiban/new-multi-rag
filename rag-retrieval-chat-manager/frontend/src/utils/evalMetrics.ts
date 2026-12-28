@@ -68,6 +68,7 @@ export function skipReasonLabel(reason: string | undefined): string {
     grounding_unavailable: "grounding unavailable",
     image_evidence_not_in_text_context: "page-image evidence; text-context judge skipped",
     no_expected_pages: "no expected page citations on row",
+    no_visual_citations: "answer cites no Image N reference",
     no_adaptive_queries: "no adaptive queries recorded",
     route_unavailable: "route not recorded",
   };
@@ -604,7 +605,7 @@ const DEFS: MetricDef[] = [
     group: "Strategy & custom",
     headline: false,
     kind: "strategy",
-    description: "Share of expected source pages cited by the vision answer.",
+    description: "Share of expected source pages present in the top visual evidence read by the model.",
   },
   {
     key: "visual_citation_precision",
@@ -613,7 +614,7 @@ const DEFS: MetricDef[] = [
     group: "Strategy & custom",
     headline: false,
     kind: "strategy",
-    description: "Share of cited source pages that match expected pages.",
+    description: "Share of Image N pages cited in the answer that match expected pages.",
   },
   {
     key: "over_refusal_rate",

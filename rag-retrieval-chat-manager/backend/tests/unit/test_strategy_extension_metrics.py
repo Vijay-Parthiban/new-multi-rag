@@ -131,7 +131,11 @@ def test_visual_citations_match_expected_pages():
         rerank_score=0.9,
         metadata={"page_index": 2},
     )
-    result = _result(reranked_chunks=[chunk], strategy="image_vision")
+    result = _result(
+        answer="See Image 1.",
+        reranked_chunks=[chunk],
+        strategy="image_vision",
+    )
     scores, skipped = strategy_extension_metrics(
         strategy="image_vision",
         result=result,
@@ -141,6 +145,76 @@ def test_visual_citations_match_expected_pages():
     assert scores["visual_citation_recall"] == 1.0
     assert scores["visual_citation_precision"] == 1.0
     assert skipped == {}
+
+
+def test_visual_citation_precision_ignores_uncited_top_k_evidence():
+    first = RerankedChunk(
+        id="p1",
+        content="expected page",
+        source_type="file_ingest",
+        source_id="s",
+        source_locator="report.pdf",
+        chunk_index=0,
+        chunk_type="image",
+        retrieval_score=0.9,
+        rerank_score=0.9,
+        metadata={"page_index": 0},
+    )
+    extra = RerankedChunk(
+        id="p2",
+        content="other page",
+        source_type="file_ingest",
+        source_id="s",
+        source_locator="report.pdf",
+        chunk_index=0,
+        chunk_type="image",
+        retrieval_score=0.8,
+        rerank_score=0.8,
+        metadata={"page_index": 5},
+    )
+    result = _result(
+        answer="Use Image 1.",
+        reranked_chunks=[first, extra],
+        strategy="image_vision",
+    )
+    scores, skipped = strategy_extension_metrics(
+        strategy="image_vision",
+        result=result,
+        metadata={},
+        expected_sources=[{"name": "report.pdf", "page": 1}],
+    )
+    assert scores["visual_citation_recall"] == 1.0
+    assert scores["visual_citation_precision"] == 1.0
+    assert skipped == {}
+
+
+def test_visual_citation_precision_skips_when_answer_cites_no_image():
+    chunk = RerankedChunk(
+        id="p1",
+        content="expected page",
+        source_type="file_ingest",
+        source_id="s",
+        source_locator="report.pdf",
+        chunk_index=0,
+        chunk_type="image",
+        retrieval_score=0.9,
+        rerank_score=0.9,
+        metadata={"page_index": 0},
+    )
+    result = _result(
+        answer="The answer is on the chart.",
+        reranked_chunks=[chunk],
+        strategy="image_vision",
+    )
+    scores, skipped = strategy_extension_metrics(
+        strategy="image_vision",
+        result=result,
+        metadata={},
+        expected_sources=[{"name": "report.pdf", "page": 1}],
+    )
+    assert scores["visual_citation_recall"] == 1.0
+    assert "visual_citation_precision" not in scores
+    assert skipped == {"visual_citation_precision": "no_visual_citations"}
 
 
 def test_visual_citations_skip_when_no_expected_pages():
@@ -196,7 +270,7 @@ def test_image_vision_uses_visual_metrics_and_skips_text_context_judges(monkeypa
         metadata={"page_index": 0},
     )
     result = _result(
-        answer="Revenue grew 12%.",
+        answer="See Image 1. Revenue grew 12%.",
         strategy="image_vision",
         reranked_chunks=[chunk],
         retrieved_chunks=[RetrievedChunk(**{**chunk.model_dump(), "retrieval_score": 0.9})],
@@ -214,6 +288,7 @@ def test_image_vision_uses_visual_metrics_and_skips_text_context_judges(monkeypa
     )
     assert captured["contexts"] == []
     assert out.generation_metrics["visual_citation_recall"] == 1.0
+    assert out.generation_metrics["visual_citation_precision"] == 1.0
     assert "faithfulness" not in out.generation_metrics
     assert (
         out.generation_metrics["skipped"]["faithfulness"]

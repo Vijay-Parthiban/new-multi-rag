@@ -211,7 +211,7 @@ waves: `compute_row_metrics` gathers retrieval, generation and triad together. T
 | Judge generation | `faithfulness`, `answer_relevancy`, `answer_correctness` (also `accuracy`), `semantic_similarity`, `factual_correctness`, `bleu`, `rouge`, `chrf` | contexts for `faithfulness`; question + answer for `answer_relevancy`; reference for correctness/similarity/factual/BLEU/ROUGE/chrF (these run without contexts) |
 | Triad | `context_relevance`, `response_groundedness`, `answer_relevancy` | question + answer for `answer_relevancy`; contexts for the other two; no reference |
 | Custom | `behavior_match`, `keypoint_coverage` | `metadata.expected_behavior`, `metadata.keypoints_covered` |
-| Strategy extension | `route_accuracy` (`adaptive`/`self_rag`/`corrective`); `adaptive_rounds`, `subquery_recall` (`adaptive`); `sql_valid`, `sql_exact_match`, `execution_accuracy`, `table_recall`, `column_recall` (`structured`); `visual_citation_recall`, `visual_citation_precision` (`image_vision`); `over_refusal_rate`, `under_refusal_rate` | optional metadata fields in the table below; absent expected fields are skipped, not zeroed |
+| Strategy extension | `route_accuracy` (`adaptive`/`self_rag`/`corrective`); `adaptive_rounds`, `subquery_recall` (`adaptive`); `sql_valid`, `sql_exact_match`, `execution_accuracy`, `table_recall`, `column_recall` (`structured`); `visual_citation_recall`, `visual_citation_precision` (`image_vision`; precision uses answer `Image N` citations, recall checks reranked visual evidence); `over_refusal_rate`, `under_refusal_rate` | optional metadata fields in the table below; absent expected fields are skipped, not zeroed |
 | Timing | `retrieve_ms`, `rerank_ms`, `generate_ms`, `total_ms` | pipeline stage timings |
 
 Strategy extension inputs (`metadata`; JSON/JSONL top-level keys fold into `metadata`, CSV cells
@@ -258,6 +258,7 @@ A metric with missing input is absent with a reason, never zero:
 | `route_unavailable` | `route_accuracy` when the pipeline result has no route |
 | `no_adaptive_queries` | `subquery_recall` when adaptive ran no subqueries |
 | `no_expected_pages` | `visual_citation_recall`, `visual_citation_precision` when expected sources carry no page |
+| `no_visual_citations` | `visual_citation_precision` when the answer cites no `Image N` reference |
 
 Context precision and recall are also skipped for `label == "incorrect"` and for category
 `out_of_corpus` or `unanswerable`, where the whole retrieval judge block is empty. Reasons are

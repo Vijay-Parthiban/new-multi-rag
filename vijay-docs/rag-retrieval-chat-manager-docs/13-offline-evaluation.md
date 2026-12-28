@@ -302,7 +302,7 @@ Custom metrics, computed in-process with no judge and no `ragas_enabled`:
 | `sql_exact_match` | normalised SQL equality against `metadata.expected_sql` |
 | `execution_accuracy` | order-insensitive result-set equality against `metadata.expected_result` |
 | `table_recall`, `column_recall` | share of `metadata.expected_tables` / `metadata.expected_columns` present in the structured result |
-| `visual_citation_recall`, `visual_citation_precision` | page-aware source citation scores for `image_vision` against `expected_sources` |
+| `visual_citation_recall`, `visual_citation_precision` | page-aware source scores for `image_vision`: recall checks expected pages in the reranked visual evidence; precision checks pages cited as `Image N` in the answer against `expected_sources` |
 | `over_refusal_rate`, `under_refusal_rate` | abstained when the row expects an answer / answered when it expects `refuse_or_abstain` (`metadata.expected_behavior`) |
  | `grader_keep_rate` | share of pre-grade passages kept by the relevance grader (`self_rag` / `corrective` only) |
  | `grader_reject_rate` | share of pre-grade passages rejected by the relevance grader |
@@ -349,6 +349,7 @@ absent from the means instead of averaging in as a zero:
 | `route_unavailable` | `route_accuracy` | the pipeline did not expose an adaptive or route result |
 | `no_adaptive_queries` | `subquery_recall` | adaptive ran no subqueries |
 | `no_expected_pages` | `visual_citation_recall`, `visual_citation_precision` | expected sources carry no page number |
+| `no_visual_citations` | `visual_citation_precision` | the answer cites no `Image N` reference |
 
 A judge failure is recorded, not hidden: the metric is absent from the mean **and** its name
 carries `judge_timeout`/`judge_error`, so the run shows the measurement gap. The aggregate adds
