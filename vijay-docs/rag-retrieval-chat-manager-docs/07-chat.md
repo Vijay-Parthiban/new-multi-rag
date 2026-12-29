@@ -10,8 +10,9 @@ and then polls per-message Ragas metrics.
 
 Two request paths exist. A pipeline with a slug is an assistant and streams from
 `/api/assistants/{slug}/chat/stream`; a pipeline with a null slug is a legacy ingestion pipeline and
-streams from `/chat/stream`. All requests go to `RAG_API_URL` (port `8001`) and carry `X-API-Key`
-when `VITE_RAG_API_KEY` (falling back to `VITE_API_KEY`) is set.
+streams from `/chat/stream`. All requests go to `RAG_API_URL` (port `8001`) and carry
+`Authorization: Bearer <Keycloak access token>` from `src/auth.ts`; `authFetch` refreshes the token
+before the streaming request.
 
 Session memory is a property of the assistant, not a toggle on this page: when the Knowledge
 Product has an enabled `cache_redisvl` destination, every assistant over it keeps a session.

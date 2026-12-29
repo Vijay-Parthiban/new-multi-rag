@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Link, NavigateFunction, useNavigate, useParams, useLocation } from "react-router-dom";
 import Breadcrumb from "../components/Breadcrumb";
 import StatusBadge from "../components/StatusBadge";
-import { API_URL, ApiError, FileRecord, getFile, listDirectoryFiles } from "../api";
+import { ApiError, FileRecord, getFile, getFileViewBlobUrl, listDirectoryFiles } from "../api";
 import { formatSize } from "../utils/format";
 
 interface FileViewerPageProps {
@@ -23,12 +23,8 @@ export default function FileViewerPage({ routeDir, routeFileId, routeNavigate }:
   const [currentName, setCurrentName] = useState("");
   const [error, setError] = useState<ApiError | null>(null);
   const [loading, setLoading] = useState(true);
+  const [viewUrl, setViewUrl] = useState("");
   const location = useLocation();
-
-  const viewUrl = useMemo(
-    () => (activeFileId ? `${API_URL}/api/files/${activeFileId}/view` : ""),
-    [activeFileId],
-  );
 
   const load = useCallback(async () => {
     if (!activeFileId) return;
@@ -66,6 +62,31 @@ export default function FileViewerPage({ routeDir, routeFileId, routeNavigate }:
   const duplicateCount = files.filter((f) => f.status === "duplicate").length;
   const current = files.find((f) => f.id === activeFileId);
   const canView = current?.status === "synced";
+
+  useEffect(() => {
+    if (!canView || !activeFileId) {
+      setViewUrl("");
+      return;
+    }
+    let cancelled = false;
+    let objectUrl = "";
+    void getFileViewBlobUrl(activeFileId)
+      .then((url) => {
+        if (cancelled) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        objectUrl = url;
+        setViewUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setViewUrl("");
+      });
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [activeFileId, canView]);
 
   if (loading) {
     return (

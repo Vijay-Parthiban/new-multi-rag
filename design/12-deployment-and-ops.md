@@ -183,7 +183,7 @@ Grafana dashboard/alert provisioning uses shell variables `GRAFANA_URL` and `GRA
 |---|---|---|
 | `VITE_API_URL` | both | retrieval `http://127.0.0.1:8007`; ingestion `""` (same origin) |
 | `VITE_RAG_API_URL`, `VITE_SCRAPER_URL` | both / ingestion | `http://127.0.0.1:8001` / `http://127.0.0.1:8000` |
-| `VITE_API_KEY`, `VITE_SCRAPER_API_KEY`, `VITE_RAG_API_KEY` | both | `""`; the last two fall back to `VITE_API_KEY` |
+| `VITE_KEYCLOAK_ENABLED`, `VITE_KEYCLOAK_URL`, `VITE_KEYCLOAK_REALM`, `VITE_KEYCLOAK_CLIENT_ID` | both | `true` / `http://localhost:8081` / `multi-rag` / `rag-web` |
 | `VITE_LANGFUSE_TRACES_URL`, `VITE_PHOENIX_URL` | both / retrieval | Langfuse project trace URL / legacy "Open Phoenix" button URL; its default `https://app.phoenix.arize.com` is retired, so point it at Arize AX (or the desired trace UI) when configuring the deployment |
 
 `VITE_API_URL` and `VITE_RAG_API_URL` are not interchangeable. Vite reads them at dev-server start, so set them in `environment:` or the shell, not at build time.

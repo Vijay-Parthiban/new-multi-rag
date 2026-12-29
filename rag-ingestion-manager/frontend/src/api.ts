@@ -1,16 +1,11 @@
+import { authFetch, getAuthorizedBlobUrl } from "./auth";
+
 export const API_URL = import.meta.env.VITE_API_URL ?? "";
 // Use 127.0.0.1, not localhost. On Windows "localhost" resolves to ::1 first and the
 // backend binds IPv4 only, so each call first waits about 2 seconds for a connection
 // that never answers. See vijay-docs/two_project_run.md section 8.
 export const SCRAPER_URL = import.meta.env.VITE_SCRAPER_URL ?? "http://127.0.0.1:8000";
 export const RAG_API_URL = import.meta.env.VITE_RAG_API_URL ?? "http://127.0.0.1:8001";
-export const API_KEY = import.meta.env.VITE_API_KEY ?? "";
-export const SCRAPER_API_KEY = import.meta.env.VITE_SCRAPER_API_KEY ?? API_KEY;
-export const RAG_API_KEY = import.meta.env.VITE_RAG_API_KEY ?? API_KEY;
-
-export function authHeaders(apiKey: string = API_KEY): HeadersInit {
-  return apiKey ? { "X-API-Key": apiKey } : {};
-}
 
 export interface ApiErrorBody {
   error: {
@@ -66,11 +61,7 @@ async function parseError(res: Response): Promise<never> {
 }
 
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = {
-    ...authHeaders(API_KEY),
-    ...(init?.headers ?? {}),
-  };
-  const res = await fetch(`${API_URL}${path}`, { ...init, headers });
+  const res = await authFetch(`${API_URL}${path}`, init);
   if (!res.ok) await parseError(res);
   if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
@@ -783,11 +774,7 @@ export async function listAllPipelineRuns(limit = 100): Promise<PipelineRunWithP
 // --- Scraper API ---
 
 async function scraperFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = {
-    ...authHeaders(SCRAPER_API_KEY),
-    ...(init?.headers ?? {}),
-  };
-  const res = await fetch(`${SCRAPER_URL}${path}`, { ...init, headers });
+  const res = await authFetch(`${SCRAPER_URL}${path}`, init);
   if (!res.ok) {
     throw new Error(`Scraper API error ${res.status}: ${res.statusText}`);
   }
@@ -845,20 +832,14 @@ export async function getScraperScrape(jobId: string): Promise<ScraperScrapeJob>
 // --- RAG API Endpoints ---
 
 async function ragFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const baseHeaders = { ...authHeaders(RAG_API_KEY) };
-  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
-  const headers: HeadersInit = isFormData
-    ? { ...baseHeaders, ...(init?.headers ?? {}) }
-    : { ...baseHeaders, ...(init?.headers ?? {}) };
-
+  const headers = new Headers(init?.headers ?? {});
   // For FormData uploads, never force Content-Type — browser sets multipart boundary.
-  if (isFormData && headers && typeof headers === "object" && !Array.isArray(headers)) {
-    const h = headers as Record<string, string>;
-    delete h["Content-Type"];
-    delete h["content-type"];
+  if (typeof FormData !== "undefined" && init?.body instanceof FormData) {
+    headers.delete("Content-Type");
+    headers.delete("content-type");
   }
 
-  const res = await fetch(`${RAG_API_URL}${path}`, { ...init, headers });
+  const res = await authFetch(`${RAG_API_URL}${path}`, { ...init, headers });
   if (!res.ok) {
     const text = await res.text();
     throw new Error(`RAG API error ${res.status}: ${text || res.statusText}`);
@@ -1056,9 +1037,9 @@ export interface ChatStreamEvent {
 }
 
 export async function* streamChat(payload: any): AsyncGenerator<ChatStreamEvent> {
-  const res = await fetch(`${RAG_API_URL}/chat/stream`, {
+  const res = await authFetch(`${RAG_API_URL}/chat/stream`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...authHeaders(RAG_API_KEY) },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
 
@@ -1615,22 +1596,18 @@ export async function deleteSourceFile(sourceId: string, key: string): Promise<{
     method: "DELETE",
   });
 }
-export function getSourceFileContentUrl(sourceId: string, key: string): string {
+export async function getSourceFileContentBlob(sourceId: string, key: string): Promise<Blob> {
   const params = new URLSearchParams({ key });
-  if (API_KEY) {
-    params.set("api_key", API_KEY);
-  }
-  return `${API_URL}/api/sources/${sourceId}/files/content?${params.toString()}`;
-}
-
-export async function getSourceFileContent(sourceId: string, key: string): Promise<string> {
-  const params = new URLSearchParams({ key });
-  const res = await fetch(`${API_URL}/api/sources/${sourceId}/files/content?${params.toString()}`, {
-    headers: authHeaders(API_KEY),
-  });
+  const res = await authFetch(
+    `${API_URL}/api/sources/${sourceId}/files/content?${params.toString()}`,
+  );
   if (!res.ok) {
     throw new Error(`Failed to fetch file content: ${res.statusText}`);
   }
-  return res.text();
+  return res.blob();
+}
+
+export async function getFileViewBlobUrl(fileId: string): Promise<string> {
+  return getAuthorizedBlobUrl(`${API_URL}/api/files/${fileId}/view`);
 }
 

@@ -258,6 +258,14 @@ The full stack was started through `scripts/dev.sh` and checked in Chromium:
   page-image evidence` and `TEXT-CONTEXT SKIPPED: 4` (not a run problem); fast-tier runs show the
   fast-tier explanation. Valero pipeline now auto-selects Manual profiles. Targeted backend tests
   `33 passed` (`test_attribution.py`, `test_run_diagnosis_summary.py`); `npx tsc -b` was clean.
+- Keycloak phase 1 browser/API smoke on 2026-12-29: `keycloak/realm-multi-rag.json` imported into
+  Keycloak `26.4.0` on `:8081`; `rag-admin` and `rag-viewer` signed in through `rag-web` PKCE
+  from both Vite apps (SSO, username and `Sign out` rendered), Fabric Viewer loaded an
+  authenticated CSV preview, Pipelines loaded 8 pipelines, and viewer chat returned `200` for
+  `bob-vector`. Unauthenticated requests got `401`; viewer got `403` on evaluation run and
+  upload (`rag-editor` required); editor got `403` on `DELETE` (`rag-admin` required); service
+  `X-API-Key` got `200` on internal archive; scraper viewer GET returned `200`. Backend tests:
+  `test_auth.py` `8 passed`, ingestion suite `89 passed`; `npx tsc -b` clean in both frontends.
 
 ## 13. Observability verification (2026-12-29)
 

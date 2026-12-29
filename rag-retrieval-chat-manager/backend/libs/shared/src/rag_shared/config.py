@@ -126,7 +126,26 @@ class Settings(BaseSettings):
 
     api_host: str = "0.0.0.0"
     api_port: int = 8001
+    # Shared service key for workers and inter-service calls; browsers use Keycloak.
     api_key: str = ""
+    keycloak_enabled: bool = True
+    keycloak_url: str = "http://localhost:8081"
+    keycloak_realm: str = "multi-rag"
+    keycloak_audience: str = "rag-api"
+    # Optional override for fetching JWKS from another container network address.
+    keycloak_jwks_url: str = ""
+    cors_allow_origins: str = (
+        "http://localhost:5173,http://localhost:5174,"
+        "http://127.0.0.1:5173,http://127.0.0.1:5174"
+    )
+
+    @property
+    def keycloak_issuer(self) -> str:
+        return f"{self.keycloak_url.rstrip('/')}/realms/{self.keycloak_realm}"
+
+    @property
+    def cors_allow_origins_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_allow_origins.split(",") if origin.strip()]
 
     # Prompt libraries are bare Git repositories, one per Knowledge Product. The root is
     # persistent local storage; the API is the only service that reads or writes it.

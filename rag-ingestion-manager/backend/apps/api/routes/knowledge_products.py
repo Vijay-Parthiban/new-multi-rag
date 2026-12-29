@@ -1103,9 +1103,8 @@ async def delete_knowledge_product(product_id: uuid.UUID, db: AsyncSession = Dep
     from src.ingestion_service.core.universal_fanout import purge_knowledge_product
 
     # Fail closed: never remove the product if its prompt/guard/dataset records could not be archived.
-    headers = (
-        {"X-API-Key": settings.retrieval_api_key} if settings.retrieval_api_key else {}
-    )
+    service_key = settings.retrieval_api_key or settings.api_key
+    headers = {"X-API-Key": service_key} if service_key else {}
     archive_url = (
         f"{settings.retrieval_service_url.rstrip('/')}"
         f"/api/internal/knowledge-products/{product_id}/archive"

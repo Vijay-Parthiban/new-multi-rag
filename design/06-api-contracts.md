@@ -7,12 +7,14 @@ Two FastAPI applications expose HTTP. The ingestion app (`rag-ingestion-manager/
 
 | Item | Ingestion (8007) | Retrieval (8001) |
 |---|---|---|
-| Auth dependency | `verify_api_key` (`src/shared/auth.py`) | `verify_api_key` (`libs/shared/src/rag_shared/auth.py`) |
-| Header | `X-API-Key`, or `?api_key=` | `X-API-Key`, or `?api_key=` |
-| No-op when | `API_KEY` empty | `API_KEY` empty |
-| Public paths | `/health`, `/docs`, `/openapi.json`, `/redoc` | same |
-| Failure | `401 {"detail": "Invalid or missing API key"}` | same |
-| CORS | `*` origins, no credentials | `*` origins, no credentials |
+| Auth dependency | `verify_request` (`src/shared/auth.py`) | `verify_request` (`libs/shared/src/rag_shared/auth.py`) |
+| Browser auth | `Authorization: Bearer <Keycloak access token>` (JWKS `iss`/`aud` validation) | same |
+| Service/internal auth | `X-API-Key` (or `?api_key=`) | same |
+| Roles | `rag-viewer` read/chat; `rag-editor` write/run; `rag-admin` delete/archive/permanent delete | same |
+| Disabled mode | `KEYCLOAK_ENABLED=false`; `API_KEY` empty is an open dev no-op | same |
+| Public paths | `/health`, `/docs`, `/openapi.json`, `/redoc`, `/otlp/v1/traces` | same |
+| Failure | `401 {"detail": "Invalid or missing authentication credentials"}`; `403 {"detail": "Role <role> required"}` | same |
+| CORS | explicit `CORS_ALLOW_ORIGINS` defaults to the two Vite origins; no credentials | same |
 
 The apps do not share an error envelope: ingestion returns `AppError` as `{"error":{"code","message","details"}}` (`apps/api/exceptions.py`), while retrieval returns `{"detail":...}` with a string or a coded object. A status code alone is not a contract; clients branch on the code strings above.
 
@@ -297,7 +299,7 @@ The OpenAI route translates these frames into `chat.completion.chunk` objects an
 - [ ] Mount ingestion routers at `/api/sources`, `/api/directories`, `/api/files`, `/api/uploads`, `/api/ingestion-profiles`, `/api/knowledge-products`, `/api/pipelines`; add `GET /health`.
 - [ ] Mount retrieval routers at `/health`, `/search`, `/scrapes/query`, `/retrieve`, `/rerank`, `/generate`, `/chat*`, `/api/assistants/*`, `/v1/assistants/*/chat/completions`, `/evaluate/*`, `/api/dataset-profiles`, `/api/dataset-validator`, `/api/uploaded-datasets`, `/api/synthetic-datasets`, `/api/prompt-libraries`, `/prompt-templates`, `/prompts`, `/api/guard-libraries`, `/api/guardrails-datasets`, `/guardrails/*`, `/guardrails-evaluate/*`, `/api/internal/knowledge-products/*/archive`, `/otlp/v1/traces`.
 - [ ] Serve `GET /evaluate/datasets/{id}/coverage` from `eval_core.coverage.preview_coverage`; return the row counts, predicted per-family status and warnings without blocking a run.
-- [ ] Apply `verify_api_key` app-wide in both services; keep `API_KEY` empty a no-op and the four public paths open.
+- [ ] Apply `verify_request` app-wide in both services and the scraper API: Keycloak bearer tokens with realm/audience role checks, `X-API-Key` for workers/internal calls, and `/otlp/v1/traces` plus the four probe/docs paths public. Keep `API_KEY` empty a no-op only when `KEYCLOAK_ENABLED=false`.
 - [ ] Emit ingestion errors as `{"error":{code,message,details}}` and coded retrieval errors as `{"detail":{code,message}}`.
 - [ ] Keep `/api/pipelines/by-slug/{slug}` returning `is_assistant`, stores and `knowledge_product` for the retrieval resolver.
 - [ ] Keep the SSE frame types and the OpenAI translation; a blocked turn is a 200 with `route: "blocked"`.

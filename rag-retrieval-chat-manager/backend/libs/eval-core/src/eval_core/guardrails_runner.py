@@ -280,7 +280,7 @@ def evaluate_guardrails_via_pipeline(
             masked_leaks=list(item.expected_masked),
         )
 
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    headers = {"X-API-Key": api_key} if api_key else {}
     url = f"{base_url.rstrip('/')}/api/assistants/{pipeline_slug}/chat"
     body = {"query": item.query or item.text, "guardrails_config_id": str(guardrails_config_id)}
 

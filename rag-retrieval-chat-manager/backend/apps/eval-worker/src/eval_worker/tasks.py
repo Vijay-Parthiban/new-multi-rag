@@ -921,7 +921,7 @@ def _score_guardrails_row(session_factory, run_uuid, ds_item, **options):
                 base_url=settings.pipeline_base_url,
                 pipeline_slug=options["pipeline_slug"],
                 guardrails_config_id=options["config_id"],
-                api_key=settings.rag_api_key or None,
+                api_key=settings.rag_api_key or settings.api_key or None,
                 settings=options["guard_settings"],
                 trace_lookup=lambda query, since=row_started: _guardrail_traces(
                     session_factory, query, since

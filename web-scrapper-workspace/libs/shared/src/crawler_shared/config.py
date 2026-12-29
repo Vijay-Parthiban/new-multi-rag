@@ -38,7 +38,26 @@ class Settings(BaseSettings):
     scrape_io_workers: int = 4
     scrape_embed_workers: int = 4
     scrape_max_retries: int = 3
+    # Shared service key for workers and inter-service calls; browsers use Keycloak.
     api_key: str = ""
+    keycloak_enabled: bool = True
+    keycloak_url: str = "http://localhost:8081"
+    keycloak_realm: str = "multi-rag"
+    keycloak_audience: str = "rag-api"
+    keycloak_jwks_url: str = ""
+    cors_allow_origins: str = (
+        "http://localhost:5173,http://localhost:5174,"
+        "http://127.0.0.1:5173,http://127.0.0.1:5174"
+    )
+
+    @property
+    def keycloak_issuer(self) -> str:
+        return f"{self.keycloak_url.rstrip('/')}/realms/{self.keycloak_realm}"
+
+    @property
+    def cors_allow_origins_list(self) -> list[str]:
+        return [origin.strip() for origin in self.cors_allow_origins.split(",") if origin.strip()]
+
     # When true, seed URLs may target private/loopback hosts (local/dev only).
     allow_private_crawl_urls: bool = False
 

@@ -43,6 +43,7 @@ services:
       - .env
     environment:
       OTEL_SERVICE_NAME: rag-api
+      KEYCLOAK_JWKS_URL: http://host.docker.internal:8081/realms/multi-rag/protocol/openid-connect/certs
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -88,6 +89,10 @@ services:
     environment:
       - VITE_API_URL=http://localhost:8007
       - VITE_RAG_API_URL=http://localhost:8001
+      - VITE_KEYCLOAK_ENABLED=true
+      - VITE_KEYCLOAK_URL=http://localhost:8081
+      - VITE_KEYCLOAK_REALM=multi-rag
+      - VITE_KEYCLOAK_CLIENT_ID=rag-web
       - VITE_LANGFUSE_TRACES_URL=${VITE_LANGFUSE_TRACES_URL:-https://jp.cloud.langfuse.com}
       - VITE_PHOENIX_URL=${VITE_PHOENIX_URL:-https://app.phoenix.arize.com}
     depends_on:

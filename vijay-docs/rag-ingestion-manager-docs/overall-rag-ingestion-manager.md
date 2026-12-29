@@ -35,7 +35,12 @@ The backend is a FastAPI app (`backend/apps/api/main.py`) on container port 8000
 
 Frontend API base: `VITE_API_URL`, default `""` through the Vite proxy (`api.ts` also defaults to relative `/api`). With compose, `VITE_API_URL=http://localhost:8007`.
 
-Authentication is an app-wide `verify_api_key`: `X-API-Key` header or `api_key` query parameter. When `API_KEY` is empty, auth is a no-op. `/health`, `/docs`, `/openapi.json` and `/redoc` are public.
+Authentication is an app-wide `verify_request` (`src/shared/auth.py`): browser calls use
+`Authorization: Bearer <Keycloak access token>` validated against the realm JWKS with `iss`,
+`aud`, and role checks (`rag-viewer` read/chat, `rag-editor` write/run, `rag-admin` delete/archive).
+Workers and internal calls keep `X-API-Key` or `?api_key=`. `/health`, `/docs`, `/openapi.json`,
+`/redoc` and `/otlp/v1/traces` are public. Set `KEYCLOAK_ENABLED=false` to use only the legacy
+`API_KEY` mode.
 
 ## 3. Ingestion Flow
 

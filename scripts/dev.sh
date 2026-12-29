@@ -44,14 +44,14 @@ SCRAPER="$ROOT/web-scrapper-workspace"
 # and `guardrails-service` are deliberately absent: those are host processes this script
 # runs.
 DEP_SERVICES=(
-  postgres redis qdrant minio opensearch otel-collector
+  postgres redis qdrant minio opensearch otel-collector keycloak
 )
 
 # The retrieval project reaches three things inside the ingestion stack (Postgres, Redis,
 # Qdrant) and four through host.docker.internal (LiteLLM, OpenSearch, the ingestion API,
 # guardrails). On the host all seven are a published port on localhost, so the dependency
 # list below is what has to be listening before a host run can work.
-HOST_PORTS=(5432 6379 6333 9200 9000 4000 18000 8007)
+HOST_PORTS=(5432 6379 6333 9200 9000 4000 18000 8007 8081)
 
 usage() {
   sed -n '2,/^$/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'

@@ -5,8 +5,7 @@ import {
   ApiError,
   SourceFileEntry,
   SourceRecord,
-  getSourceFileContent,
-  getSourceFileContentUrl,
+  getSourceFileContentBlob,
   listSourceFiles,
   listSources,
 } from "../api";
@@ -98,8 +97,22 @@ export default function BrowsePage() {
   const [sort, setSort] = useState<{ key: SortKey; dir: SortDir }>({ key: "key", dir: "asc" });
   const [selectedFile, setSelectedFile] = useState<SourceFileEntry | null>(null);
   const [fileContent, setFileContent] = useState<string | null>(null);
+  const [fileObjectUrl, setFileObjectUrl] = useState<string | null>(null);
   const [loadingContent, setLoadingContent] = useState(false);
   const [viewMode, setViewMode] = useState<"preview" | "raw" | "meta">("preview");
+
+  useEffect(() => {
+    if (!selectedFile && fileObjectUrl) {
+      URL.revokeObjectURL(fileObjectUrl);
+      setFileObjectUrl(null);
+    }
+  }, [selectedFile, fileObjectUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (fileObjectUrl) URL.revokeObjectURL(fileObjectUrl);
+    };
+  }, [fileObjectUrl]);
 
   const viewerRef = useRef<HTMLDivElement | null>(null);
   const viewerOpen = selectedFile !== null;
@@ -167,8 +180,9 @@ export default function BrowsePage() {
     setLoadingContent(true);
 
     try {
-      const content = await getSourceFileContent(selectedSourceId, file.key);
-      setFileContent(content);
+      const blob = await getSourceFileContentBlob(selectedSourceId, file.key);
+      setFileObjectUrl(URL.createObjectURL(blob));
+      setFileContent(await blob.text());
     } catch (err) {
       setFileContent(`[Error loading file content: ${String(err)}]`);
     } finally {
@@ -629,7 +643,7 @@ export default function BrowsePage() {
                         </td>
                         <td>
                           <a
-                            href={getSourceFileContentUrl(selectedSourceId, selectedFile.key)}
+                            href={fileObjectUrl ?? undefined}
                             target="_blank"
                             rel="noreferrer"
                             className="link-like"
@@ -666,7 +680,7 @@ export default function BrowsePage() {
                       return (
                         <div style={{ textAlign: "center" }}>
                           <img
-                            src={getSourceFileContentUrl(selectedSourceId, selectedFile.key)}
+                            src={fileObjectUrl ?? undefined}
                             alt={splitKey(selectedFile.key).name}
                             style={{ maxWidth: "100%", maxHeight: "60vh", borderRadius: "8px" }}
                           />
@@ -703,7 +717,7 @@ export default function BrowsePage() {
                     if (ext === "pdf") {
                       return (
                         <iframe
-                          src={getSourceFileContentUrl(selectedSourceId, selectedFile.key)}
+                          src={fileObjectUrl ?? undefined}
                           title={splitKey(selectedFile.key).name}
                           style={{ width: "100%", height: "60vh", border: "none" }}
                         />
@@ -730,7 +744,7 @@ export default function BrowsePage() {
               }}
             >
               <a
-                href={getSourceFileContentUrl(selectedSourceId, selectedFile.key)}
+                href={fileObjectUrl ?? undefined}
                 download={splitKey(selectedFile.key).name}
                 className="btn btn-sm btn-secondary"
                 style={{ gap: "0.4rem" }}

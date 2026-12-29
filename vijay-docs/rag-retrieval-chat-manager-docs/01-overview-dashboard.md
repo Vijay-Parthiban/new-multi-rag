@@ -71,8 +71,9 @@ covers the Ragas metrics plus the DeepEval synthesizer used by the Synthetic Dat
 
 `apiFetch` targets `API_URL = VITE_API_URL ?? "http://127.0.0.1:8007"`; `ragFetch` targets
 `RAG_API_URL = VITE_RAG_API_URL ?? "http://127.0.0.1:8001"` (`frontend/src/api.ts`). Both send
-`X-API-Key` when `VITE_API_KEY` / `VITE_RAG_API_KEY` is set. The RAG API applies the key dependency
-app-wide; the ingestion API applies its own.
+`Authorization: Bearer <Keycloak access token>` from `src/auth.ts` (`keycloak-js` OIDC + PKCE).
+The RAG and ingestion APIs validate the bearer token through the shared `verify_request` dependency
+and enforce `rag-viewer` / `rag-editor` / `rag-admin` roles; internal calls keep `X-API-Key`.
 
 The RAG API also mounts a same-prefix `/api/knowledge-products` proxy (`routes/knowledge.py`), but
 this page does not use it. The count comes straight from `8007`.
@@ -99,7 +100,7 @@ Quality scoring is asynchronous: `routes/chat.py` inserts a `pending` metrics ro
 | `pipelines` (ingestion) | yes | no |
 | Knowledge Products (ingestion) | yes | no |
 | `chat_message_metrics`, `chat_messages`, `chat_pipeline_traces` | yes | no |
-| `VITE_API_URL`, `VITE_RAG_API_URL`, `VITE_API_KEY`, `VITE_RAG_API_KEY` | build time | — |
+| `VITE_API_URL`, `VITE_RAG_API_URL`, `VITE_KEYCLOAK_*` | build time | — |
 
 ## 6. Limits and notes
 

@@ -6,7 +6,7 @@ from functools import lru_cache
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from rag_core import RAGPipeline
-from rag_shared.auth import verify_api_key
+from rag_shared.auth import verify_request
 from rag_shared.config import Settings, get_settings
 from rag_shared.logging_config import setup_logging
 from redis import Redis
@@ -77,11 +77,11 @@ def create_app() -> FastAPI:
         title="RAG Platform API", 
         version="0.1.0", 
         lifespan=lifespan,
-        dependencies=[Depends(verify_api_key)]
+        dependencies=[Depends(verify_request)]
     )
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
+        allow_origins=_cached_settings().cors_allow_origins_list,
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],

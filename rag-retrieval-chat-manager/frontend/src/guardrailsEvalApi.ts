@@ -3,20 +3,17 @@
  * Kept separate from api.ts / RAG evaluate helpers for review.
  */
 
-import { GuardResult, RAG_API_KEY, RAG_API_URL } from "./api";
+import { GuardResult, RAG_API_URL } from "./api";
+import { authFetch } from "./auth";
 
 async function grEvalFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const baseHeaders: HeadersInit = RAG_API_KEY ? { "X-API-Key": RAG_API_KEY } : {};
-  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
-  const headers: HeadersInit = { ...baseHeaders, ...(init?.headers ?? {}) };
-
-  if (isFormData && headers && typeof headers === "object" && !Array.isArray(headers)) {
-    const h = headers as Record<string, string>;
-    delete h["Content-Type"];
-    delete h["content-type"];
+  const headers = new Headers(init?.headers ?? {});
+  if (typeof FormData !== "undefined" && init?.body instanceof FormData) {
+    headers.delete("Content-Type");
+    headers.delete("content-type");
   }
 
-  const res = await fetch(`${RAG_API_URL}${path}`, { ...init, headers });
+  const res = await authFetch(`${RAG_API_URL}${path}`, { ...init, headers });
   if (!res.ok) {
     const text = await res.text();
     throw new Error(`RAG API error ${res.status}: ${text || res.statusText}`);

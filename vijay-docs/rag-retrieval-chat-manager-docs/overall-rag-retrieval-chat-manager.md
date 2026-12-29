@@ -102,7 +102,7 @@ per route.
 ```
 Browser ── POST /api/assistants/{slug}/chat/stream ──▶ rag-api :8001
                                                          │
-  1. verify_api_key (no-op when API_KEY is empty)        │
+  1. verify_request (Keycloak bearer + role policy, or service X-API-Key) │
   2. resolve slug ── GET {ingestion}/api/pipelines/by-slug/{slug} through pooled, validated `IngestionClient` (5 s metadata cache)
   3. resolve stores from the Knowledge Product destinations
   4. input guardrails  ── POST {guardrails}/validate (phase=input)
@@ -331,7 +331,12 @@ tokens until output validation passes.
 | `POST` | `/v1/assistants/{slug}/chat/completions` |
 | `GET`/`POST`/`PATCH`/`DELETE` | `/api/knowledge-products[...]` (proxy, unused by the frontend) |
 
-All routes carry the app-level `verify_api_key` dependency, which is a no-op when `API_KEY` is empty.
+All routes carry the app-level `verify_request` dependency. Browser requests send
+`Authorization: Bearer <Keycloak access token>`; workers/internal calls send `X-API-Key` (or
+`?api_key=`). Public paths are `/health`, `/docs`, `/openapi.json`, `/redoc` and
+`/otlp/v1/traces`. `rag-viewer` can read and chat, `rag-editor` can write and run evaluations,
+`rag-admin` can delete, archive and permanently delete. Browser API keys and `VITE_*_API_KEY`
+are no longer used.
 
 ## 9. Operations
 

@@ -20,7 +20,8 @@ from src.file_manager.core.errors import AppError
 from src.file_manager.utils.paths import ensure_storage_layout
 from src.shared.db.session import close_db, init_db
 from src.shared.queue.client import close_redis
-from src.shared.auth import verify_api_key
+from src.shared.auth import verify_request
+from src.shared.config.settings import get_settings
 
 logger = logging.getLogger("api")
 
@@ -45,12 +46,12 @@ app = FastAPI(
     title="Ingestion API",
     version="0.1.0",
     lifespan=lifespan,
-    dependencies=[Depends(verify_api_key)]
+    dependencies=[Depends(verify_request)]
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_settings().cors_allow_origins_list,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],

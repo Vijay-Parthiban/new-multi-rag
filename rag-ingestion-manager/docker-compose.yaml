@@ -34,6 +34,25 @@ services:
       postgres:
         condition: service_healthy
     restart: 'no'
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4.0
+    command:
+      - start-dev
+      - --import-realm
+      - --http-port=8080
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USERNAME:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      KC_HOSTNAME: http://localhost:8081
+      KC_HOSTNAME_STRICT: "false"
+      KC_HTTP_MANAGEMENT_PORT: 9002
+      KC_HEALTH_ENABLED: "true"
+    ports:
+      - 8081:8080
+    volumes:
+      - ../keycloak/realm-multi-rag.json:/opt/keycloak/data/import/realm-multi-rag.json:ro
+      - keycloak_data:/opt/keycloak/data
+    restart: unless-stopped
   api:
     build:
       context: ..
@@ -45,6 +64,8 @@ services:
       - 8007:8000
     env_file:
       - .env
+    environment:
+      KEYCLOAK_JWKS_URL: http://host.docker.internal:8081/realms/multi-rag/protocol/openid-connect/certs
     volumes:
       - file_storage:/app/storage
     depends_on:
@@ -150,6 +171,10 @@ services:
       - VITE_API_URL=http://localhost:8007
       - VITE_SCRAPER_URL=http://localhost:8000
       - VITE_RAG_API_URL=http://localhost:8001
+      - VITE_KEYCLOAK_ENABLED=true
+      - VITE_KEYCLOAK_URL=http://localhost:8081
+      - VITE_KEYCLOAK_REALM=multi-rag
+      - VITE_KEYCLOAK_CLIENT_ID=rag-web
       - VITE_LANGFUSE_TRACES_URL=${VITE_LANGFUSE_TRACES_URL:-https://us.cloud.langfuse.com/project/cmrzqh3h90mwlad0ci107tb7j/traces}
     depends_on:
       - api
@@ -339,6 +364,7 @@ volumes:
   scraper_data: null
   hf-cache: null
   minio_data: null
+  keycloak_data: null
   nifi_data: null
   neo4j_data: null
   opensearch_data: null

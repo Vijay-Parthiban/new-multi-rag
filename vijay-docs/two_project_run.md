@@ -47,6 +47,7 @@ Know this table before you start. One row surprises people: **one Qdrant serves 
 | Web scraper API | 8000 | 8000 (`scraper` profile) | `web-scrapper-workspace`, run by `scripts/dev.sh scraper-api` | `scrape_embeddings`, the ingestion scraper path |
 | Web scraper worker | — | — | `web-scrapper-workspace`, run by `scripts/dev.sh scraper-worker` | Crawl, scrape and page-render jobs |
 | Guardrails service | 18000 | 8000 | `rag-ingestion-manager/docker-compose.yaml` | The NeMo Guardrails engine: guard checks, guard traces |
+| Keycloak | 8081 | 8080 | `rag-ingestion-manager/docker-compose.yaml` | Browser OIDC login and access tokens; local realm `multi-rag` |
 | LiteLLM proxy | 4000 | 4000 | **external** container | Every chat, text embedding, image embedding and rerank call. It requires a key: `OPENAI_API_KEY`, `sk-bot` by default |
 | LiteLLM database | 5433 | 5432 | **external** container | LiteLLM's own keys and spend |
 | OTel collector | 4317, 4318 | 4317, 4318 | `rag-ingestion-manager/docker-compose.yaml` | OTLP traces/metrics/logs fan-out: Arize AX, Langfuse, Grafana Cloud (redacted traces + metrics/logs), rag-api feedback |
@@ -117,7 +118,7 @@ If you do not have them, run one LiteLLM yourself and set `LITELLM_BASE_URL` acc
 ### 3.2 The repository stack
 
 The ingestion compose file is the only one in this repository that declares the shared infrastructure:
-PostgreSQL, Redis, Qdrant on 6333, MinIO, OpenSearch, the guardrails service and an
+PostgreSQL, Redis, Qdrant on 6333, MinIO, OpenSearch, the guardrails service, Keycloak and an
 OpenTelemetry collector. A Neo4j service is still declared there and **no destination uses it**; you can
 ignore it. The web scraper is declared there too, but it runs on the host (section 4.4).
 
@@ -125,8 +126,23 @@ The build contexts are the monorepo root, so run compose from its own directory:
 
 ```bash
 cd rag-ingestion-manager
-docker compose up -d postgres redis qdrant minio opensearch otel-collector
+docker compose up -d postgres redis qdrant minio opensearch otel-collector keycloak
 ```
+
+Keycloak is the browser identity provider. The first `start-dev --import-realm` boot can take
+about 1-2 minutes while Quarkus augments and imports `../keycloak/realm-multi-rag.json`; later
+starts reuse the `keycloak_data` volume and are faster. The local realm `multi-rag` has realm roles
+`rag-admin`, `rag-editor`, `rag-viewer` and local-only users whose password equals the username
+(`rag-admin`, `rag-editor`, `rag-viewer`). The Keycloak admin console is `http://localhost:8081`
+(`admin` / `admin` unless `KEYCLOAK_ADMIN_PASSWORD` overrides it). These credentials and users are
+development defaults only; remove or change them for any shared deployment.
+
+The browser frontends run OIDC Authorization Code + PKCE against public client `rag-web` and send
+`Authorization: Bearer <access_token>` to ingestion (`8007`), retrieval (`8001`) and scraper
+(`8000`). Both frontends show the signed-in user and a `Sign out` control. Workers and internal
+calls keep `X-API-Key: rag-dev-service-key` (`API_KEY` in the local env files); never put that key
+in a browser env. Frontend env vars are `VITE_KEYCLOAK_ENABLED`, `VITE_KEYCLOAK_URL`,
+`VITE_KEYCLOAK_REALM`, `VITE_KEYCLOAK_CLIENT_ID`.
 
 Wait for the health checks, then start the guardrails service. For local development, run it from
 source on host port 18000 (no image build):

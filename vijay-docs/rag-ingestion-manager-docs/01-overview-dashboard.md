@@ -62,7 +62,8 @@ No aggregation service is called; every counter is computed in the browser from 
 
 - Tables read: `sources`, `source_connectors`, `directories`, `knowledge_products` and their links/counters.
 - No table is written, no queue is used, no destination store is touched.
-- Configuration: only the frontend API base URL (`VITE_API_URL`) and, when set, `VITE_API_KEY`.
+- Configuration: frontend API base URL (`VITE_API_URL`) and Keycloak OIDC settings
+  (`VITE_KEYCLOAK_ENABLED`, `VITE_KEYCLOAK_URL`, `VITE_KEYCLOAK_REALM`, `VITE_KEYCLOAK_CLIENT_ID`).
 
 ## 6. Limits and Notes
 

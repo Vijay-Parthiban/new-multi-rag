@@ -9,6 +9,7 @@ description = "Shared auth, types, embeddings, and Qdrant helpers for the RAG fu
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
+    "PyJWT[crypto]>=2.10.0",
     "qdrant-client>=1.12.0",
     "openai>=1.0.0",
     "fastembed>=0.4.0",

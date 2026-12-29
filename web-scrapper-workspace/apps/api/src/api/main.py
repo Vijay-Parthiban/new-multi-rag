@@ -19,7 +19,7 @@ from crawler_db.session import get_session_factory, async_get_db
 from crawler_shared.logging_config import setup_logging
 from crawler_shared.types import SourceTypeFilter
 from crawler_shared.redis.queue import enqueue_crawl, enqueue_crawl_and_scrape, enqueue_scrape
-from crawler_shared.auth import verify_api_key
+from crawler_shared.auth import verify_request
 from crawler_shared.config import get_settings
 from platform_common.ssrf import UnsafeURLError, validate_public_http_url
 
@@ -34,11 +34,11 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="Web Crawler API", 
     version="0.1.0",
-    dependencies=[Depends(verify_api_key)]
+    dependencies=[Depends(verify_request)]
 )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_settings().cors_allow_origins_list,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],

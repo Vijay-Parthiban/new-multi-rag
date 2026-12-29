@@ -1,5 +1,6 @@
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { useEffect, useMemo, useState } from "react";
+import { KEYCLOAK_ENABLED, currentUsername, logout } from "../auth";
 import { IconChat, IconCheckCircle, IconChevronRight, IconGuardrails, IconHome, IconIngestion, IconPipeline, IconPrompts, IconEvaluation, IconSparkles, IconUpload } from "./Icons";
 import HomePage from "../pages/HomePage";
 import BrowsePage from "../pages/BrowsePage";
@@ -274,6 +275,26 @@ export default function AppLayout() {
             <span className="theme-toggle-icon">{theme === "dark" ? "☀️" : "🌙"}</span>
             <span className="sidebar-label">{theme === "dark" ? "Light Mode" : "Dark Mode"}</span>
           </button>
+          {KEYCLOAK_ENABLED && (
+            <div style={{ marginTop: "0.5rem", display: "grid", gap: "0.35rem" }}>
+              <span
+                className="sidebar-label muted"
+                title={currentUsername()}
+                style={{ fontSize: "0.75rem", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+              >
+                {currentUsername()}
+              </span>
+              <button
+                type="button"
+                className="theme-toggle"
+                onClick={logout}
+                title="Sign out"
+                aria-label="Sign out"
+              >
+                <span className="sidebar-label">Sign out</span>
+              </button>
+            </div>
+          )}
         </div>
       </aside>
 

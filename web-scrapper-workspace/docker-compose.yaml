@@ -108,6 +108,10 @@ services:
         condition: service_completed_successfully
     env_file:
       - .env
+    environment:
+      KEYCLOAK_JWKS_URL: http://host.docker.internal:8081/realms/multi-rag/protocol/openid-connect/certs
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./data:/app/data
     networks:

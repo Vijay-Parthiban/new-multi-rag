@@ -1,0 +1,145 @@
+{
+  "realm": "multi-rag",
+  "enabled": true,
+  "displayName": "Multi-RAG (local development)",
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": false,
+  "editUsernameAllowed": false,
+  "bruteForceProtected": true,
+  "roles": {
+    "realm": [
+      {
+        "name": "rag-admin",
+        "description": "Full access, including delete, archive and permanent delete."
+      },
+      {
+        "name": "rag-editor",
+        "description": "Create, edit and run ingestion and evaluation work; no destructive deletes."
+      },
+      {
+        "name": "rag-viewer",
+        "description": "Read workspace pages and use chat/query endpoints."
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "rag-web",
+      "name": "RAG Web UIs",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "fullScopeAllowed": true,
+      "redirectUris": [
+        "http://localhost:5173/*",
+        "http://localhost:5174/*",
+        "http://127.0.0.1:5173/*",
+        "http://127.0.0.1:5174/*"
+      ],
+      "webOrigins": [
+        "http://localhost:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:5174"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "+"
+      },
+      "protocolMappers": [
+        {
+          "name": "rag-api-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "rag-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "rag-api",
+      "name": "RAG API resource",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "bearerOnly": true,
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false
+    }
+  ],
+  "users": [
+    {
+      "username": "rag-admin",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "RAG",
+      "lastName": "Admin",
+      "email": "rag-admin@local.test",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "rag-admin",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "rag-admin",
+        "rag-editor",
+        "rag-viewer"
+      ],
+      "requiredActions": []
+    },
+    {
+      "username": "rag-editor",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "RAG",
+      "lastName": "Editor",
+      "email": "rag-editor@local.test",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "rag-editor",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "rag-editor",
+        "rag-viewer"
+      ],
+      "requiredActions": []
+    },
+    {
+      "username": "rag-viewer",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "RAG",
+      "lastName": "Viewer",
+      "email": "rag-viewer@local.test",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "rag-viewer",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "rag-viewer"
+      ],
+      "requiredActions": []
+    }
+  ]
+}

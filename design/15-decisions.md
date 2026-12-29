@@ -545,6 +545,30 @@ vision), treat image-vision triads as healthy (rejected: only Answer relevance s
 empty-source tabs (rejected: users can still inspect them), force manual source globally (rejected:
 BoB and Structured have synthetic profiles).
 
+## ADR-034 — Keycloak OIDC for browser identity, role-gated APIs and internal service keys
+
+**Status:** accepted (2026-12-30).
+**Context:** Both Vite apps called every API with a shared `VITE_API_KEY` exposed in the browser
+bundle, and FastAPI only checked `X-API-Key` when configured. There was no user identity or
+separation between read/chat, edits/evaluation runs and destructive deletes.
+**Decision:** Run Keycloak as an external dev container (`quay.io/keycloak/keycloak:26.4.0`,
+`start-dev --import-realm`, host `8081`) and import `keycloak/realm-multi-rag.json`. Both React apps
+use `keycloak-js` OIDC Authorization Code + PKCE with public client `rag-web`, render the signed-in
+user/sign-out, and send `Authorization: Bearer` through a shared `authFetch`.
+`platform_common.auth.verify_request` validates the JWT via realm JWKS (`iss`, `aud=rag-api`, `exp`, RS/ES algorithms),
+checks realm/client roles (`rag-viewer` read/chat, `rag-editor` writes/eval runs, `rag-admin`
+deletes/archive), and still accepts `X-API-Key` for workers/internal calls. Browser `VITE_*_API_KEY`
+variables are removed; file previews/downloads fetch authenticated blobs because browser media
+elements cannot attach a bearer header. Keycloak is the identity layer only; KP/org ownership is a
+later phase.
+**Consequences:** Shared workspace with user identity, SSO across both UIs and auditable role gates;
+browser bundles no longer contain the shared API key; local realm contains dev-only users that must
+be removed for production. Tests override `KEYCLOAK_ENABLED=false` / `API_KEY=""` for legacy open
+unit fixtures, while `test_auth.py` covers token validation, role matrix and public paths.
+**Alternatives:** validate JWT in each frontend (rejected: forgeable), call Keycloak Admin API per
+request (rejected: latency), keep browser API key (rejected: exposed shared secret), cookie BFF
+session (deferred: requires CSRF/extra gateway).
+
 ## Recreate checklist
 
 - [ ] Each decision above is reflected in code or configuration, not only in prose.

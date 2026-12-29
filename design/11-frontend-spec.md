@@ -127,13 +127,17 @@ Both apps keep one untyped-fetch helper plus typed wrappers; neither uses a quer
 
 A comment in both files records why `127.0.0.1` and not `localhost`: on Windows `localhost`
 resolves to `::1` first and the backend binds IPv4 only, costing about 2 s per call.
-`API_KEY` / `RAG_API_KEY` come from `VITE_API_KEY` / `VITE_RAG_API_KEY`; `authHeaders` sends
-`X-API-Key` only when set. `RAG_API_KEY` falls back to `API_KEY`.
+Both apps initialize `keycloak-js` before React mounts (`src/auth.ts`, OIDC Authorization Code +
+PKCE, public client `rag-web`) and expose `authFetch`/`authHeaders` which refresh the token and send
+`Authorization: Bearer <access_token>`. No browser API key is bundled. `VITE_KEYCLOAK_ENABLED`,
+`VITE_KEYCLOAK_URL`, `VITE_KEYCLOAK_REALM`, `VITE_KEYCLOAK_CLIENT_ID` configure the client.
 
-`apiFetch` prefixes the base URL, adds the key header, throws a typed `ApiError` parsed from
+`apiFetch` prefixes the base URL, calls `authFetch`, throws a typed `ApiError` parsed from
 FastAPI's `{detail}` or the platform's `{error: {code, message}}`, and returns `undefined` for
-204. `streamChat` and `useProductEvents` use `fetch` + `ReadableStream`, not `EventSource`,
-because `EventSource` cannot send `X-API-Key`.
+204. `streamChat` and `useProductEvents` use `authFetch` + `ReadableStream`, not `EventSource`,
+because `EventSource` cannot send the `Authorization` header. File previews/downloads use
+`authFetch` + `URL.createObjectURL` so `<img>`, `<iframe>` and download links remain authenticated.
+`AppLayout` shows the signed-in username and a `Sign out` button.
 
 `getDatasetCoverage(datasetId)` calls `GET /evaluate/datasets/{id}/coverage`; the
 `DatasetCoveragePreview` type mirrors the route (`dataset_id`, `items_total`, the four row counts,

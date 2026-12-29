@@ -1,6 +1,17 @@
 """Shared platform primitives used by ingestion, web-scrapper, and rag-app."""
 
-from platform_common.auth import verify_api_key
+from platform_common.auth import (
+    ALL_ROLES,
+    ROLE_ADMIN,
+    ROLE_EDITOR,
+    ROLE_VIEWER,
+    AuthConfig,
+    Principal,
+    make_verify_request,
+    required_role,
+    service_principal,
+    verify_keycloak_token,
+)
 from platform_common.embeddings import (
     EmbeddingClient,
     SparseEmbeddingClient,
@@ -15,14 +26,23 @@ from platform_common.types import (
 )
 
 __all__ = [
-    "EmbeddingClient",
+    "ALL_ROLES",
     "FILE_INGEST_SOURCE_TYPE",
-    "SparseEmbeddingClient",
-    "UnsafeURLError",
+    "ROLE_ADMIN",
+    "ROLE_EDITOR",
+    "ROLE_VIEWER",
     "WEB_SCRAPE_SOURCE_TYPE",
+    "AuthConfig",
+    "EmbeddingClient",
+    "Principal",
     "SearchMode",
     "SourceTypeFilter",
+    "SparseEmbeddingClient",
+    "UnsafeURLError",
     "get_sparse_embedding_client",
+    "make_verify_request",
+    "required_role",
+    "service_principal",
     "validate_public_http_url",
-    "verify_api_key",
+    "verify_keycloak_token",
 ]

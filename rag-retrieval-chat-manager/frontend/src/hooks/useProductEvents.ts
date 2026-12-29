@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { API_URL, authHeaders, productEventsPath } from "../api";
+import { API_URL, productEventsPath } from "../api";
+import { authFetch } from "../auth";
 
 export interface ProductEvent {
   seq: number;
@@ -15,7 +16,7 @@ const RETRY_DELAY_MS = 3000;
  * Stream a Knowledge Product's fanout progress.
  *
  * Uses fetch + ReadableStream rather than EventSource, because EventSource
- * cannot send the X-API-Key header.
+ * cannot send the Authorization header.
  */
 export function useProductEvents(productId: string | null): {
   events: ProductEvent[];
@@ -39,8 +40,7 @@ export function useProductEvents(productId: string | null): {
 
     const run = async () => {
       try {
-        const response = await fetch(`${API_URL}${productEventsPath(productId)}`, {
-          headers: authHeaders(),
+        const response = await authFetch(`${API_URL}${productEventsPath(productId)}`, {
           signal: controller.signal,
         });
         if (!response.ok || !response.body) {
