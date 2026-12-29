@@ -21,7 +21,7 @@
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
       "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(eval_run_duration_seconds_count[$__range]))", "legendFormat": "runs"}
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(clamp_min((eval_run_duration_seconds_count - (eval_run_duration_seconds_count offset $__range)) or eval_run_duration_seconds_count, 0)) or vector(0)", "legendFormat": "runs"}
       ]
     },
     {
@@ -33,7 +33,7 @@
       "fieldConfig": {"defaults": {"unit": "short", "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
       "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(eval_rows_failed_total[$__range]))", "legendFormat": "failed"}
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(clamp_min((eval_rows_failed_total - (eval_rows_failed_total offset $__range)) or eval_rows_failed_total, 0)) or vector(0)", "legendFormat": "failed"}
       ]
     },
     {
@@ -45,7 +45,7 @@
       "fieldConfig": {"defaults": {"unit": "short", "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 1}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
       "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(eval_judge_failures_total[$__range]))", "legendFormat": "judge failures"}
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(clamp_min((eval_judge_failures_total - (eval_judge_failures_total offset $__range)) or eval_judge_failures_total, 0)) or vector(0)", "legendFormat": "judge failures"}
       ]
     },
     {
@@ -57,8 +57,8 @@
       "fieldConfig": {"defaults": {"unit": "s", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.50, sum by (le) (rate(eval_row_duration_seconds_bucket[$__rate_interval])))", "legendFormat": "p50"},
-        {"refId": "B", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le) (rate(eval_row_duration_seconds_bucket[$__rate_interval])))", "legendFormat": "p95"}
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.50, sum by (le) (clamp_min((eval_row_duration_seconds_bucket - (eval_row_duration_seconds_bucket offset $__range)) or eval_row_duration_seconds_bucket, 0)))", "legendFormat": "p50"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le) (clamp_min((eval_row_duration_seconds_bucket - (eval_row_duration_seconds_bucket offset $__range)) or eval_row_duration_seconds_bucket, 0)))", "legendFormat": "p95"}
       ]
     },
     {
@@ -70,7 +70,7 @@
       "fieldConfig": {"defaults": {"unit": "s", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le, rows) (rate(eval_run_duration_seconds_bucket[$__rate_interval])))", "legendFormat": "{{rows}} rows"}
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le, rows) (clamp_min((eval_run_duration_seconds_bucket - (eval_run_duration_seconds_bucket offset $__range)) or eval_run_duration_seconds_bucket, 0)))", "legendFormat": "{{rows}} rows"}
       ]
     },
     {
@@ -82,7 +82,7 @@
       "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "bars", "lineWidth": 1, "fillOpacity": 40}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (metric, reason) (increase(eval_judge_failures_total[$__rate_interval]))", "legendFormat": "{{metric}} / {{reason}}"}
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (metric, reason) (clamp_min((eval_judge_failures_total - (eval_judge_failures_total offset $__range)) or eval_judge_failures_total, 0))", "legendFormat": "{{metric}} / {{reason}}"}
       ]
     },
     {
@@ -94,7 +94,7 @@
       "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "bars", "lineWidth": 1, "fillOpacity": 40}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(eval_rows_failed_total[$__rate_interval]))", "legendFormat": "failed rows"}
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(clamp_min((eval_rows_failed_total - (eval_rows_failed_total offset $__range)) or eval_rows_failed_total, 0)) or vector(0)", "legendFormat": "failed rows"}
       ]
     },
     {

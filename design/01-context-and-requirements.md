@@ -37,7 +37,7 @@ grounded chat answers, and proves the quality of both halves. Two projects split
 | Honesty | A metric without input is absent with a reason; coverage is reported per stage. A failed judge call is recorded (`judge_timeout`/`judge_error`) and counted in `judge_failures` / `judge_error_rate`, never hidden |
 | Operability | One command starts dependencies; each app process has its own port and log; metrics and logs export beside traces |
 | Extensibility | A new destination, chunk strategy, guard or metric is additive, not a rewrite |
-| Observability | Traces, metrics and logs reach Grafana Cloud (Grafana traces are redacted) and Phoenix/Langfuse; dashboards and alert rules live under `otel/grafana/` |
+| Observability | Traces, metrics and logs reach Grafana Cloud (Grafana traces are redacted); full traces reach Arize AX and Langfuse; four dashboards and seven alert rules live under `otel/grafana/` |
 
 ## 4. Constraints
 
@@ -45,9 +45,9 @@ grounded chat answers, and proves the quality of both halves. Two projects split
 |---|---|
 | LiteLLM is the only model gateway; the proxy's model list is the authority | Model names in code are proxy names; an EOL model fails loudly in chat (410/400). Offline evaluation resolves judge/rerank roles against `GET /v1/model/info` and stores the replacement name on the run |
 | The embedding model is fixed per collection dimension (2048 today) | A 4096-dimension model needs a rebuilt collection. Code defaults and `.env.example` use `nvidia-embed-nemo3.5-1B-multimodal`; a local `.env` can still override with a retired alias |
-| Live defaults are `og-hy4-flash` (chat/judge in the current code and local `.env`) and `nvidia-nemotron-3.5-rerank-8b` (rerank) | Older aliases such as `nvidia-rerank` and `nvidia-embed-textonly` are retired; a pipeline must name a live model or disable rerank |
+| Live defaults are `og-muse-ember-1.1` (chat/judge/fusion), `og-muse-ember-1.1-vision` (vision) and `nvidia-nemotron-3.5-rerank-8b` (rerank) | Older aliases such as `nvidia-rerank` and `nvidia-embed-textonly` are retired; a pipeline must name a live model or disable rerank |
 | The corpus and datasets share one MinIO deployment | Dataset files go to `dataset-fabric`, never to a source bucket |
-| Windows is a supported dev host | RQ workers need `SimpleWorker`; `npx vite` must be run through `node` |
+| Windows is a supported dev host | The eval worker entrypoint selects `SimpleWorker`; the scraper worker CLI uses `--worker-class rq.worker.SimpleWorker`; `npx vite` must be run through `node` |
 | Single Postgres pair, single Redis, single Qdrant | No multi-tenant row-level isolation beyond per-product names |
 | Python 3.12 for retrieval, 3.11+ for ingestion | Two venvs or one workspace per project; never share site-packages |
 
@@ -69,7 +69,7 @@ grounded chat answers, and proves the quality of both halves. Two projects split
                                                      ├──▶ LiteLLM :4000 (chat, embeddings, rerank)
                                                      ├──▶ guardrails :18000 (rails)
                                                      ├──▶ Redis (sessions, eval queue)
-                                                     └──▶ OTel collector :4318 → traces: Phoenix / Langfuse / Grafana Cloud (redacted),
+                                                     └──▶ OTel collector :4318 → traces: Arize AX / Langfuse / Grafana Cloud (redacted),
                                                           metrics+logs: Grafana Cloud; feedback spans → rag-api /otlp/v1/traces
 ```
 
@@ -122,7 +122,8 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
   generation metrics, custom checks and latency per row; aggregate with coverage, standard error and
   a 95% interval.
 - EVL-3 Report undefined metrics as absent with a reason, including judge failures; never zero.
-- EVL-4 Replay multi-turn rows and score the final answer.
+- EVL-4 Replay multi-turn rows; score the final answer plus conversation-level metrics
+  (`conversation_completeness`, `conversation_relevancy`, `knowledge_retention`) over the generated transcript.
 - EVL-5 Verify each guardrail rail independently, per config, in service and pipeline modes.
 - EVL-6 Sample the pipeline's Core profile and linked strategy profile together in one paired run,
   recording each row's `benchmark_scope` (`core` / `strategy`); filter Core and strategy profiles by
@@ -171,6 +172,6 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
 - [ ] An offline run reports per-stage metrics with coverage.
 - [ ] A dataset with `reference_contexts` scores `nonllm_context_recall` / `nonllm_context_precision`, and the coverage preview names every unscoreable family before a run.
 - [ ] A guard evaluation run executes in service and pipeline modes.
-- [ ] The collector fans traces to Phoenix/Langfuse, a redacted copy to Grafana Cloud, and metrics/logs to Grafana Cloud; `otel/grafana/apply.py --dry-run` validates dashboards and alert rules.
+- [ ] The collector fans traces to Arize AX/Langfuse, a redacted copy to Grafana Cloud, and metrics/logs to Grafana Cloud; `otel/grafana/apply.py --dry-run` validates the four dashboards and seven alert rules.
 - [ ] Every model call goes through LiteLLM.
 - [ ] The invariants in `design/README.md` hold.

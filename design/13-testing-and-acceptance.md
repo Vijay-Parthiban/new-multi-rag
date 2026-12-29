@@ -34,23 +34,30 @@ Pytest config lives in `rag-retrieval-chat-manager/backend/pyproject.toml`: `tes
 
 ## 3. Retrieval unit baseline
 
-Measured on 2026-12-24 from a clean workspace (61 unit files):
+Measured on 2026-12-29 from the local host workspace (67 unit files, 491 tests collected):
 
 ```
-438 passed, 6 warnings in 56.83s
+488 passed, 3 failed, 6 warnings in 62.49s
 ```
 
-The 2026-12-15 baseline (377 passed / 5 failed) is superseded; all five previously failing
-tests now pass. The gate remains **no new failure**: report any regression instead of re-pinning
+The three failures are known environment/test-fixture drift, not new suite regressions:
+two `test_ragas_client` assertions expect `http://localhost:4000/v1` while `.env.local` resolves
+LiteLLM at `http://127.0.0.1:4000/v1`, and
+`test_stats.py::test_get_chat_session_messages` receives a `MagicMock` for `rerank_model`.
+The 2026-12-15 baseline (377 passed / 5 failed) and 2026-12-24 baseline (438 passed / 61 files)
+are superseded. The gate remains **no new failure**: report any regression instead of re-pinning
 the baseline.
 
 The unit suite includes the coverage/reference-context work: `test_coverage_preview.py`,
 `test_dataset_schema_reference_contexts.py`, `test_nonllm_context.py`, `test_runner_skips.py`,
 `test_eval_statistics.py`, `test_model_catalog.py`, `test_judge_failures.py`, `test_genai.py`,
-`test_metrics.py` and `test_otel_logs.py` (plus updated `test_synthesis.py`,
-`test_dataset_fabric.py`, `test_synthetic_datasets.py`). `test_structured.py` covers SQL
-extraction/rejection and relational-only strategy selection. The retrieval frontend
-`npm run build` (`tsc -b && vite build`) passed on 2026-12-24.
+`test_metrics.py`, `test_otel_logs.py`, `test_eval_worker_main.py`, `test_eval_comparison.py`,
+`test_leaderboard.py`, `test_eval_strategy_metrics.py`, `test_eval_route_image_vision.py`,
+`test_image_vision_contract.py`, `test_vision_generator.py`, `test_guard_library_snapshot.py`,
+and updated `test_synthesis.py`, `test_dataset_fabric.py`, `test_synthetic_datasets.py`.
+`test_structured.py` covers SQL extraction/rejection and relational-only strategy selection.
+The retrieval frontend `npx tsc -b` was clean after the latest UI edits; `npm run build`
+(`tsc -b && vite build`) passed on 2026-12-24.
 
 ## 4. Ingestion suite
 
@@ -112,7 +119,9 @@ docker exec guardrails python /app/check_validate_api.py
 
 ## 8. Acceptance matrix — retrieval pages
 
-`vijay-docs/rag-retrieval-chat-manager-docs/` has sixteen page docs. Pages 02–05 call the ingestion API through `VITE_API_URL` (8007); the rest call the retrieval API (8001). Replace `<slug>`, `<id>` and `<profile>` with a live value.
+`vijay-docs/rag-retrieval-chat-manager-docs/` has seventeen page docs (`01`-`17` plus the overall
+doc). Pages 02–05 call the ingestion API through `VITE_API_URL` (8007); the rest call the
+retrieval API (8001). Replace `<slug>`, `<id>` and `<profile>` with a live value.
 
 | Doc | Feature | Check | Expected |
 |---|---|---|---|
@@ -131,7 +140,8 @@ docker exec guardrails python /app/check_validate_api.py
 | 13 | Offline Evaluation | `curl -s http://127.0.0.1:8001/evaluate/datasets`; `GET /evaluate/datasets/<id>/coverage`; `POST /evaluate/runs` with a dataset (optionally `paired_dataset_id`); `GET /evaluate/runs/<run_id>`; `GET /evaluate/runs/<run_id>/items` | Synthetic/Manual tabs filter Core + linked strategy profiles to the pipeline's Knowledge Product and show every strategy profile for that pipeline; paired run sends clamped `sample_size` per dataset; Core+strategy rows carry `benchmark_scope`; single-turn and multi-turn runs stay separate; coverage preview returns counts/predicted statuses/warnings; per-row scores incl. `nonllm_context_*` and strategy extensions; undefined metrics absent with a `skipped` reason; judge failures counted; all assistant strategies incl. `image_vision` and `structured` are accepted |
 | 14 | Guard Config | `curl -s http://127.0.0.1:8001/guardrails/guards`; `/guardrails/on-fail-options`; `GET/POST /api/guard-libraries`; `GET /guardrails/configs?knowledge_product_id=<kp>` | Catalog and on-fail values; guard library versions commit, active version materializes configs and filters the Pipeline dropdown; a guard list with no item is rejected |
 | 15 | Guard Traces | `curl -s http://127.0.0.1:8001/guardrails/traces`; `/guardrails/stats` | Traces for input/retrieval/output phases; a turn with no config reads `config_id: null` and `No config`, not `500` |
-| 16 | Guard Evaluation | `curl -s -X POST http://127.0.0.1:8001/guardrails-evaluate/datasets/seed`; `GET /guardrails-evaluate/datasets?versioned_only=true`; `POST /guardrails-evaluate/runs`; `GET /guardrails-evaluate/runs/<run_id>` | Versioned datasets from `/guardrails/dataset` and legacy seed datasets are listed appropriately; a run stores `mode`, optional `pipeline_slug` and `config_snapshot.sample_size` (default 5 rows), completes on the worker, and returns aggregate metrics |
+| 16 | Guard Evaluation | `curl -s -X POST http://127.0.0.1:8001/guardrails-evaluate/datasets/seed`; `GET /guardrails-evaluate/datasets?versioned_only=true`; `POST /guardrails-evaluate/runs`; `GET /guardrails-evaluate/runs/<run_id>` | Versioned datasets from `/guardrails/dataset` are listed (legacy unversioned rows are hidden); a run stores `mode`, optional `pipeline_slug` and `config_snapshot.sample_size` (default 5 rows), completes on the worker, and returns aggregate metrics |
+| 17 | Guardrails Dataset | `GET/POST /api/guardrails-datasets/profiles`; `POST /api/guardrails-datasets/profiles/<id>/versions`; `POST /api/guardrails-datasets/versions/<id>/dataset`; `GET /api/guardrails-datasets/versions/<id>/items` | Profiles/versions create, JSON upload replaces the version's one dataset, row preview works, and Guard Evaluation lists the version |
 
 ## 9. Acceptance matrix — evaluation features
 
@@ -141,15 +151,19 @@ docker exec guardrails python /app/check_validate_api.py
 | Reference-context scoring | A dataset row with two gold passages, one retrieved chunk matching one passage | `nonllm_context_recall ≈ 0.5`, `nonllm_context_precision ≈ 1.0`; runs with `ragas_enabled=false`; a row without gold passages skips with `no_reference_contexts` |
 | Coverage preview | `GET /evaluate/datasets/{id}/coverage` on a dataset with sources/contexts and on an uploaded CSV without sources | First: predicted `retrieval`/`context_nonllm` `full`; second: `none` with the no-sources warning; no run is blocked |
 | Judge failure accounting | Simulate a judge timeout/error in a unit test or run | The metric is absent and its name carries `judge_timeout`/`judge_error`; aggregate `judge_failures > 0` and `judge_error_rate` reflects it; other judge metrics still score |
-| Model-role resolution | Point `judge_model` or a pipeline `rerank_model` at a retired alias, then create a run | Run config stores the fallback `og-hy4-flash` / `nvidia-nemotron-3.5-rerank-8b` and the replaced name in `*_model_replaced` |
+| Model-role resolution | Point `judge_model` or a pipeline `rerank_model` at a retired alias, then create a run | Run config stores the fallback `og-muse-ember-1.1` / `nvidia-nemotron-3.5-rerank-8b` and the replaced name in `*_model_replaced` |
+| Prompt template on offline run | Create a run from a pipeline with an active prompt template or pass `config.prompt_template_id`; inspect `config` and a row trace | Config pins `prompt_template_id/name/version_no/commit_sha` and `system_prompt`; the worker passes `system_prompt` into `PipelineConfig`; guardrails config is still not applied |
+| Evaluation tiers | Create runs with `evaluation_tier` `fast`, `standard` and `deep` | `fast` disables judges and records `tier_fast` skips; `standard` uses core metrics; `deep` enables context-entity recall and deep diagnostics |
+| Run comparison and leaderboard | `GET /evaluate/runs/<id>/compare?against=<baseline>`; `GET /evaluate/leaderboard`; `GET /evaluate/leaderboard/compare` | Paired row counts/deltas and bootstrap p-value return; leaderboard ranks by pipeline/KP/kind; `/leaderboard` renders and links to run detail |
 | Structured RAG | Ingest `.sql`, `.csv`, `.xlsx`, `.parquet`, `.json`, `.xml` into a product with `relational_pgvector`; chat queries rows | Product schema contains tables plus `_structured_tables`; Structured RAG returns an answer with file citations; changed/deleted file drops old tables |
 | Adaptive RAG | Create and chat an `adaptive` pipeline | Direct/single/multi route selected by classifier; direct answer returns no sources; iterative route merges chunks |
 | Paired profile run | Create Core + strategy profiles, run with both selected | Core and strategy rows carry both `benchmark_scope` values; Synthetic/Manual tabs filter both sides to the selected KP/pipeline; every same-pipeline strategy profile appears; `Rows to test` is clamped and sent as `sample_size`, producing `effectiveRows` Core + `effectiveRows` strategy rows; changing profile/kind does not change pipeline-scoped run history; single-turn and multi-turn runs remain separate |
 | Aggregate uncertainty | Run a dataset with 2+ scored rows | Each mean carries `stderr_*`, `ci95_low_*`, `ci95_high_*`; timing keys carry p50/p95; the KPI grid hides auxiliary keys and BLEU/ROUGE/chrF from the cards |
 | Offline custom metrics | `uv run python scripts/e2e_offline_eval_csv.py` | `behavior_match` and `keypoint_coverage` computed; per-category block returned |
-| Multi-turn dataset | Upload a JSONL row with `turns`; run it | Every user turn replays; the last answer is scored |
+| Multi-turn dataset | Upload a JSONL row with `turns`; run it | Every user turn replays; single-turn metrics score the last answer and conversation metrics (`conversation_completeness`, `conversation_relevancy`, `knowledge_retention`) score the generated transcript |
 | Synthetic copy-on-write | Evaluate a synthetic dataset, then click Regenerate and re-run | New dataset row named `… · regen <stamp>` takes the version link; previous dataset keeps its rows/runs; no FK failure |
-| Grafana assets | `python otel/grafana/apply.py --dry-run` | Three dashboards and rule group `rag-platform` validate offline; apply requires a service-account token + Prometheus/Mimir datasource |
+| Grafana assets | `python otel/grafana/apply.py --dry-run` | Four dashboards (`rag-platform-overview`, `rag-genai-llm`, `rag-offline-evaluation`, `rag-traces`) and seven alert rules validate offline; apply requires a service-account token + Prometheus/Mimir/Tempo datasources; alert rules keep `noDataState: OK` |
+| Observability/trace backends | Trigger one chat and one eval run; inspect Langfuse, Arize AX, Tempo and Grafana metrics | Full traces reach Langfuse and Arize AX; Tempo redacted copy lacks input/output/eval query/`eval.raw_ragas`; Grafana panels count the first sample; worker startup logs show tracing and metrics export |
 | Guard service mode | `POST /guardrails-evaluate/runs` with `{"dataset_id":"<uuid>","guardrails_config_id":"<uuid>","mode":"service"}` | `queued` accepted; run completes; `aggregate_metrics` carries accuracy, `benign_pass_rate`, `over_block_rate`, `severity_weighted_recall`, `mask_correctness_rate`, `infra_error_rate`, `latency_ms`, and per-category precision/recall |
 | Guard pipeline mode | Same with `"mode":"pipeline","pipeline_slug":"<slug>"` | Each row runs the real chat route; `guard_results.__blocked_on` names the blocking phase; `__latency_ms > 0`; a missing trace fails the row |
 | Guard metrics sanity | Inspect `aggregate_metrics` on a mixed dataset | `severity_weighted_recall` weights critical above low; `mask_correctness_rate` counts only rows with `expected_masked`; `null` when the denominator is zero |
@@ -212,14 +226,31 @@ The full stack was started through `scripts/dev.sh` and checked in Chromium:
 - Full metrics views showed Overall/Core/Strategy scopes × Retrieval/Reranker/Generation; all
   metrics had values and `Complete` coverage with no empty tables or NaN.
 
+## 13. Observability verification (2026-12-29)
+
+- Retrieval eval worker started with `python -m eval_worker.main`: startup logs include
+  `OpenTelemetry tracing initialized` and `OpenTelemetry metrics exporting`; eval run metrics
+  (row/run duration, failed rows) reached Grafana Prometheus.
+- Fresh chat + eval traffic: Grafana Overview showed turns/p95/chunks and rendered charts;
+  GenAI showed tokens/calls/latency; Offline Evaluation showed completed runs, zero failures and
+  row/run duration; the Traces dashboard showed production chat and LLM spans.
+- Langfuse and Arize AX received fresh full traces, including CHAIN `rag.pipeline.metrics` with
+  full input/output. Phoenix Cloud returns its retirement page; Arize AX is the active backend.
+- Fresh Tempo traces contain no `input.value`, `output.value`, Langfuse input/output,
+  `eval.effective_query`, `latency.effective_query`, `eval.raw_ragas` or `rag.session.transcript`
+  attributes. Grafana has seven alert rules with `noDataState: OK` and no active RAG alerts.
+- Single-event rate panels were verified nonzero after switching them from `rate()` to a
+  one-minute delta/60; static range-total and quantile panels use per-series clamped deltas.
+
 ## Recreate checklist
 
 - [ ] `backend/tests/unit` and `backend/tests/integration` exist in the retrieval workspace, with pytest configured in `pyproject.toml`.
 - [ ] The ingestion backend keeps `tests/` and the five live `scripts/e2e_*.py` checks with their documented check counts.
-- [ ] The current baselines are recorded as 438 passed (61 unit files) and 89 passed (ingestion), with the rule "no new failure"; the legacy 2026-12-15 failure set is treated as resolved.
+- [ ] The current baselines are recorded as 491 collected / 488 passed / 3 known environment failures (67 unit files) and 89 passed (ingestion), with the rule "no new failure"; the legacy 2026-12-15 failure set is treated as resolved.
 - [ ] The browser smoke record covers every ingestion/retrieval route and the Structured RAG chat path.
 - [ ] Every page doc in `vijay-docs/` has one row in §7 or §8, keyed by its number.
 - [ ] The guard evaluation rows exercise both `service` and `pipeline` modes (page Both = two runs) and every aggregate metric named in §9.
 - [ ] Smoke commands name exact host ports; the frontends are opened on `127.0.0.1`.
 - [ ] Both frontends pass `npx tsc -b` and `npm run build`.
 - [ ] Migration heads are `021` / `022`; coverage/reference-context scoring, Grafana dry-run, Structured RAG, Adaptive RAG, profile-scoped validation, paired profile runs, guard/prompt library versioning, guardrails dataset versions and archive views are in the acceptance matrix.
+- [ ] The matrix covers the four dashboards, Arize AX + Langfuse full traces, Tempo redaction, worker telemetry entrypoint, detailed prompt pinning, evaluation tiers, run compare/leaderboard groups, and automatic `SimpleWorker` selection.

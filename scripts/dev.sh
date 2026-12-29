@@ -231,11 +231,9 @@ cmd_retrieval_api() {
 cmd_retrieval_worker() {
   require_dir "$RETRIEVAL/backend"
   cd "$RETRIEVAL/backend"
-  # `SimpleWorker` is required on Windows: the default worker calls os.fork(), which
-  # Windows does not have, and the process dies the moment a job arrives.
-  exec uv run rq worker eval \
-    --url redis://localhost:6379/0 \
-    --worker-class rq.worker.SimpleWorker
+  # The module entry point initializes tracing, metrics and logs, and selects SimpleWorker
+  # on Windows where os.fork() is unavailable. `rq worker` bypasses telemetry setup.
+  exec uv run python -m eval_worker.main
 }
 
 cmd_retrieval_web() {

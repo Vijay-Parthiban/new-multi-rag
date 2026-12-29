@@ -111,7 +111,7 @@ payload rename.
 | `apps/rag-api` | HTTP surface for search, retrieve, rerank, generate, chat, assistants, evaluation, datasets, prompts, guardrails, knowledge proxy | `rag_api/main.py`, `rag_api/routes/*.py` | every `libs/*` |
 | `routes/chat.py` | The canonical chat turn: guard phases, pipeline call, persistence, metrics enqueue | `chat`, `chat_stream`, `_run_guardrails`, `_persist_chat_turn` | `rag-core`, `rag-db`, `rag_shared` |
 | `routes/assistants.py` | Slug resolution through the pooled typed `IngestionClient`; passes the resolved pipeline snapshot into trace/session-close; OpenAI-compatible façade | `_resolve_assistant`, `assistant_chat`, `assistant_openai_completions` | ingestion API via `rag_shared.ingestion_client`, `rag-core` |
-| `routes/evaluate.py` | Offline evaluation: datasets, coverage preview, run creation with LiteLLM model-role resolution, run detail, aggregate, stage diagnosis | `create_eval_run`, `get_dataset_coverage`, `_build_run_response` | `eval-core`, `rag-db`, RQ |
+| `routes/evaluate.py` | Offline evaluation: datasets, coverage preview, run creation with tiers, prompt resolution and LiteLLM model-role resolution, run detail/compare, leaderboard, aggregate, stage diagnosis | `create_eval_run`, `get_dataset_coverage`, `_build_run_response`, leaderboard/compare routes | `eval-core`, `rag-db`, RQ |
 | `routes/prompt_libraries.py` | Git-backed prompt libraries per Knowledge Product: versions, snapshot edits, diff, activation/materialization | create library/version, template mutations, `activate_version` | `prompt_library_repository`, `prompt_git`, `prompt_templates` |
 | `routes/guard_libraries.py` | Git-backed guard-config libraries per Knowledge Product: versions, config snapshot edits, diff, activation/materialization into `guardrails_configs` | create library/version, config mutations, `activate_guard_library_version` | `guard_library_repository`, `prompt_git`, `guardrails_repository` |
 | `routes/guardrails_evaluate.py` | Guard golden datasets and guard runs in `service` and `pipeline` mode (page Both = two runs) | `create_guardrails_eval_run`, `_import_dataset` | `eval-core`, `rag-db`, RQ |
@@ -129,7 +129,7 @@ payload rename.
 | `libs/reranker-core` | LiteLLM reranker and `NoopReranker`, selected by `rerank_enabled`/`rerank_model` | `litellm_reranker.py`, `build_reranker` | `rag_shared` |
 | `libs/generation-core` | Prompt assembly, answer generation, streaming, vision chunks, query rewrite | `prompt_builder.py`, `generator.py`, `vision_generator.py` | `rag_shared` |
 | `libs/rag-core` | `RAGPipeline` (retrieve → rerank → guard filter → grade → generate → review), Adaptive routing, Structured RAG, `SessionMemory`, strategy resolution, sync-versioned retrieval result cache | `pipeline.py`, `assistant.py`, `reflection.py`, `session_memory.py`, `adaptive.py`, `structured.py`, `result_cache.py` | retrieval/reranker/generation libs, psycopg, Redis |
-| `libs/eval-core` | Dataset parsing/storage, retrieval/rerank/generation/chat metrics, judge-free context metrics, RAGAS+DeepEval judges, attribution, strategy-aware synthesis, guard scoring, coverage preview, LiteLLM model-role catalog | `runner.py`, `ragas_client.py`, `coverage.py`, `model_catalog.py`, `synthesis.py`, `synthesis_strategy.py`, `guardrails_runner.py` | `rag-core`, `vector-core`, `rag-shared`, judge libraries |
+| `libs/eval-core` | Dataset parsing/storage, retrieval/rerank/generation/chat/conversation/strategy-extension metrics, judge-free context metrics, RAGAS+DeepEval judges, attribution, statistics, strategy-aware synthesis, guard scoring, coverage preview, LiteLLM model-role catalog | `runner.py`, `ragas_client.py`, `coverage.py`, `model_catalog.py`, `statistics.py`, `strategy_metrics.py`, `synthesis.py`, `synthesis_strategy.py`, `guardrails_runner.py` | `rag-core`, `vector-core`, `rag-shared`, judge libraries |
 
 ## 5. Shared and out-of-process components
 
@@ -138,7 +138,7 @@ payload rename.
 | `shared-libs/platform-common` | API-key dependency factory, dense and image embedding client, BM25 sparse client, Qdrant store and payload filter, SSRF guard, shared search vocabulary | `auth.py`, `embeddings/*`, `vector/*`, `ssrf.py`, `types.py` | `openai`, `qdrant-client`, `fastembed` |
 | `shared-contracts` | Wire models and store contracts: Knowledge Product CRUD, `PipelineRuntimeRead`, pipeline/trace config, search hit, source record; store field lists, `STORE_CONTRACT_VERSION`, `STRUCTURED_META_TABLE`, `sync_version_key`; used by both backends | `knowledge.py`, `pipelines.py`, `storage.py`, `search.py`, `sources.py` | `pydantic` |
 | `guardrails-service` | `/validate` and `/validate-config`; builds NeMo rails and Guardrails AI validators per phase; returns per-rail results, masked chunks, repaired text | `server.py`, `nemo.py`, `config.py` | `nemoguardrails`, `guardrails-ai`, LiteLLM |
-| `otel` | Collector fanning spans to Phoenix and Langfuse, a redacted trace copy, metrics and logs to Grafana Cloud, and chat-turn spans to rag-api; Grafana assets live in `otel/grafana/` | `otel-collector-config.yaml`, `run-local-collector.py`, `grafana/apply.py`, `grafana/dashboards/*.json`, `grafana/alerts/rules.json` | external backends |
+| `otel` | Collector fanning spans to Arize AX and Langfuse, a redacted trace copy, metrics and logs to Grafana Cloud, and chat-turn spans to rag-api; Grafana assets live in `otel/grafana/` | `otel-collector-config.yaml`, `run-local-collector.py`, `grafana/apply.py`, `grafana/dashboards/*.json`, `grafana/alerts/rules.json` | external backends |
 | `golden` | Bundled evaluation inputs: `dataset.json`, `guardrails-dataset.json`, `guardrails_rail_matrix.json`, `guardrails_resume_qa.json` | same files | none |
 
 ## 6. Frontend module map
@@ -200,7 +200,7 @@ the ingress UI.
 - [ ] Retrieval reads stores only and resolves assistants over HTTP.
 - [ ] `platform-common` is a path dependency of the ingestion backend and of `rag-shared`.
 - [ ] Both backends and retrieval libs consume `shared-contracts` wire/store models, and `scripts/e2e_kp_contract.py` confirms the HTTP wire payload matches.
-- [ ] `otel/grafana/apply.py --dry-run` validates the dashboards and alert rules; collector pipelines match the four routes (Phoenix, Langfuse, Grafana Cloud, feedback).
+- [ ] `otel/grafana/apply.py --dry-run` validates the four dashboards and seven alert rules; collector pipelines match the active routes (Arize AX, Langfuse, Grafana Cloud, feedback), with `traces/grafana` redaction and `noDataState: OK` alerts.
 - [ ] The ingestion frontend routes only the five ingress areas; the retrieval frontend routes the
       full NAV list in `AppLayout.tsx`.
 - [ ] `routes/prompt_libraries.py` and `routes/guard_libraries.py` share `prompt_git.py`, and activation materializes active rows.

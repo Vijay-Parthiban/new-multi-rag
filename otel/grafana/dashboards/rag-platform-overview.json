@@ -21,7 +21,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(rag_chat_duration_milliseconds_count[$__range])) or vector(0)", "legendFormat": "turns"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(clamp_min((rag_chat_duration_milliseconds_count - (rag_chat_duration_milliseconds_count offset $__range)) or rag_chat_duration_milliseconds_count, 0)) or vector(0)", "legendFormat": "turns"}]
     },
     {
       "id": 11,
@@ -31,7 +31,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "ms", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "orange", "value": 20000}, {"color": "red", "value": 45000}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le) (rate(rag_chat_duration_milliseconds_bucket[$__rate_interval])))", "legendFormat": "p95"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le) (clamp_min((rag_chat_duration_milliseconds_bucket - (rag_chat_duration_milliseconds_bucket offset $__range)) or rag_chat_duration_milliseconds_bucket, 0)))", "legendFormat": "p95"}]
     },
     {
       "id": 12,
@@ -41,7 +41,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "decimals": 1, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(rate(rag_chat_chunks_sum[$__rate_interval])) / sum(rate(rag_chat_chunks_count[$__rate_interval]))", "legendFormat": "chunks"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(clamp_min((rag_chat_chunks_sum - (rag_chat_chunks_sum offset $__range)) or rag_chat_chunks_sum, 0)) / sum(clamp_min((rag_chat_chunks_count - (rag_chat_chunks_count offset $__range)) or rag_chat_chunks_count, 0))", "legendFormat": "chunks"}]
     },
     {
       "id": 13,
@@ -51,7 +51,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "blue", "value": null}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(rag_chat_duration_milliseconds_count{trace_mode=\"test\"}[$__range])) or vector(0)", "legendFormat": "test"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(clamp_min((rag_chat_duration_milliseconds_count{trace_mode=\"test\"} - (rag_chat_duration_milliseconds_count{trace_mode=\"test\"} offset $__range)) or rag_chat_duration_milliseconds_count{trace_mode=\"test\"}, 0)) or vector(0)", "legendFormat": "test"}]
     },
     {
       "id": 14,
@@ -61,7 +61,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(rag_chat_duration_milliseconds_count{trace_mode=\"prod\"}[$__range])) or vector(0)", "legendFormat": "prod"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(clamp_min((rag_chat_duration_milliseconds_count{trace_mode=\"prod\"} - (rag_chat_duration_milliseconds_count{trace_mode=\"prod\"} offset $__range)) or rag_chat_duration_milliseconds_count{trace_mode=\"prod\"}, 0)) or vector(0)", "legendFormat": "prod"}]
     },
     {
       "id": 15,
@@ -71,7 +71,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "decimals": 0, "color": {"mode": "thresholds"}, "thresholds": {"mode": "absolute", "steps": [{"color": "green", "value": null}, {"color": "red", "value": 1}]}}, "overrides": []},
       "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "area"},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(increase(rag_llm_errors_total[$__range])) or vector(0)", "legendFormat": "errors"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(clamp_min((rag_llm_errors_total - (rag_llm_errors_total offset $__range)) or rag_llm_errors_total, 0)) or vector(0)", "legendFormat": "errors"}]
     },
     {
       "id": 1,
@@ -81,7 +81,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "reqps", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 15}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(rate(rag_chat_duration_milliseconds_count[$__rate_interval]))", "legendFormat": "turns"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum(clamp_min((rag_chat_duration_milliseconds_count - (rag_chat_duration_milliseconds_count offset 1m)) or rag_chat_duration_milliseconds_count, 0)) / 60", "legendFormat": "turns"}]
     },
     {
       "id": 2,
@@ -92,8 +92,8 @@
       "fieldConfig": {"defaults": {"unit": "ms", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.50, sum by (le) (rate(rag_chat_duration_milliseconds_bucket[$__rate_interval])))", "legendFormat": "p50"},
-        {"refId": "B", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le) (rate(rag_chat_duration_milliseconds_bucket[$__rate_interval])))", "legendFormat": "p95"}
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.50, sum by (le) (clamp_min((rag_chat_duration_milliseconds_bucket - (rag_chat_duration_milliseconds_bucket offset $__rate_interval)) or rag_chat_duration_milliseconds_bucket, 0)))", "legendFormat": "p50"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le) (clamp_min((rag_chat_duration_milliseconds_bucket - (rag_chat_duration_milliseconds_bucket offset $__rate_interval)) or rag_chat_duration_milliseconds_bucket, 0)))", "legendFormat": "p95"}
       ]
     },
     {
@@ -104,7 +104,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "ms", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le, trace_mode) (rate(rag_chat_duration_milliseconds_bucket[$__rate_interval])))", "legendFormat": "{{trace_mode}} p95"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le, trace_mode) (clamp_min((rag_chat_duration_milliseconds_bucket - (rag_chat_duration_milliseconds_bucket offset $__rate_interval)) or rag_chat_duration_milliseconds_bucket, 0)))", "legendFormat": "{{trace_mode}} p95"}]
     },
     {
       "id": 3,
@@ -115,8 +115,8 @@
       "fieldConfig": {"defaults": {"unit": "ms", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
       "targets": [
-        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le, stage) (rate(rag_stage_duration_milliseconds_bucket[$__rate_interval])))", "legendFormat": "{{stage}} p95"},
-        {"refId": "B", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.50, sum by (le, stage) (rate(rag_stage_duration_milliseconds_bucket[$__rate_interval])))", "legendFormat": "{{stage}} p50"}
+        {"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le, stage) (clamp_min((rag_stage_duration_milliseconds_bucket - (rag_stage_duration_milliseconds_bucket offset $__rate_interval)) or rag_stage_duration_milliseconds_bucket, 0)))", "legendFormat": "{{stage}} p95"},
+        {"refId": "B", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.50, sum by (le, stage) (clamp_min((rag_stage_duration_milliseconds_bucket - (rag_stage_duration_milliseconds_bucket offset $__rate_interval)) or rag_stage_duration_milliseconds_bucket, 0)))", "legendFormat": "{{stage}} p50"}
       ]
     },
     {
@@ -127,7 +127,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "line", "lineWidth": 2, "fillOpacity": 10}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull"]}, "tooltip": {"mode": "multi"}},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le, retrieval_mode) (rate(rag_chat_chunks_bucket[$__rate_interval])))", "legendFormat": "{{retrieval_mode}} p95"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "histogram_quantile(0.95, sum by (le, retrieval_mode) (clamp_min((rag_chat_chunks_bucket - (rag_chat_chunks_bucket offset $__rate_interval)) or rag_chat_chunks_bucket, 0)))", "legendFormat": "{{retrieval_mode}} p95"}]
     },
     {
       "id": 17,
@@ -137,7 +137,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "right", "values": ["value"]}, "pieType": "donut", "reduceOptions": {"calcs": ["lastNotNull"]}, "tooltip": {"mode": "single"}},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (retrieval_mode, trace_mode) (increase(rag_chat_duration_milliseconds_count[$__range]))", "legendFormat": "{{retrieval_mode}} · {{trace_mode}}"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (retrieval_mode, trace_mode) (clamp_min((rag_chat_duration_milliseconds_count - (rag_chat_duration_milliseconds_count offset $__range)) or rag_chat_duration_milliseconds_count, 0))", "legendFormat": "{{retrieval_mode}} · {{trace_mode}}"}]
     },
     {
       "id": 5,
@@ -147,7 +147,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "bars", "lineWidth": 1, "fillOpacity": 40}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (kind) (increase(rag_llm_errors_total[$__rate_interval])) or vector(0)", "legendFormat": "{{kind}}"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (kind) (clamp_min((rag_llm_errors_total - (rag_llm_errors_total offset $__rate_interval)) or rag_llm_errors_total, 0)) or vector(0)", "legendFormat": "{{kind}}"}]
     },
     {
       "id": 6,
@@ -157,7 +157,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short", "custom": {"drawStyle": "bars", "lineWidth": 1, "fillOpacity": 40}}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]}, "tooltip": {"mode": "multi"}},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (phase, guard) (increase(rag_guardrail_blocks_total[$__rate_interval])) or vector(0)", "legendFormat": "{{phase}} / {{guard}}"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (phase, guard) (clamp_min((rag_guardrail_blocks_total - (rag_guardrail_blocks_total offset $__rate_interval)) or rag_guardrail_blocks_total, 0)) or vector(0)", "legendFormat": "{{phase}} / {{guard}}"}]
     },
     {
       "id": 7,
@@ -167,7 +167,7 @@
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {"defaults": {"unit": "short"}, "overrides": []},
       "options": {"legend": {"displayMode": "table", "placement": "right", "values": ["value"]}, "pieType": "donut", "reduceOptions": {"calcs": ["lastNotNull"]}, "tooltip": {"mode": "single"}},
-      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (trace_mode) (increase(rag_chat_duration_milliseconds_count[$__range]))", "legendFormat": "{{trace_mode}}"}]
+      "targets": [{"refId": "A", "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"}, "expr": "sum by (trace_mode) (clamp_min((rag_chat_duration_milliseconds_count - (rag_chat_duration_milliseconds_count offset $__range)) or rag_chat_duration_milliseconds_count, 0))", "legendFormat": "{{trace_mode}}"}]
     },
     {
       "id": 8,

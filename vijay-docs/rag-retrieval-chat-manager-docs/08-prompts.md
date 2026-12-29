@@ -84,8 +84,11 @@ PROMPT_TEMPLATE_USE_LIBRARIES`.
 | Method | Path | Body | Response |
 |---|---|---|---|
 | `GET` | `/api/prompt-libraries` | optional `?knowledge_product_id=` | `PromptLibrary[]` |
+| `GET` | `/api/prompt-libraries/archived` | — | `PromptLibraryDetail[]` archived with deleted products |
+| `GET` | `/api/prompt-libraries/archived/{library_id}/versions/{version_id}` | — | archived version detail from Git |
 | `POST` | `/api/prompt-libraries` | `{knowledge_product_id, import_template_ids[]}` | `PromptLibraryDetail`, 201 |
 | `GET` | `/api/prompt-libraries/{library_id}` | — | `PromptLibraryDetail` |
+| `DELETE` | `/api/prompt-libraries/{library_id}` | — | 204; archived library only |
 | `POST` | `/api/prompt-libraries/{library_id}/versions` | `{base_version_id, message}` | new `PromptLibraryVersion`, 201 |
 | `GET` | `/api/prompt-libraries/{library_id}/versions/{version_id}` | — | `{version, templates[]}` from Git |
 | `POST` | `/api/prompt-libraries/{library_id}/versions/{version_id}/activate` | — | moves active pointer and materializes active rows |
@@ -198,7 +201,8 @@ append-only; the tag and branch ref track the version's current snapshot:
 
 - A version is an editable snapshot: template edits add Git commits on its branch and move its
   `v<N>` tag to the latest commit; the internal commits remain in Git history. There is no
-  delete-library or delete-version endpoint.
+  delete-version endpoint; `DELETE /api/prompt-libraries/{library_id}` permanently removes an
+  archived library (one whose Knowledge Product was deleted).
 - Editing an inactive version does not affect pipelines or the Pipeline dropdown until that
   version is activated. Editing the active version updates the active cache immediately.
 - Deleting a template from the active version removes its `prompt_templates` row; a pipeline still
@@ -208,9 +212,10 @@ append-only; the tag and branch ref track the version's current snapshot:
   name; a product with an existing library answers `409 PROMPT_LIBRARY_EXISTS`.
 - Prompt content is capped at `PROMPT_TEMPLATE_MAX_BYTES` UTF-8 bytes; commit messages are trimmed
   and capped at 500 characters. No shell or user-controlled repository paths are used.
-- Offline evaluation does not attach prompt templates, so prompt versions do not yet change
-  evaluation scores; turn traces carry version metadata as the prerequisite for per-version
-  evaluation later.
+- Offline evaluation resolves and pins the pipeline's active prompt template on the run
+  (`prompt_template_id`, `name`, `version_no`, `commit_sha`, `system_prompt`), so scores are
+  attributable to a prompt version. Guardrails config is still not applied offline; turn traces
+  carry prompt version metadata for live chat.
 - There is no GitHub remote in this implementation. The local repository is canonical; an
   optional one-way Git mirror/export can be added without changing runtime reads.
 - The old packaged catalog under `/prompts` and its unused frontend helpers remain legacy code;

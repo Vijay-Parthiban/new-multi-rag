@@ -61,7 +61,10 @@ page's `Both` option submits two sequential runs rather than a third stored mode
 ## 7. Honest metrics
 
 A metric with no input is absent with a reason (`no_expected_sources`, `no_reference`,
-`no_reference_contexts`, `no_contexts`, `refusal_row`), and the aggregate carries coverage per
+`no_reference_contexts`, `no_contexts`, `refusal_row`, `tier_fast`, `ragas_disabled`,
+`not_reasoning_strategy`, `not_self_reflective`, `grader_fail_open`, `grader_unavailable`,
+`grounding_unavailable`, `image_evidence_not_in_text_context`, `no_adaptive_queries`,
+`no_expected_pages`, `no_visual_citations`, `route_unavailable`), and the aggregate carries coverage per
 stage. A judge timeout or error is recorded as `judge_timeout` / `judge_error`, counted in
 `judge_failures` and `judge_error_rate`, and never disappears from the denominator. Means over
 more than one row carry `stderr_*` and a 95 % interval (`ci95_low_*` / `ci95_high_*`), and the
@@ -120,7 +123,7 @@ active version, so editing an inactive version cannot silently change live pipel
 | Structured ingestion/query | pandas + openpyxl + pyarrow; PostgreSQL read-only SQL | Reuse the product relational store; no separate structured index |
 | Config libraries | Dulwich bare Git repos per Knowledge Product | Versioned edits, diff, activation and audit for prompts and guard configs |
 | Evaluation | RAGAS + DeepEval + deterministic metrics + LiteLLM model catalog | Judge and judge-free metrics, the synthesizer and model-role resolution in one stack |
-| Observability | OpenTelemetry → Phoenix / Langfuse / Grafana Cloud | Full traces to Phoenix/Langfuse, a redacted trace copy, metrics and logs to Grafana Cloud; dashboards and alerts in `otel/grafana/` |
+| Observability | OpenTelemetry → Arize AX / Langfuse / Grafana Cloud | Full traces to Arize AX/Langfuse, a redacted trace copy (including eval query fields), metrics and logs to Grafana Cloud; four dashboards and alerts in `otel/grafana/` |
 
 ## Cross-cutting conventions
 
@@ -146,5 +149,5 @@ active version, so editing an inactive version cannot silently change live pipel
 - [ ] A dataset coverage preview lists what each metric family can score before a run starts.
 - [ ] Judge and rerank aliases are resolved from LiteLLM `/v1/model/info`; replacements are stored on the run.
 - [ ] Guard decisions read `on_fail`; Both mode is two runs.
-- [ ] The collector exports traces, metrics and logs to their backends; Grafana dashboards and alerts apply from `otel/grafana/`.
+- [ ] The collector exports traces, metrics and logs to Arize AX, Langfuse and Grafana Cloud; the four Grafana dashboards and seven alert rules apply from `otel/grafana/`.
 - [ ] React 19 + Vite + TypeScript with the documented client and tokens.

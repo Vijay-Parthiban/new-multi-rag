@@ -101,11 +101,11 @@ Other connection defaults: `qdrant_url` `http://localhost:6333`, `opensearch_url
 
 ## 6. Operations
 
-- **Start**: `scripts/dev.sh` (or compose) brings up api, worker, pathway-worker, web, MinIO, Postgres, Qdrant, OpenSearch and Redis; `migrate` applies Alembic.
+- **Start**: `scripts/dev.sh` brings up the data tier plus api, worker and web; its host subcommands do not start `pathway-worker`, so start the optional poller with `uv run python -m apps.pathway_worker.main` or use compose (the compose stack includes `pathway-worker`); `migrate` applies Alembic.
 - **Health/docs**: `GET /health`, `/docs`, `/openapi.json`.
 - **Observed state**: Overview counters, Fabric Viewer file lists, Knowledge Fabric source status, Knowledge Hub ledger and SSE, destination inspection.
 - **Recovery**: a paused destination keeps its old data and is excluded from `destinations_synced`; resuming it lets the next tick catch up. A product with all destinations paused stops polling. Deleting a product purges every tracked file first.
-- **Migrations**: Alembic under `backend/alembic/versions`; head is `021_structured_strategy`. `020_adaptive_strategy` and `021_structured_strategy` add the later assistant strategies; `016_chunk_config_page_images` adds the later chunk strategies.
+- **Migrations**: Alembic under `backend/alembic/versions`; head is `021_structured_strategy`. `019_image_vision_strategy`, `020_adaptive_strategy` and `021_structured_strategy` add the later assistant strategies; `016_chunk_config_page_images` adds the later chunk strategies.
 
 ## 7. Known Limits
 

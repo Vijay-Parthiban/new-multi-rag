@@ -97,8 +97,9 @@ One gate freezes the run button with an `alert alert-warn`:
 
 Every assistant strategy is selectable and accepted by the run route, including `image_vision` and
 `structured`. `image_vision` scores reference/custom metrics and visual citation metrics against
-`expected_sources` pages; text-context judges are skipped with `image_evidence_not_in_text_context`
-rather than scoring page text as evidence.
+`expected_sources` pages; LLM and non-LLM context metrics plus `context_relevance` and
+`response_groundedness` are skipped with `image_evidence_not_in_text_context` rather than scoring
+page text as evidence.
 
 The run panel's **Retrieval** line reads the selected pipeline's chunk count, rerank switch,
 reranker model and top count; when reranking is off it reads "rerank off, all of them reach the
@@ -295,7 +296,7 @@ Custom metrics, computed in-process with no judge and no `ragas_enabled`:
  | `behavior_match` | 1.0 when the answer matches `metadata.expected_behavior` (`refuse_or_abstain` wants an abstention; every other value wants a real answer) |
  | `keypoint_coverage` | fraction of `metadata.keypoints_covered` values present in the answer; absent, not zero, when the row's keypoints are bare tags |
 | `abstention_rate` | 1.0 when the row took the reasoning pattern's `abstained` route, otherwise 0.0 |
-| `route_accuracy` | 1.0 when `adaptive_route` / `route` matches `metadata.expected_route` (`adaptive`, `self_rag`, `corrective`) |
+| `route_accuracy` | 1.0 when `adaptive_route` / `route` matches `metadata.expected_route`: `adaptive` expects `no_retrieval`/`single_step`/`multi_step` (or the `route` fallback), `self_rag`/`corrective` expect `normal`/`abstained` |
 | `adaptive_rounds` | retrieval rounds actually run (`adaptive`) |
 | `subquery_recall` | share of `metadata.expected_subqueries` matched by generated `adaptive_queries` |
 | `sql_valid` | 1.0 when the structured path returned SQL without an execution error |
@@ -344,8 +345,9 @@ absent from the means instead of averaging in as a zero:
  | `not_reasoning_strategy` | grader/grounding/revision strategy metrics | a plain retrieval strategy does not grade passages |
  | `not_self_reflective` | grounding/revision metrics | a corrective strategy does not check or revise grounding |
  | `grader_fail_open` | grader keep/reject metrics | the relevance grader failed open and kept every passage |
+ | `grader_unavailable` | grader keep/reject metrics | the relevance grader produced no verdict |
  | `grounding_unavailable` | grounding/revision metrics | the self-reflective check did not produce a verdict |
-| `image_evidence_not_in_text_context` | passage-reading judge metrics on `image_vision` | visual answers have no text passages; reference, custom and visual citation metrics still run |
+| `image_evidence_not_in_text_context` | LLM and non-LLM context metrics plus `context_relevance` and `response_groundedness` on `image_vision` | visual answers have no text passages; reference, custom and visual citation metrics still run |
 | `route_unavailable` | `route_accuracy` | the pipeline did not expose an adaptive or route result |
 | `no_adaptive_queries` | `subquery_recall` | adaptive ran no subqueries |
 | `no_expected_pages` | `visual_citation_recall`, `visual_citation_precision` | expected sources carry no page number |
@@ -465,8 +467,9 @@ version, commit and rendered `system_prompt` into the stored config.
 
 ## 7. Limits and notes
 
-- `image_vision` rows skip text-context judges (`image_evidence_not_in_text_context`); reference
-  generation, custom checks and visual citation metrics still score. Strategy extension metrics only
+- `image_vision` rows skip LLM/non-LLM context metrics plus `context_relevance` and
+  `response_groundedness` (`image_evidence_not_in_text_context`); reference generation, custom
+  checks and visual citation metrics still score. Strategy extension metrics only
   run when their optional metadata fields are present; gold SQL is compared as text/result data and
   is not executed against the product database.
 - A multi-turn dataset needs an enabled Redis destination on the pipeline's Knowledge Product. A slug

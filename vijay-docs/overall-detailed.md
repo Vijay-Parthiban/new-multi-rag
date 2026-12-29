@@ -1,6 +1,6 @@
 # new-multi-rag — End-to-End Architecture (both projects)
 
-**Last updated:** 2026-12-28
+**Last updated:** 2026-12-29
 
 ## 1. System overview
 
@@ -14,9 +14,10 @@ Two decoupled projects share one data tier:
 | LiteLLM proxy | 4000 | — | The only model gateway for chat, embeddings, rerank and judges |
 
 Infrastructure: Postgres (5432), Redis (6379), Qdrant (6333), MinIO (9000), OpenSearch (9200),
-OTel collector (4317/4318), which fans full traces to Phoenix and Langfuse, a redacted trace copy
+OTel collector (4317/4318), which fans full traces to Arize AX and Langfuse, a redacted trace copy
 plus OTLP metrics and logs to Grafana Cloud, and chat-turn spans back to rag-api. All but the SaaS
 backends and the Grafana provisioning assets are containers declared by the ingestion compose.
+Phoenix Cloud is retired and is no longer an active Docker collector exporter.
 
 ## 2. Ingestion path
 
@@ -103,8 +104,10 @@ backends and the Grafana provisioning assets are containers declared by the inge
 ## 5. Evaluation stack
 
 **Online.** Each chat message is scored on the `eval` queue by the evaluation worker: RAGAS
-faithfulness, answer relevancy and context precision/recall plus chat latency; results land on the
-message trace and the monitoring page.
+faithfulness, answer relevancy and context precision/recall, rerank `mrr`/`ndcg`/`kendall_tau`
+from the pre/post chunk lists, plus chat latency; results land on the message trace and the
+monitoring page. The worker must be started with `python -m eval_worker.main` so its tracing,
+metrics and logs are initialized.
 
 **Offline.** A run selects a pipeline, the Knowledge Product's Core profile for the selected
 Synthetic/Manual source, and one strategy profile of the same source linked to that pipeline
@@ -129,16 +132,24 @@ and row edits are scoped by the synthetic/manual profile/version (Fabric link op
   faithfulness, answer relevancy, answer correctness, semantic similarity, factual correctness,
   BLEU/ROUGE/chrF; custom `behavior_match`/`keypoint_coverage`; latency `p50/p95`.
 - A metric with no input is absent with a reason (`no_expected_sources`, `no_reference`,
-  `no_reference_contexts`, `no_contexts`, `refusal_row`), never a zero. A judge timeout/error is
-  stored as `judge_timeout`/`judge_error` and counted in `judge_failures` / `judge_error_rate`.
-  Coverage per stage, means' `stderr_*`, 95% `ci95_*` and p50/p95 are stored on the aggregate.
+  `no_reference_contexts`, `no_contexts`, `refusal_row`, `tier_fast`, `ragas_disabled`,
+  `not_reasoning_strategy`, `not_self_reflective`, `grader_fail_open`, `grader_unavailable`,
+  `grounding_unavailable`, `image_evidence_not_in_text_context`, `no_adaptive_queries`,
+  `no_expected_pages`, `no_visual_citations`, `route_unavailable`), never a zero. A judge
+  timeout/error is stored as `judge_timeout`/`judge_error` and counted in `judge_failures` /
+  `judge_error_rate`. Coverage per stage, means' `stderr_*`, 95% `ci95_*`, p50/p95 and paired
+  `scopes`/`categories` blocks are stored on the aggregate.
 - A coverage preview (`GET /evaluate/datasets/{id}/coverage`) states per-family full/partial/none
   status and warnings before a run starts; the Offline Evaluation page renders it under the
   dataset-kind radios. Before creating a run, the API resolves judge/rerank roles via LiteLLM
   `GET /v1/model/info` and stores the aliases actually used (and any replacement).
-- Multi-turn rows replay every user turn and score the last answer. Offline runs use the
-  pipeline's retrieval strategy, stores, models and session memory, but not its prompt template or
-  guardrails config (those are scored live or by Guard Evaluation).
+- Multi-turn rows replay every user turn; the last answer plus conversation-level metrics
+  (`conversation_completeness`, `conversation_relevancy`, `knowledge_retention`) are scored.
+  Offline runs use the pipeline's retrieval strategy, stores, models, session memory and active
+  prompt template (pinned as template id/version/commit and `system_prompt` on the run), but not
+  its guardrails config (guardrails are scored live or by Guard Evaluation). Runs support
+  `evaluation_tier` `fast`/`standard`/`deep` and deep-judge diagnostics; `/leaderboard` and
+  `GET /evaluate/runs/{id}/compare` provide paired comparison.
 - `eval_row_concurrency` defaults to 4; each row gets its own judge client/event loop, and rows
   are scored concurrently by the eval worker.
 
@@ -159,7 +170,7 @@ for scripts but are not exposed on the page.
 **Archived records.** Deleting a Knowledge Product calls
 `POST /api/internal/knowledge-products/{kp}/archive`, which stamps `archived_at` on linked prompt
 libraries, guard libraries and synthetic/manual dataset profiles and clears their materialized
-active rows. Normal page pickers exclude archived records; the `Archived` link on Prompts, Guard
+active prompt-template and guard-config rows. Normal page pickers exclude archived records; the `Archived` link on Prompts, Guard
 Config, Guard Evaluation, Dataset Validator, Synthetic Datasets, Uploaded Datasets and Offline
 Evaluation opens `/archived/:section` to inspect versions/datasets and permanently delete them.
 
@@ -179,18 +190,22 @@ Evaluation opens `/archived/:section` to inspect versions/datasets and permanent
 - Host mode: `scripts/dev.sh deps` starts the containers, then one terminal per process
   (`ingestion-api`, `ingestion-worker`, `ingestion-web`, `retrieval-api`, `retrieval-worker`,
   `retrieval-web`, `scraper-api`, `scraper-worker`). Hot reload for the APIs and frontends.
-- On Windows the RQ workers must use `--worker-class rq.worker.SimpleWorker`.
+- On Windows the eval worker entrypoint selects `SimpleWorker` automatically; the scraper worker
+  CLI still needs `--worker-class rq.worker.SimpleWorker`.
 - Exactly one `eval` worker: several workers with different code versions produce inconsistent
   evaluation numbers. Drain its stdout to a file/supervisor (a stalled pipe can block a run), set
   `eval_row_concurrency` (default 4) only after the proxy is shown to hold concurrent judge prompts,
   and restart it after a change to `eval_core`.
 - `uv sync --all-packages` is required in the retrieval backend; the root project has no
   dependencies of its own.
-- Observability: `rag-api` and `eval-worker` call `init_tracing()`, `init_metrics()` and
-  `init_logs()`; collector credentials live in gitignored `otel/.env`; Grafana dashboards/alerts
-  are applied from `otel/grafana/apply.py` (service-account token + Prometheus/Mimir datasource).
+- Observability: `rag-api` and `eval-worker` initialize `init_tracing()`, `init_metrics()` and
+  `init_logs()` (the eval worker via `python -m eval_worker.main`); the collector sends full
+  traces to Arize AX and Langfuse, redacted traces plus metrics/logs to Grafana Cloud, and
+  feedback spans to rag-api. Grafana has four dashboards including `rag-traces` (Tempo) and seven
+  alert rules with `noDataState: OK`; credentials live in gitignored `otel/.env`; assets are
+  applied from `otel/grafana/apply.py` (service-account token + Prometheus/Mimir datasource).
 
-## 8. Known constraints (2026-12-27)
+## 8. Known constraints (2026-12-29)
 
 - The corpus collections are 2048-dimensional; only a 2048-dimension embedding model can write to
   them without a rebuild.
@@ -205,12 +220,14 @@ Evaluation opens `/archived/:section` to inspect versions/datasets and permanent
   `nonllm_context_recall`/`nonllm_context_precision` pair scores `reference_contexts` without the
   judge. `eval_row_concurrency` defaults to 4.
 - Offline evaluation accepts every assistant strategy including `image_vision` and `structured`;
-  `image_vision` skips text-context judges with `image_evidence_not_in_text_context` and scores
-  reference/custom plus visual-citation metrics. Optional strategy extension fields in row metadata
-  drive route, SQL/result, citation and refusal metrics; absent fields are skipped, not zeroed.
-  Offline evaluation scores only the final answer of multi-turn rows and does not apply a pipeline's
-  prompt template or guardrails config. Synthetic rows do not emit `question_type`/`category`
-  metadata, so the per-category aggregate is empty unless `additional_metadata` supplies it.
+  `image_vision` skips LLM/non-LLM context metrics plus `context_relevance`/`response_groundedness`
+  with `image_evidence_not_in_text_context` and scores reference/custom plus visual-citation
+  metrics. Optional strategy extension fields in row metadata drive route, SQL/result, citation
+  and refusal metrics; absent fields are skipped, not zeroed. Offline evaluation scores the last
+  answer plus conversation metrics for multi-turn rows and applies the pipeline's active prompt
+  template (pinned on the run) but not its guardrails config. Synthetic rows do not emit
+  `question_type`/`category` metadata, so the per-category aggregate is empty unless
+  `additional_metadata` supplies it.
 - Uploaded dataset re-upload within a version and dataset/version deletion cascade evaluation runs;
   synthetic Regenerate is copy-on-write. Guardrails datasets have profile/version history but one
   JSON dataset per version; replacing it deletes the previous dataset and its runs. Prompts and guard

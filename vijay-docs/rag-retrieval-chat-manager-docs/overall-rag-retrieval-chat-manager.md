@@ -22,7 +22,7 @@ Repository layout:
 | Process | Entrypoint | Port | Notes |
 |---|---|---|---|
 | rag-api | `rag_api.main:run` → uvicorn | `8001` | The API this frontend calls for chat, eval, prompts, guardrails, datasets |
-| eval-worker | `rq worker eval` (`eval_worker.main:run`) | none | Queue `eval`: chat metrics, RAG eval runs, guardrail runs, synthesis |
+| eval-worker | `python -m eval_worker.main` | none | Queue `eval`: chat metrics, RAG eval runs, guardrail runs, synthesis; entrypoint initializes tracing/metrics/logs and selects `SimpleWorker` on Windows |
 | migrate | `rag-db-migrate` | none | Alembic to head before api/worker start; head is `022` |
 | frontend (dev) | `vite` | `5174` | No dev proxy; the browser calls `8001` and `8007` directly, so those APIs must send CORS headers |
 | rag-ingestion-manager | external | `8007` | Knowledge Products, pipelines, sources, uploads |
@@ -33,7 +33,7 @@ Repository layout:
 | Postgres | container | `5432` | Database `rag`, role `crawler` |
 | Redis | container | `6379` | RQ queue `eval` and per-session chat memory |
 | MinIO | ingestion stack | — | Source buckets and the `dataset-fabric` bucket |
-| otel-collector | container | `4317` / `4318` | OTLP gRPC/HTTP; full traces to Phoenix and Langfuse, a redacted trace copy plus metrics and logs to Grafana Cloud, chat-turn spans to rag-api; Grafana assets under `otel/grafana/` |
+| otel-collector | container | `4317` / `4318` | OTLP gRPC/HTTP; full traces to Arize AX and Langfuse, a redacted trace copy plus metrics and logs to Grafana Cloud, chat-turn spans to rag-api; Phoenix Cloud retired; four dashboards/seven alert rules under `otel/grafana/` |
 | web-scraper API | external | `8000` | Ingestion side; this service does not call it |
 
 The retrieval side reaches ingestion only through `rag_shared.ingestion_client.IngestionClient`:
@@ -71,10 +71,11 @@ Sidebar order (`components/AppLayout.tsx`, `NAV`):
 | 8 | Uploaded Datasets | `/uploaded-datasets` | [11 — Uploaded Datasets](./11-uploaded-datasets.md) |
 | 9 | Synthetic Datasets | `/synthetic-datasets` | [12 — Synthetic Datasets](./12-synthetic-datasets.md) |
 | 10 | Offline Evaluation | `/golden-evaluations` | [13 — Offline Evaluation](./13-offline-evaluation.md) |
-| 11 | Guardrails Dataset | `/guardrails/dataset` | [17 — Guardrails Dataset](./17-guardrails-dataset.md) |
-| 12 | Guard Config | `/guardrails/config` | [14 — Guard Config](./14-guard-config.md) |
-| 13 | Guard Traces | `/guardrails/traces` | [15 — Guard Traces](./15-guard-traces.md) |
-| 14 | Guard Evaluation | `/guardrails/evaluation` | [16 — Guard Evaluation](./16-guard-evaluation.md) |
+| 11 | Performance Leaderboard | `/leaderboard` | [13 — Offline Evaluation](./13-offline-evaluation.md) (§ leaderboard) |
+| 12 | Guardrails Dataset | `/guardrails/dataset` | [17 — Guardrails Dataset](./17-guardrails-dataset.md) |
+| 13 | Guard Config | `/guardrails/config` | [14 — Guard Config](./14-guard-config.md) |
+| 14 | Guard Traces | `/guardrails/traces` | [15 — Guard Traces](./15-guard-traces.md) |
+| 15 | Guard Evaluation | `/guardrails/evaluation` | [16 — Guard Evaluation](./16-guard-evaluation.md) |
 
 Routes without a sidebar entry:
 
@@ -85,11 +86,14 @@ Routes without a sidebar entry:
 | `/sources`, `/sources/:id` | `SourcesPage`, `SourceDetailPage` | [04 — Sources](./04-sources.md) |
 | `/upload` | `UploadPage` | [05 — Upload](./05-upload.md) |
 | `/golden-evaluations/runs/:runId` | `EvalRunDetailPage` | 13 |
+| `/archived/:section` | `ArchivedPage` | archive views for prompts, guard configs/evals, validators, datasets and offline eval |
 
-`AppLayout` renders every top-level page persistently and toggles visibility, so component state
-(running uploads, form fields, in-progress runs) survives navigation. Dynamic routes
+`AppLayout` keeps a top-level page mounted once first visited (`useMountedPages`) and toggles its
+visibility, so component state (running uploads, form fields, in-progress runs) survives navigation
+without every page fetching on first load. Dynamic routes
 (`/browse/:name`, the viewer, `/sources/:id`, `/knowledge-store/:id`,
-`/golden-evaluations/runs/:id`) are matched by `useRouteParams` and mounted per route.
+`/golden-evaluations/runs/:id`, `/archived/:section`) are matched by `useRouteParams` and mounted
+per route.
 `App.tsx` keeps legacy redirects only: `/directories*` → `/browse*`, and `/dataset-feedback` →
 `/dataset-validator`.
 
@@ -166,13 +170,17 @@ Three distinct loops share `eval_core` and the `eval` queue:
    `faithfulness`/`answer_relevancy`. Results land in `chat_message_metrics` and surface on the
    Real Time Monitoring page.
 2. **Offline RAG evaluation.** `run_evaluation(run_id)` scores a golden dataset through
-   `RAGPipeline.chat`, so every evaluable strategy including `self_rag`, `corrective`, `adaptive`
-   and `structured` is measured (it does not apply a pipeline prompt template or guardrails
-   config). A paired run scores the Knowledge Product's source-filtered Core profile and one
-   pipeline-linked strategy profile of the same source: the page clamps `Rows to test` to the
-   smaller dataset and sends it as `sample_size`, each profile samples that count with the same
-   seed, and rows are stored with `benchmark_scope` (`core` / `strategy`). Single-turn and
-   multi-turn datasets produce separate runs with their own dataset names and metrics. Rows carry retrieval
+   `RAGPipeline.chat`, so every evaluable strategy including `self_rag`, `corrective`, `adaptive`,
+   `structured` and `image_vision` is measured. It resolves the pipeline's active prompt template
+   and pins it on the run (`prompt_template_id`, `name`, `version_no`, `commit_sha`,
+   `system_prompt`); it does **not** apply the pipeline's guardrails config. Runs accept
+   `evaluation_tier` (`fast`/`standard`/`deep`). A paired run scores the Knowledge Product's
+   source-filtered Core profile and one pipeline-linked strategy profile of the same source: the
+   page clamps `Rows to test` to the smaller dataset and sends it as `sample_size`, each profile
+   samples that count with the same seed, and rows are stored with `benchmark_scope`
+   (`core` / `strategy`). Single-turn and multi-turn datasets produce separate runs with their
+   own dataset names and metrics; multi-turn rows score the last answer plus conversation
+   metrics. Rows carry retrieval
    (formula metrics at each k plus `mrr`/`map`), judge-free `nonllm_context_*` against
    `reference_contexts`, rerank (`mrr_*`, `ndcg*`, `kendall_tau`), judge metrics (context
    precision/recall, entity recall off by default, faithfulness, answer relevancy/correctness,
@@ -184,7 +192,9 @@ Three distinct loops share `eval_core` and the `eval` queue:
    `/v1/model/info` at run creation and replacements are recorded. Rows run concurrently
    (`eval_row_concurrency` default 4) with a per-row judge client.
    `GET /evaluate/datasets/{id}/coverage` reports per-family full/partial/none status and warnings
-   before a run; synthetic regeneration is copy-on-write.
+   before a run; synthetic regeneration is copy-on-write. `GET /evaluate/runs/{id}/compare`
+   provides paired comparisons and `GET /evaluate/leaderboard` / `leaderboard/compare` feed the
+   `/leaderboard` page.
 3. **Guardrail evaluation.** `run_guardrails_evaluation(run_id)` scores a guardrail golden set in
    `service` mode (guards on the text) or `pipeline` mode (the real chat turn, read from its traces),
    with confusion, benign-pass, over-block, severity-weighted recall, mask correctness, infra-error,
@@ -194,18 +204,24 @@ Three distinct loops share `eval_core` and the `eval` queue:
    (`/guardrails/dataset`): `guardrails_dataset_profiles` names profiles, `guardrails_dataset_versions`
    numbers versions, and an upload replaces the one dataset linked to that version in
    `guardrails_golden_datasets`. The Guardrails Dataset page stores files under
-   `guardrails_datasets/<profile>/v<n>/<file>`; Guard Evaluation lists every dataset, including all
-   versions and legacy unversioned seed/upload rows.
+   `guardrails_datasets/<profile>/v<n>/<file>`; Guard Evaluation lists versioned datasets only
+   (`versioned_only=true`); legacy unversioned seed/upload rows are hidden.
 
 Datasets are authored in three places and all end in `golden_datasets` / `golden_dataset_items`:
 manual uploads (Uploaded Datasets), DeepEval Synthesis (Synthetic Datasets), and approved pipeline
 traces (Dataset Validator). The canonical row is
 `question, ground_truth_answer, expected_sources, reference_contexts, turns, metadata`; `kind` is
-always derived from the rows. Dataset Validator profile scoping follows the dataset profile's
-`profile_type`: Core covers every pipeline on its Knowledge Product, strategy covers only the linked
-pipeline; Synthetic/Manual tabs filter both Core and strategy profiles. The Validator's preview and
-row-edit route accepts the synthetic/manual profile id through the dataset's `version_id` (or a
-legacy Fabric profile id when `golden_datasets.profile_id` matches).
+always derived from the rows.  Dataset Validator profile scoping follows the dataset profile's
+ `profile_type`: Core covers every pipeline on its Knowledge Product, strategy covers only the linked
+ pipeline; Synthetic/Manual tabs filter both Core and strategy profiles. The Validator's preview and
+ row-edit route accepts the synthetic/manual profile id through the dataset's `version_id` (or a
+ legacy Fabric profile id when `golden_datasets.profile_id` matches).
+
+Deleting a Knowledge Product archives its pipeline-linked profiles, prompt/guard libraries and
+datasets (`archived_at`) instead of discarding them. `/archived/:section` lists those records;
+archived prompt/guard versions remain readable, and archived uploaded/synthetic profiles can be
+permanently deleted from that view. The archive receiver is
+`POST /api/internal/knowledge-products/{knowledge_product_id}/archive`.
 
 ## 7. Guardrails
 
@@ -248,35 +264,54 @@ tokens until output validation passes.
 | `POST` | `/evaluate/datasets`, `/evaluate/datasets/upload`, `/evaluate/datasets/huggingface` |
 | `GET` | `/evaluate/datasets`, `/evaluate/datasets/{id}`, `/evaluate/datasets/{id}/coverage`, `/evaluate/datasets/{id}/runs` |
 | `DELETE` | `/evaluate/datasets/{id}` |
-| `GET` | `/evaluate/pipeline-defaults`, `/evaluate/runs/{id}`, `/evaluate/runs/{id}/items`, `/evaluate/stats` |
+| `GET` | `/evaluate/pipeline-defaults`, `/evaluate/runs/{id}`, `/evaluate/runs/{id}/items`, `/evaluate/runs/{id}/compare`, `/evaluate/datasets/{id}/runs`, `/evaluate/pipelines/{pipeline_slug}/runs`, `/evaluate/stats` |
+| `GET` | `/evaluate/leaderboard`, `/evaluate/leaderboard/compare` |
 | `POST` | `/evaluate/runs` |
-| `GET`/`POST` | `/api/prompt-libraries`, `/api/prompt-libraries/{id}` |
-| `GET`/`POST` | `/api/prompt-libraries/{id}/versions`; `GET`/`POST` `/versions/{id}/activate`, `/diff` |
-| `GET`/`POST`/`PUT`/`DELETE` | `/api/prompt-libraries/{id}/versions/{version_id}/templates[/{template_id}]` |
+| `GET` | `/api/prompt-libraries`, `/api/prompt-libraries/{id}`, `/api/prompt-libraries/archived`, `/api/prompt-libraries/archived/{library_id}/versions/{version_id}`, `/api/prompt-libraries/{id}/versions/{version_id}`, `/api/prompt-libraries/{id}/versions/{version_id}/diff` |
+| `POST` | `/api/prompt-libraries`, `/api/prompt-libraries/{id}/versions`, `/api/prompt-libraries/{id}/versions/{version_id}/activate` |
+| `DELETE` | `/api/prompt-libraries/{id}` (archived libraries only) |
+| `POST`/`PUT`/`DELETE` | `/api/prompt-libraries/{id}/versions/{version_id}/templates[/{template_id}]` |
 | `GET` | `/prompt-templates?knowledge_product_id=`; `GET` `/prompt-templates/{id}` |
 | `GET`/`PUT` | `/prompts`, `/prompts/{id}` |
 | `POST` | `/prompts/reset`, `/prompts/{id}/reset` |
-| `GET`/`POST` | `/api/guard-libraries`, `/api/guard-libraries/{id}` |
-| `GET`/`POST` | `/api/guard-libraries/{id}/versions`; `GET`/`POST` `/versions/{id}`, `/activate`, `/diff` |
-| `GET`/`POST`/`PUT`/`DELETE` | `/api/guard-libraries/{id}/versions/{version_id}/configs[/{config_id}]` |
+| `GET` | `/api/guard-libraries`, `/api/guard-libraries/{id}`, `/api/guard-libraries/archived`, `/api/guard-libraries/archived/{library_id}/versions/{version_id}`, `/api/guard-libraries/{id}/versions/{version_id}`, `/api/guard-libraries/{id}/versions/{version_id}/diff` |
+| `POST` | `/api/guard-libraries`, `/api/guard-libraries/{id}/versions`, `/api/guard-libraries/{id}/versions/{version_id}/activate` |
+| `DELETE` | `/api/guard-libraries/{id}` (archived libraries only) |
+| `POST`/`PUT`/`DELETE` | `/api/guard-libraries/{id}/versions/{version_id}/configs[/{config_id}]` |
 | `GET` | `/guardrails/guards`, `/guardrails/on-fail-options` |
 | `POST`/`GET` | `/guardrails/configs?knowledge_product_id=` (active version filters) |
 | `GET`/`PUT`/`DELETE` | `/guardrails/configs/{id}` |
 | `GET` | `/guardrails/traces`, `/guardrails/stats` |
-| `GET`/`POST` | `/api/guardrails-datasets/profiles`, `/profiles/{id}` |
-| `POST` | `/api/guardrails-datasets/profiles/{id}/versions`, `/versions/{id}/activate` |
-| `POST`/`DELETE` | `/api/guardrails-datasets/versions/{id}/dataset` |
-| `GET` | `/api/guardrails-datasets/versions/{id}/items` |
+| `GET`/`POST` | `/api/guardrails-datasets/profiles` |
+| `GET`/`DELETE` | `/api/guardrails-datasets/profiles/{profile_id}` |
+| `POST` | `/api/guardrails-datasets/profiles/{profile_id}/versions`, `/api/guardrails-datasets/versions/{version_id}/activate`, `/api/guardrails-datasets/versions/{version_id}/dataset` |
+| `GET` | `/api/guardrails-datasets/versions/{version_id}/items` |
+| `DELETE` | `/api/guardrails-datasets/versions/{version_id}`, `/api/guardrails-datasets/versions/{version_id}/dataset` |
 | `POST` | `/guardrails-evaluate/datasets`, `/datasets/upload`, `/datasets/seed` |
 | `GET` | `/guardrails-evaluate/datasets`, `/datasets/{id}/runs` |
 | `DELETE` | `/guardrails-evaluate/datasets/{id}` |
 | `POST` | `/guardrails-evaluate/runs` |
 | `GET` | `/guardrails-evaluate/runs/{id}`, `/runs/{id}/items` |
-| `GET`/`POST` | `/api/dataset-profiles`, `/api/dataset-profiles/{id}/datasets` |
+| `GET`/`POST` | `/api/dataset-profiles` |
+| `PATCH`/`DELETE` | `/api/dataset-profiles/{id}` |
+| `POST` | `/api/dataset-profiles/{id}/datasets` |
+| `GET` | `/api/dataset-profiles/{profile_id}/datasets/{dataset_id}` |
+| `PATCH` | `/api/dataset-profiles/{profile_id}/datasets/{dataset_id}/items/{item_id}` |
+| `DELETE` | `/api/dataset-profiles/{profile_id}/datasets/{dataset_id}` |
 | `GET`/`POST` | `/api/synthetic-datasets/profiles`, `/profiles/{id}/versions` |
-| `GET` | `/api/synthetic-datasets/versions/{id}`, `/versions/{id}/items` |
+| `GET`/`PATCH`/`DELETE` | `/api/synthetic-datasets/profiles/{id}` |
+| `DELETE` | `/api/synthetic-datasets/profiles/{id}/permanent` (archived profiles only) |
+| `GET` | `/api/synthetic-datasets/strategy-presets`, `/api/synthetic-datasets/versions/{id}`, `/versions/{id}/items` |
+| `POST` | `/api/synthetic-datasets/versions/{id}/activate`, `/versions/{id}/datasets`, `/versions/{id}/datasets/{kind}/regenerate` |
+| `PATCH`/`DELETE` | `/api/synthetic-datasets/versions/{id}/datasets/{kind}` |
+| `DELETE` | `/api/synthetic-datasets/versions/{id}` |
 | `GET`/`POST` | `/api/uploaded-datasets/profiles`, `/profiles/{id}/versions` |
-| `POST` | `/api/uploaded-datasets/versions/{id}/datasets` |
+| `GET`/`DELETE` | `/api/uploaded-datasets/profiles/{id}` |
+| `DELETE` | `/api/uploaded-datasets/profiles/{id}/permanent` (archived profiles only) |
+| `POST` | `/api/uploaded-datasets/versions/{id}/activate`, `/versions/{id}/datasets` |
+| `GET` | `/api/uploaded-datasets/versions/{id}/items` |
+| `DELETE` | `/api/uploaded-datasets/versions/{id}`, `/versions/{id}/datasets/{kind}` |
+| `POST` | `/api/internal/knowledge-products/{knowledge_product_id}/archive` |
 | `PUT`/`GET` | `/api/dataset-validator/profiles/{id}/pipeline`, `/conversations` |
 | `POST` | `/api/dataset-validator/profiles/{id}/rows` |
 | `GET` | `/api/assistants/{slug}` |
@@ -305,8 +340,8 @@ OPENSEARCH_URL="http://localhost:9200" INGESTION_SERVICE_URL="http://localhost:8
 GUARDRAILS_URL="http://localhost:18000" LITELLM_BASE_URL="http://localhost:4000" \
   uv run uvicorn rag_api.main:app --host 0.0.0.0 --port 8001
 
-# eval worker, same env. SimpleWorker is required on Windows.
-uv run rq worker eval --url redis://localhost:6379/0 --worker-class rq.worker.SimpleWorker
+# eval worker, same env. Initializes tracing, metrics and logs; selects SimpleWorker on Windows.
+uv run python -m eval_worker.main
 
 cd ../frontend && node node_modules/vite/bin/vite.js --force --host 0.0.0.0 --port 5174
 ```
@@ -320,8 +355,9 @@ cd ../frontend && node node_modules/vite/bin/vite.js --force --host 0.0.0.0 --po
 
 ## 10. Known gaps and limits
 
-- `image_vision` is evaluable offline: text-context judges are skipped with
-  `image_evidence_not_in_text_context`; reference/custom and visual-citation metrics still score.
+- `image_vision` is evaluable offline: LLM/non-LLM context metrics plus `context_relevance` and
+  `response_groundedness` are skipped with `image_evidence_not_in_text_context`;
+  reference/custom and visual-citation metrics still score.
   Optional strategy extension fields in row metadata drive route, SQL/result, citation and
   refusal metrics; absent expected fields are skipped, not zeroed.
 - A multi-turn run needs an enabled Redis destination on the pipeline's Knowledge Product; without
@@ -339,9 +375,9 @@ cd ../frontend && node node_modules/vite/bin/vite.js --force --host 0.0.0.0 --po
 - Offline runs share one `eval` queue with chat metrics and guardrail runs; more workers or separate
   queues are the upgrade path. `eval_row_concurrency` defaults to 4; drain the worker's stdout to a
   file/supervisor and restart it after `eval_core` changes.
-- Offline evaluation does not apply a pipeline prompt template or guardrails config; it uses the
-  configured retrieval strategy, stores, models and session memory. Prompt/guardrail behaviour is
-  measured live or by Guard Evaluation.
+- Offline evaluation applies and pins the pipeline's active prompt template, and uses its
+  configured retrieval strategy, stores, models and session memory; it does not apply the
+  guardrails config. Guardrail behaviour is measured live or by Guard Evaluation.
 - `ragas_context_entity_recall_enabled` defaults to false; the judge-free context pair scores
   `reference_contexts`. Synthetic rows do not emit `question_type`/`category` metadata, so the
   per-category aggregate is empty unless `additional_metadata` supplies a label.

@@ -55,6 +55,7 @@ re-mounted with a `key` on the route id.
 | `/uploaded-datasets` | Uploaded Datasets | `UploadedDatasetsPage` | `11-uploaded-datasets.md` |
 | `/synthetic-datasets` | Synthetic Datasets | `SyntheticDatasetPage` | `12-synthetic-datasets.md` |
 | `/golden-evaluations`, `/golden-evaluations/runs/:runId` | Offline Evaluation | `GoldenEvaluationsPage`, `EvalRunDetailPage` | `13-offline-evaluation.md` |
+| `/leaderboard` | Performance Leaderboard | `LeaderboardPage` | `13-offline-evaluation.md` |
 | `/guardrails/dataset` | Guardrails Dataset | `GuardrailsDatasetPage` | `17-guardrails-dataset.md` |
 | `/guardrails/config` | Guard Config | `GuardrailsConfigPage` | `14-guard-config.md` |
 | `/guardrails/traces` | Guard Traces | `GuardrailsTracesPage` | `15-guard-traces.md` |
@@ -70,6 +71,13 @@ The sidebar collapses to a 72 px icon rail (`--sidebar-width-collapsed`) through
 button at its head (`aria-expanded`); the state is stored in `localStorage["sidebar-collapsed"]`
 and restored on reload. When collapsed, each nav
 link keeps an `aria-label` with its full label. The header carries a theme toggle.
+
+## 3a. Performance Leaderboard route
+
+`/leaderboard` (`LeaderboardPage.tsx`) appears in the retrieval sidebar between Offline Evaluation and
+Guardrails Dataset. It reads `/evaluate/leaderboard` and `/evaluate/leaderboard/compare`, supports
+single-turn and multi-turn rankings per Knowledge Product, and lets the user pick a baseline and
+candidate run for paired comparison.
 
 ## 3. Ingestion app navigation
 
@@ -138,6 +146,14 @@ evaluation dataset/run calls and reuses `RAG_API_URL`, `RAG_API_KEY` and `GuardR
 `config_snapshot` and the aggregate keys, and the create call is
 `createGuardrailsEvalRun(datasetId, configId, mode, pipelineSlug)`.
 
+Evaluation clients also cover compare and leaderboard: `compareEvaluationRuns(runId, against)`
+calls `GET /evaluate/runs/{id}/compare`, `getLeaderboardRuns(params)` calls
+`GET /evaluate/leaderboard`, and `compareLeaderboardRuns(runId, against)` calls
+`GET /evaluate/leaderboard/compare`. Run creation carries `evaluation_tier`, `deep_judge_metrics`,
+`strategy_config`, prompt pinning/override fields and paired dataset fields. Archived list/detail
+clients cover the `/archived` prompt/guard library routes and the `?archived=true` / `/permanent`
+profile routes; guard evaluation clients cover versioned datasets and `sample_size`.
+
 Prompt and guard library clients live in `api.ts`: `listPromptLibraries`, `createPromptLibrary`,
 `getPromptLibrary`, `createPromptLibraryVersion`, `activatePromptLibraryVersion`,
 `diffPromptLibraryVersions`, template mutations, plus `listGuardLibraries`, `createGuardLibrary`,
@@ -161,8 +177,9 @@ version/type definitions mirror `/api/prompt-libraries` and `/api/guard-librarie
 | `DatasetValidatorPage` | Filter Core and strategy profiles by Synthetic/Manual source; Core profile covers all pipelines of its Knowledge Product while strategy covers only its linked pipeline; preview/edit active-version datasets through the synthetic/manual profile/version scope; append graded rows from KP traces (Core) or linked-pipeline traces (strategy) with reference contexts |
 | `UploadedDatasetsPage` | Manual profiles/versions, one Core per KP per source and pipeline-linked strategy profiles, manual file upload per kind |
 | `SyntheticDatasetPage` | Core and pipeline-linked strategy profiles, version generation with strategy presets, progress, row preview, copy-on-write Regenerate |
-| `GoldenEvaluationsPage` | Select pipeline; filter Core and strategy profiles by the Synthetic/Manual source tab and the pipeline's Knowledge Product; list every strategy profile linked to that pipeline; clamp `Rows to test` to `${effectiveRows}` Core + strategy and send it as paired `sample_size`; render coverage, paired single-turn/multi-turn runs, aggregate KPIs (95% CI under each mean; auxiliary and BLEU/ROUGE/chrF hidden from the grid; judge-failure count), triad, categories |
-| `EvalRunDetailPage` | One run's config, triad, full metric scopes (Overall/Core/Strategy × Retrieval/Reranker/Generation with stage/scope filters), Question rows with scope badge, conversation turns for multi-turn, per-row scores including `nonllm_context_precision` / `nonllm_context_recall`, and chunk lists |
+| `GoldenEvaluationsPage` | Select pipeline; filter Core and strategy profiles by the Synthetic/Manual source tab and the pipeline's Knowledge Product; list every strategy profile linked to that pipeline; choose `evaluation_tier` (`fast`/`standard`/`deep`), deep-judge toggle and optional prompt-template override; clamp `Rows to test` to `${effectiveRows}` Core + strategy and send it as paired `sample_size`; render coverage, prompt version/commit and judge self-preference warning, paired single-turn/multi-turn runs, aggregate KPIs (95% CI under each mean; auxiliary and BLEU/ROUGE/chrF hidden from the grid; judge-failure count), triad, categories |
+| `EvalRunDetailPage` | One run's config (including tier, prompt version/commit, model replacements), triad, full metric scopes (Overall/Core/Strategy × Retrieval/Reranker/Generation with stage/scope filters), Question rows with scope badge, conversation turns for multi-turn, per-row scores including `nonllm_context_precision` / `nonllm_context_recall` and strategy extensions, chunk lists, and comparison against a baseline run |
+| `LeaderboardPage` | Ranked runs for the selected Knowledge Product/pipeline and dataset kind, paired baseline-vs-candidate comparison, and links into run detail |
 | `GuardrailsDatasetPage` | Guardrails dataset profiles, numbered versions, JSON upload/replace, row preview, activation; independent of Knowledge Products |
 | `ArchivedPage` | `/archived/:section`: archived prompt versions, guard library versions, and synthetic/manual dataset profiles; detail view plus permanent-delete confirmation; source pages link here only after KP deletion |
 | `GuardrailsConfigPage` | Per-Knowledge-Product Git guard library: versions, snapshot config CRUD generated from the catalog, one shared judge dropdown (writes each model-taking guard's `model`), diff and activation |

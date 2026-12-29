@@ -97,11 +97,12 @@ LiteLLM proxy.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/api/synthetic-datasets/strategy-presets` | Strategy generation presets |
-| `GET` | `/api/synthetic-datasets/profiles` | Profiles |
+| `GET` | `/api/synthetic-datasets/profiles` | Profiles (`?archived=true` lists profiles archived with a deleted product) |
 | `POST` | `/api/synthetic-datasets/profiles` | Create (`name`, `description`, `knowledge_product_id`, `profile_type`, `pipeline_slug` for strategy) |
 | `PATCH` | `/api/synthetic-datasets/profiles/{id}` | Rename or re-describe |
 | `GET` | `/api/synthetic-datasets/profiles/{id}` | Profile with versions and datasets |
-| `DELETE` | `/api/synthetic-datasets/profiles/{id}` | Delete profile, versions, datasets and objects |
+| `DELETE` | `/api/synthetic-datasets/profiles/{id}` | Delete or archive profile (versions, datasets and objects) |
+| `DELETE` | `/api/synthetic-datasets/profiles/{id}/permanent` | Permanently delete an archived profile |
 | `POST` | `/api/synthetic-datasets/profiles/{id}/versions` | Create version (`kinds`, `single`, `multi`, `model`) |
 | `GET` | `/api/synthetic-datasets/versions/{id}` | One version with progress |
 | `POST` | `/api/synthetic-datasets/versions/{id}/activate` | Make active |
@@ -112,6 +113,9 @@ LiteLLM proxy.
 | `DELETE` | `/api/synthetic-datasets/versions/{id}/datasets/{kind}` | Delete one kind and its rows |
 | `GET` | `/api/synthetic-datasets/versions/{id}/items?kind=&limit=&offset=` | Generated rows |
 | `GET` | `/api/knowledge-products/config/litellm-models?model_kind=chat` | Model list (`8007`) |
+
+After version create, activate or delete, the page reloads the profile so the version rail reflects
+the updated versions and active marker.
 
 Client functions in `api.ts`: `listSyntheticProfiles`, `createSyntheticProfile`,
 `updateSyntheticProfile`, `getSyntheticProfile`, `deleteSyntheticProfile`, `createSyntheticVersion`,

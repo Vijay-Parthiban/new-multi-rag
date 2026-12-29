@@ -77,11 +77,14 @@ heavier than needed).
 **Context:** zeros averaged into a KPI lie: a run with no expected sources looked like a retriever
 that scored nothing.
 **Decision:** a metric with a missing input is omitted and recorded in the block's `skipped` map
-with `no_expected_sources`, `no_reference`, `no_reference_contexts`, `no_contexts` or
-`refusal_row`; a judge timeout or error is stored as `judge_timeout`/`judge_error` and counted in
-`judge_failures`/`judge_error_rate`; the aggregate stores coverage per stage plus `stderr_*` and
-95 % intervals for means; the page says "Not scored". The dataset coverage preview states before a
-run which metric families the rows can support.
+with `no_expected_sources`, `no_reference`, `no_reference_contexts`, `no_contexts`, `refusal_row`,
+`tier_fast`, `ragas_disabled`, `not_reasoning_strategy`, `not_self_reflective`, `grader_fail_open`,
+`grader_unavailable`, `grounding_unavailable`, `image_evidence_not_in_text_context`,
+`no_adaptive_queries`, `no_expected_pages`, `no_visual_citations` or `route_unavailable`; a judge
+timeout or error is stored as `judge_timeout`/`judge_error` and counted in
+`judge_failures`/`judge_error_rate`; the aggregate stores coverage per stage, `categories`,
+`scopes` for paired runs, plus `stderr_*` and 95 % intervals for means; the page says "Not scored".
+The dataset coverage preview states before a run which metric families the rows can support.
 **Consequences:** dashboards show what was measured and how uncertain the means are; averages
 cover only the rows that had the input; a failed judge metric is visible rather than hidden.
 **Alternatives:** treat missing as zero (rejected: dishonest), drop the row (rejected: hides
@@ -203,7 +206,7 @@ poor coverage (rejected: import-time blocking hides partial datasets).
 old chat/judge names); a run failed late, after retrieval, and looked like an evaluator bug.
 **Decision:** run creation calls `eval_core.model_catalog.resolve_model` against LiteLLM
 `GET /v1/model/info` (300 s cache) for the judge and rerank roles. Unserved aliases fall back to
-`og-hy4-flash` / `nvidia-nemotron-3.5-rerank-8b` and the replaced name is stored on the run.
+`og-muse-ember-1.1` / `nvidia-nemotron-3.5-rerank-8b` and the replaced name is stored on the run.
 `ragas_context_entity_recall_enabled` defaults to false and `eval_row_concurrency` defaults to 4.
 **Consequences:** retired aliases do not waste a run; the run explains which model actually scored;
 judge-free context metrics cover the ground lost by disabling the slow entity-recall call. A proxy
@@ -241,17 +244,27 @@ every regenerate create a new version (rejected: users wanted a fresh dataset in
 
 ## ADR-020 — Grafana Cloud observability with redaction, GenAI spans and versioned dashboards
 
-**Status:** accepted (2026-12-15).
+**Status:** accepted (2026-12-15); updated 2026-12-29 for Arize AX, expanded redaction and
+  first-sample-safe queries.
 **Context:** Phoenix and Langfuse covered trace inspection, but the team needed metrics, logs,
 dashboards and alerts in Grafana Cloud without sending prompt/answer text to a shared backend.
-**Decision:** the collector fans full traces to Phoenix/Langfuse, a redacted trace copy (`attributes/redact`
-removes prompt/answer attributes) plus OTLP metrics and logs to Grafana Cloud, and chat spans to
-rag-api. The apps emit low-cardinality metrics (`rag.*`, `eval.*`, `gen_ai.client.*`), redacted and
-truncated logs, and `chat <model>` GenAI CLIENT spans. Dashboards, alert rules and `apply.py` live in
-`otel/grafana/` and are applied idempotently.
+Phoenix Cloud was later retired; Arize AX replaced it as the active full-trace backend.
+**Decision:** the collector fans full traces to Arize AX (`otlp_grpc/arize`) and Langfuse, a
+redacted trace copy (`attributes/redact` removes `input.value`, `output.value`,
+`langfuse.trace.input`, `langfuse.trace.output`, `langfuse.observation.input`,
+`langfuse.observation.output`, `openinference.span.kind`, `rag.session.transcript`,
+`eval.effective_query`, `latency.effective_query`,
+`langfuse.observation.metadata.effective_query` and `eval.raw_ragas`) plus OTLP metrics and logs to
+Grafana Cloud, and chat spans to rag-api. The apps emit low-cardinality metrics (`rag.*`, `eval.*`,
+`gen_ai.client.*`), redacted and truncated logs, and `chat <model>` GenAI CLIENT spans. Four
+dashboards (`rag-platform-overview`, `rag-genai-llm`, `rag-offline-evaluation`, `rag-traces`),
+seven alert rules and `apply.py` live in `otel/grafana/` and are applied idempotently. Metric
+queries use per-series clamped deltas so the first exported sample counts; rate panels use a
+1-minute delta/60; alert rules keep `noDataState: OK` for idle traffic.
 **Consequences:** latency/token/error/guardrail/eval signals are queryable in Grafana; prompts and
 answers never leave the redacted trace path to Grafana; the collector/env must be configured (`otel/.env`)
-and apply needs a Grafana service-account token plus a Prometheus/Mimir datasource.
+and apply needs a Grafana service-account token plus Prometheus/Mimir (and Tempo for the Traces
+dashboard). Phoenix Cloud endpoints are no longer active.
 **Alternatives:** send full traces to Grafana (rejected: data exposure), build dashboards by hand in
 the UI (rejected: drift, no review), keep metrics only in Phoenix/Langfuse (rejected: no alerting
 stack).
@@ -393,6 +406,51 @@ and explicit permanent deletion.
 out of normal pickers; permanent deletion is a separate confirmed action.
 **Alternatives:** cascade delete (rejected: destructive), leave orphan rows active (rejected:
 stale pickers), soft-delete without a viewer (rejected: no way to inspect or purge).
+
+## ADR-028 — Evaluation tiers, deep diagnostics and full prompt pinning
+
+**Status:** accepted (2026-12-28).
+**Context:** every offline run paid for slow judge calls even when the operator needed a fast
+deterministic check, deep diagnostics were hidden deployment flags, and a run did not record the
+prompt version that produced its answers.
+**Decision:** `EvalRunConfig.evaluation_tier` is `fast` (deterministic retrieval/non-LLM checks,
+LLM judge keys skipped with `tier_fast`), `standard` (core judge suite, respecting
+`deep_judge_metrics`) or `deep` (forces context-entity recall and deep diagnostics). Run creation
+resolves the pipeline's active prompt template (or explicit `prompt_template_id`) and pins
+`prompt_template_id`, `name`, `version_no`, `commit_sha` and `system_prompt` on the run; the worker
+passes `system_prompt` into `PipelineConfig` but still excludes the pipeline guardrails config.
+Multi-turn rows add conversation-level judge metrics (`conversation_completeness`,
+`conversation_relevancy`, `knowledge_retention`) over the generated transcript. Run comparison
+(`GET /evaluate/runs/{id}/compare`) and the Performance Leaderboard (`/leaderboard`) compare paired
+rows with bootstrap intervals/permutation p-values.
+**Consequences:** fast runs avoid judge cost while recording why metrics are absent; standard/deep
+runs stay comparable only when tier and pinned prompt are recorded; a prompt change now changes an
+offline score and is visible in the run; guardrail behaviour still needs live or Guard Evaluation.
+**Alternatives:** keep judge calls always-on (rejected: slow/expensive), store triggers in a
+separate prompt-version table only (rejected: run config would lose the exact system prompt), score
+only the last answer (rejected: misses conversation failures).
+
+## ADR-029 — Worker telemetry entrypoint and first-sample-safe dashboards
+
+**Status:** accepted (2026-12-29).
+**Context:** the retrieval eval worker was often started with the generic `rq worker` CLI, which
+bypassed `eval_worker.main:run()`, so `init_metrics()`/`init_logs()` never ran and eval metrics
+never reached Grafana. Also, Prometheus `increase()`/`rate()` returned zero for a counter or
+histogram observed for the first time after an event, hiding low-traffic turns, eval rows and
+alerts.
+**Decision:** `python -m eval_worker.main` is the canonical eval-worker command; it initializes
+tracing, metrics and logs and selects `SimpleWorker` on Windows. `scripts/dev.sh`,
+`scripts/run-worker.sh` and the run docs use it. Grafana range totals and quantiles use per-series
+clamped deltas `clamp_min((metric - (metric offset ...)) or metric, 0)`; rate panels use a 1-minute
+delta divided by 60; alerts use fixed-window deltas and `noDataState: OK`; counters use
+`or vector(0)` where absence means zero.
+**Consequences:** eval metrics and logs flow whenever the documented worker entrypoint is used;
+the first event after restart counts in dashboards and alerts; idle dashboards/alerts do not raise
+false `DatasourceNoData`. A direct `rq worker` invocation remains possible but loses metrics/logs.
+**Alternatives:** patch each metric recorder to initialize lazily (rejected: hides startup/config
+errors and misses logs), keep `increase()` and document the first-event blind spot (rejected:
+alerts on failed eval rows need the first failure), set alerts to fire on `NoData` (rejected:
+idle traffic would page).
 
 ## Recreate checklist
 

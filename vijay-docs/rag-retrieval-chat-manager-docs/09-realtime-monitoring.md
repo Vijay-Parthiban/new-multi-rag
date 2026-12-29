@@ -9,9 +9,13 @@ latencies and stage scores, read from one endpoint: `GET /chat/stats?limit=N`. I
 manual-refresh table, not a live stream.
 
 Traces themselves are stored in Postgres as rows, and the OpenTelemetry side is export-only. The
-collector fans the full span stream out to Phoenix and Langfuse, and a redacted copy to Grafana
-Cloud: the `input.value`/`output.value` and Langfuse input/output attributes are deleted on that
-pipeline, so Grafana shows latency and metadata but never prompt or answer text.
+collector fans the full span stream out to Arize AX and Langfuse, and a redacted copy to Grafana
+Cloud: the `traces/grafana` pipeline deletes `input.value`, `output.value`, `langfuse.trace.input`,
+`langfuse.trace.output`, `langfuse.observation.input`, `langfuse.observation.output`,
+`openinference.span.kind`, `rag.session.transcript`, `eval.effective_query`,
+`latency.effective_query`, `langfuse.observation.metadata.effective_query` and `eval.raw_ragas`.
+Grafana shows latency, token counts, scores and metadata, never prompt or answer text. Phoenix Cloud
+is retired; Arize AX is the active OpenInference backend.
 
 The application also exports OTLP **metrics** to the same collector, which forwards them to Grafana
 Cloud's Prometheus: `rag.chat.duration`, `rag.stage.duration` (retrieve/rerank/generate),
@@ -31,7 +35,10 @@ trace and span ids, so a log row links to its trace; a filter redacts bearer tok
 `OTEL_LOGS_ENABLED=false` turns the export off.
 
 There is no detail route under `/evaluations`. Per-message metrics are reached from the Chat page
-(`GET /chat/messages/{id}/metrics`); a trace is read in Phoenix or Langfuse through the header links.
+(`GET /chat/messages/{id}/metrics`); a trace is read in Arize AX or Langfuse through the header
+links. The header button is still labelled `Open Phoenix` and reads `VITE_PHOENIX_URL`; its default
+`https://app.phoenix.arize.com` is the retired Phoenix Cloud app, so point `VITE_PHOENIX_URL` at
+Arize AX (or remove/relabel the button in a frontend change).
 
 ## 2. UI layout and sections
 
@@ -62,7 +69,8 @@ There is no detail route under `/evaluations`. Per-message metrics are reached f
 - Config column: `retrieval_mode`, `rerank_enabled` (Yes/No) and `generation_model` when set.
 - Score bars are green at >= 0.85, blue at >= 0.65, red below.
 - Controls: view toggle (Latency default), `Limit` 10/20/50/100 (default 20), `Refresh`, and the
-  two backend links. `VITE_LANGFUSE_TRACES_URL` and `VITE_PHOENIX_URL` are read at build time.
+  two backend links. `VITE_LANGFUSE_TRACES_URL` and the legacy `VITE_PHOENIX_URL` are read at build
+  time; the Phoenix label/URL predates the Arize AX switch.
 - States: error alert, `Loading...`, `No stats available for the selected limit.`
 
 ## 3. API endpoints used
@@ -130,6 +138,9 @@ agentic strategies, `generate_text` / `generate_vision` / `generate_fusion` / `g
 A batched `OTLPSpanExporter` ships to the collector; `HTTPXClientInstrumentor` nests LiteLLM, Qdrant
 and OpenSearch calls under the active span. No sampler is configured, so every created span is
 exported. `force_flush` is called at the end of a chat turn and by the worker before it exits.
+The eval worker must be started with `python -m eval_worker.main`; that entrypoint initializes
+tracing, metrics and logs and selects `SimpleWorker` on Windows. The bare `rq worker` CLI bypasses
+that telemetry setup, so eval metrics and logs are lost even though the worker runs jobs.
 
 Spans emitted by application code: `rag.chat`, `rag.chat.stream`, `rag.pipeline.metrics`,
 `rag.session` and `rag.chat.turn`.
@@ -138,7 +149,7 @@ Spans emitted by application code: `rag.chat`, `rag.chat.stream`, `rag.pipeline.
 production, the safe default. The mode is a span attribute (`deployment.environment`,
 `rag.trace_mode`) and a stored column. `turn_tags()` adds the memory state, producing
 `test-session`, `test-stateless`, `prod-session` or `prod-stateless`; both the Langfuse array
-encoding and the Phoenix JSON-string encoding are written.
+encoding and the OpenInference/Arize `tag.tags` JSON-string encoding are written.
 
 **Session traces.** With Redis enabled, one trace id is derived arithmetically from the session UUID
 (`trace_id = uuid.bytes`, `root_id = uuid.bytes[:8]`), so every turn of a conversation lands in one
@@ -147,13 +158,16 @@ carries `rag.session_trace: true`. Ending the session writes one `rag.session` r
 `rag.chat.turn` child per pair, `rag.session.turns` and `rag.session.transcript`.
 
 **Collector.** `otel/otel-collector-config.yaml` receives OTLP on `4317` (gRPC) and `4318` (HTTP)
-and applies `memory_limiter`, resource attributes and `batch` before four pipelines:
-`traces` → `debug`, Phoenix and Langfuse with full spans; `traces/grafana` → `attributes/redact`
-(removes prompt/answer attributes) → Grafana Cloud; `traces/feedback` → filter keeping only
-`rag.chat`/`rag.chat.stream` → rag-api `POST /otlp/v1/traces`; `metrics` and `logs` → `debug` and
-Grafana Cloud. All credentials come from `otel/.env` (gitignored); `otel/.env.example` is the
-template. Dashboards and alert rules are declared in `otel/grafana/` and applied with
-`python otel/grafana/apply.py` (see `otel/grafana/README.md`).
+and applies `memory_limiter`, resource attributes and `batch` before five pipelines:
+`traces` → `debug`, Arize AX (`otlp_grpc/arize`, full spans) and Langfuse; `traces/grafana` →
+`attributes/redact` (the content-key list above) → Grafana Cloud; `traces/feedback` → filter keeping
+only `rag.chat`/`rag.chat.stream` → rag-api `POST /otlp/v1/traces`; `metrics` → `debug` and Grafana
+Cloud; `logs` → `debug` and Grafana Cloud. All credentials come from `otel/.env` (gitignored);
+`otel/.env.example` is the template. Four dashboards (`rag-platform-overview`, `rag-genai-llm`,
+`rag-offline-evaluation`, `rag-traces`) and seven alert rules are declared in `otel/grafana/` and
+applied with `python otel/grafana/apply.py` (see `otel/grafana/README.md`). Metric panels use
+per-series clamped delta queries so the first exported sample counts, per-second panels use a
+1-minute delta / 60, and alerts keep `noDataState: OK`.
 
 ## 5. Data and configuration touched
 
@@ -166,11 +180,15 @@ template. Dashboards and alert rules are declared in `otel/grafana/` and applied
 | OTel metrics | export only | — |
 | OTel logs | export only | — |
 
-`VITE_LANGFUSE_TRACES_URL` and `VITE_PHOENIX_URL` are build-time settings; the collector endpoints
-are `LANGFUSE_OTLP_ENDPOINT`, `LANGFUSE_AUTH_HEADER`, `PHOENIX_OTLP_ENDPOINT`, `PHOENIX_API_KEY`,
-`PHOENIX_PROJECT_NAME`, `GRAFANA_OTLP_ENDPOINT` and `GRAFANA_AUTH_HEADER` in `otel/.env`. The Grafana
-header is `Basic <base64(instanceId:token)>`; an SDK (not the collector) needs `Basic%20` instead of
-the space.
+`VITE_LANGFUSE_TRACES_URL` and the legacy `VITE_PHOENIX_URL` are build-time settings (the latter
+still drives the header's `Open Phoenix` link; its default Phoenix Cloud URL is retired). The active
+collector endpoints are `ARIZE_OTLP_ENDPOINT`, `ARIZE_API_KEY`, `ARIZE_SPACE_ID`,
+`ARIZE_PROJECT_NAME`, `LANGFUSE_OTLP_ENDPOINT`, `LANGFUSE_AUTH_HEADER`,
+`GRAFANA_OTLP_ENDPOINT` and `GRAFANA_AUTH_HEADER` in `otel/.env`; `PHOENIX_*` keys are legacy and
+unused by the Docker collector. The backend also reads `ARIZE_MODEL_ID` and `ARIZE_PROJECT_NAME`
+from its own `.env` for `model_id`/`arize.project.name` resource attributes. The Grafana header is
+`Basic <base64(instanceId:token)>`; an SDK (not the collector) needs `Basic%20` instead of the
+space.
 
 ## 6. Limits and notes
 
@@ -195,3 +213,8 @@ the space.
   needs `GRAFANA_URL` plus a Grafana service-account token (`dashboards:write`, `folders:write`,
   `alert.rules:write`, `datasources:read`). A `glc_…` grafana.com Cloud API key is not accepted by
   the stack API. Run `python otel/grafana/apply.py --dry-run` to validate the bundled assets offline.
+  The bundled assets are four dashboards (Overview, GenAI / LLM, Offline Evaluation, Traces) and
+  seven alert rules; `rag-traces` needs Tempo, and dashboards use `overwrite: true` while
+  `X-Disable-Provenance` is sent for alert rules/contact points.
+- The `Open Phoenix` UI link is a known legacy label; actual traces go to Arize AX and Langfuse.
+  Update `VITE_PHOENIX_URL` to the Arize AX URL or relabel the button separately.

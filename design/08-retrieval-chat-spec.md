@@ -116,7 +116,7 @@ executed only in the product schema.
 | Retired-alias handling | A chat turn that pins a retired rerank alias fails loudly at the proxy. Offline run creation resolves the rerank role against LiteLLM `GET /v1/model/info`, falls back to `nvidia-nemotron-3.5-rerank-8b`, and stores `rerank_model_replaced`. The same catalog resolution selects the judge and stores `judge_model_replaced` |
 | Request body | `{model, query, documents}`; `top_n` is added only when `supports_upstream_top_n(model)` |
 | `top_n` rule | `is_vl_rerank_model` matches `nvidia-rerank`, `nemotron`, `rerank-vl`; those NVIDIA NIM models score every document and reject `top_n` |
-| Documents | plain text; an image chunk is its caption, or `{text, image}` for a VL reranker |
+| Documents | plain text; an image chunk's caption is prefixed `[source: <name>; page: <n>]` when known; `{text, image}` is sent only when page bytes are already on the chunk (pipeline hydrates them after rerank) |
 | Response parsing | `rankings[]` with `index`/`logit`, `results[]`/`data[]` with `index`/`relevance_score`, `scores[]`, or a bare list |
 | Ranking | sort by score descending, cut to `top_k`, copy each chunk with `rerank_score` |
 | Noop | keep input order, `rerank_score = retrieval_score`, cut to the supplied `top_k` (the pipeline's `effective_top_k()`) |
@@ -150,13 +150,13 @@ The prompt template is also the behaviour NeMo enforces as `template_scope`. Thi
 
 1. `split_chunks` into text and image chunks.
 2. Text chunks → `_generate_text` with `build_rag_prompt`, model `model or settings.chat_model`.
-3. Image chunks → `_generate_vision` through `VisionGenerator`, model `vision_model or settings.vision_model`; it sends the page images plus the question.
+3. Image chunks → `_generate_vision` through `VisionGenerator`, model `vision_model or settings.vision_model`; labels are `[Image N] Source: <locator>\n<caption>`, the prompt requires `[Image N]` citations, and truncated or empty reasoning responses retry with a larger budget.
 4. Both answers → `_fuse_answers` with `build_fusion_prompt`, model `fusion_model or settings.fusion_model`.
 5. Only one answer → that answer. Neither → `NO_SOURCES_ANSWER`.
 
 Sampling: `max_tokens` and `temperature` always sent; `top_p` and `top_k` only when set, because many OpenAI-compatible providers reject an unknown `top_k`. The vision pass takes only `max_tokens` and `temperature`.
 
-Latency keys: `generate_text`, `generate_vision`, `generate_fusion`, `generate_total`. The pipeline copies `generate_total` into `generate` and adds `retrieve`, `rerank`, `total`.
+Latency keys: `generate_text`, `generate_vision`, `generate_fusion`, `generate_total`, `images` (image loading/hydration). The pipeline copies `generate_total` into `generate` and adds `retrieve`, `rerank`, `total`.
 
 Each text completion in `_generate_text` runs inside `rag_shared.genai.llm_span`: it emits a CLIENT
 span named `chat <model>` with `gen_ai.operation.name`, `gen_ai.provider.name`,
@@ -267,7 +267,7 @@ Frames:
 
 ## 11. Observability: tracing, metrics and logs
 
-Both `rag-api` and `eval-worker` call `init_tracing()`, `init_metrics()` and `init_logs()` in their entrypoints. Each uses OTLP/HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://otel:4318`; a host run uses `http://localhost:4318`). Signals can be disabled individually with `OTEL_TRACING_ENABLED`, `OTEL_METRICS_ENABLED` and `OTEL_LOGS_ENABLED`; a missing collector exports nothing and never fails a turn.
+Both `rag-api` and `eval-worker` call `init_tracing()`, `init_metrics()` and `init_logs()` in their entrypoints. `rag_api.main` runs them in its lifespan; `eval_worker.main:run` runs them before creating the worker, so start it with `python -m eval_worker.main` (which also selects `SimpleWorker` on Windows), not the `rq worker` CLI. Each uses OTLP/HTTP to `OTEL_EXPORTER_OTLP_ENDPOINT` (default `http://otel:4318`; a host run uses `http://localhost:4318`). Signals can be disabled individually with `OTEL_TRACING_ENABLED`, `OTEL_METRICS_ENABLED` and `OTEL_LOGS_ENABLED`; a missing collector exports nothing and never fails a turn.
 
 **Traces.** `rag_shared/tracing.py` emits `rag.chat`, `rag.chat.stream`, `rag.pipeline.metrics`, `rag.session` and `rag.chat.turn`; `rag_shared.genai.llm_span` emits `chat <model>` CLIENT spans with `gen_ai.*` attributes.
 
@@ -290,7 +290,7 @@ The collector/SDK exports these to Grafana Cloud's Prometheus; Grafana's Prometh
 
 **Logs.** `rag_shared/logs.py` attaches an OTLP handler to the root logger, exporting each line to the collector's `/v1/logs` with active trace/span IDs. Before export a filter redacts bearer tokens and `api_key` / `token` / `password` pairs and truncates messages over 8000 characters. Prompts and answers are not logged as a rule.
 
-**Collector fanout.** `otel/otel-collector-config.yaml` has four pipelines: `traces` sends every span to debug, Phoenix and Langfuse; `traces/grafana` strips prompt/answer attributes (`attributes/redact`) and sends the redacted copy to Grafana Cloud; `traces/feedback` keeps `rag.chat` and `rag.chat.stream` for `POST /otlp/v1/traces`; `metrics` and `logs` go to debug and Grafana Cloud. Grafana dashboards and alert rules are declared under `otel/grafana/` (see `design/12-deployment-and-ops.md`).
+**Collector fanout.** `otel/otel-collector-config.yaml` has five pipelines: `traces` sends every span to debug, Arize AX and Langfuse; `traces/grafana` strips content attributes (`attributes/redact` removes input/output values, Langfuse input/output, `openinference.span.kind`, `rag.session.transcript`, `eval.effective_query`, `latency.effective_query`, `langfuse.observation.metadata.effective_query` and `eval.raw_ragas`) and sends the redacted copy to Grafana Cloud; `traces/feedback` keeps `rag.chat` and `rag.chat.stream` for `POST /otlp/v1/traces`; `metrics` and `logs` go to debug and Grafana Cloud. Grafana has four dashboards (`rag-platform-overview`, `rag-genai-llm`, `rag-offline-evaluation`, `rag-traces`) and seven alert rules declared under `otel/grafana/` (see `design/12-deployment-and-ops.md`). Metric panels use per-series delta queries so the first exported sample counts; `noDataState` is `OK`.
 
 ## Recreate checklist
 
@@ -304,4 +304,4 @@ The collector/SDK exports these to Grafana Cloud's Prometheus; Grafana's Prometh
 - [ ] Gate session memory on `cache_redisvl`, keep `{prefix}:memory:{id}`, trim to 20 messages, and rewrite follow-ups with the growth guard.
 - [ ] Persist sessions, messages, traces and pending metrics; enqueue `compute_chat_metrics`; never enqueue for blocked turns.
 - [ ] Emit the `rag.*` spans with the session trace ids and the `test`/`prod` mode; wrap text completions in `llm_span` with GenAI attributes/metrics.
-- [ ] Initialize traces, metrics and logs in both apps; export logs through the redacting/truncating filter and let the collector fan out to Phoenix, Langfuse, Grafana Cloud and rag-api.
+- [ ] Initialize traces, metrics and logs in both apps (the eval worker via `python -m eval_worker.main`); export logs through the redacting/truncating filter and let the collector fan out to Arize AX, Langfuse, Grafana Cloud and rag-api.

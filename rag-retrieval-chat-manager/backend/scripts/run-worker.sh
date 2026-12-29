@@ -3,5 +3,6 @@ set -e
 
 REDIS_URL="${REDIS_URL:-redis://redis:6379/0}"
 QUEUE="${RQ_EVAL_QUEUE:-eval}"
+export REDIS_URL RQ_EVAL_QUEUE="$QUEUE"
 
-exec rq worker "$QUEUE" --url "$REDIS_URL"
+exec python -m eval_worker.main

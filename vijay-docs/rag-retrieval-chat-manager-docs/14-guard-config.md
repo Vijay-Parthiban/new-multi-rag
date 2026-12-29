@@ -94,8 +94,11 @@ Guard libraries (`8001`, prefix `/api/guard-libraries`):
 | Method | Path | Body / response |
 |---|---|---|
 | `GET` | `/api/guard-libraries?knowledge_product_id=` | `GuardLibrary[]` |
+| `GET` | `/api/guard-libraries/archived` | `GuardLibraryDetail[]` archived with deleted products |
+| `GET` | `/api/guard-libraries/archived/{library_id}/versions/{version_id}` | archived version detail from Git |
 | `POST` | `/api/guard-libraries` | `{knowledge_product_id, import_config_ids[]}` → `GuardLibraryDetail`, 201 |
 | `GET` | `/api/guard-libraries/{library_id}` | `GuardLibraryDetail {library, versions, head_version_id}` |
+| `DELETE` | `/api/guard-libraries/{library_id}` | 204; permanently removes an archived library only |
 | `POST` | `/api/guard-libraries/{library_id}/versions` | `{base_version_id?, message}` → new inactive version |
 | `GET` | `/api/guard-libraries/{library_id}/versions/{version_id}` | `{version, configs[]}` from the version snapshot |
 | `POST` | `/api/guard-libraries/{library_id}/versions/{version_id}/activate` | moves active pointer and materializes configs |

@@ -114,8 +114,9 @@ A blocked turn skips generation and stores no memory. `chat_stream` runs the sam
 Each text completion is wrapped in `rag_shared.genai.llm_span`, which emits a `chat <model>` CLIENT
 span with `gen_ai.*` model/finish/token attributes and records the GenAI duration and token
 metrics. The `rag-api` and `eval-worker` processes call `init_tracing()`, `init_metrics()` and
-`init_logs()` at startup; log lines export to the collector redacted (bearer tokens and credential
-pairs) and truncated at 8000 characters.
+`init_logs()` at startup; the eval worker must be started through `python -m eval_worker.main`,
+which initializes all three signals and selects `SimpleWorker` on Windows. Log lines export to the
+collector redacted (bearer tokens and credential pairs) and truncated at 8000 characters.
 
 ## 3. Offline evaluation run
 
@@ -142,7 +143,7 @@ run_evaluation
   └─ per row (ThreadPool, row_concurrency default settings.eval_row_concurrency = 4):
        create_run_item                           evaluation_run_items
        GoldenItemEvaluator.evaluate_item
-         ├─ RAGPipeline.chat (retrieval strategy + models; not prompt template/guardrails)
+         ├─ RAGPipeline.chat (retrieval strategy + models + pinned prompt template; guardrails not applied)
          ├─ compute_retrieval_metrics / compute_rerank_metrics
          │    + nonllm_context_recall / nonllm_context_precision from reference_contexts
          ├─ compute_row_metrics: RAGAS judge calls in one event loop; judge failures recorded
@@ -159,18 +160,21 @@ aggregate_run_metrics → mark_run_completed         evaluation_runs
 | 2 | Start | `run_evaluation` → `mark_run_running` | `evaluation_runs` |
 | 3 | Load rows and sample | `list_dataset_items`, `_sample` | `golden_datasets`, `golden_dataset_items` |
 | 4 | Optional multi-turn replay | `GoldenItemEvaluator._run_conversation`; `SessionMemory.load/append/clear` | Redis session list |
-| 5 | Run the pipeline | `GoldenItemEvaluator.evaluate_item` → `RAGPipeline.chat`; uses strategy/stores/models, not the pipeline's prompt template or guardrails config | Qdrant / OpenSearch / Postgres read |
+| 5 | Run the pipeline | `GoldenItemEvaluator.evaluate_item` → `RAGPipeline.chat`; uses strategy/stores/models and the resolved pinned prompt template, not the pipeline's guardrails config | Qdrant / OpenSearch / Postgres read |
 | 6 | Score retrieval and gold passages | `compute_retrieval_metrics` + `nonllm_context_recall` / `nonllm_context_precision` against `reference_contexts` | none |
 | 7 | Score rerank | `compute_rerank_metrics` (MRR before/after, nDCG, Kendall tau) | none |
 | 8 | Judge wave | `compute_row_metrics` → `calculate_row_metrics_async` gathers retrieval/generation/triad judge calls in one loop; a failed call is recorded as `judge_timeout`/`judge_error` | none |
 | 9 | Dataset-specific checks | `compute_custom_metrics` (behavior match, keypoint coverage) | `golden_dataset_items.metadata` |
-| 10 | Record and trace the row | `save_run_item_result`; `emit_otel_synthetic_trace` → collector | `evaluation_run_items`; OTel → Phoenix/Langfuse/Grafana Cloud (metrics/logs; redacted traces) |
+| 10 | Record and trace the row | `save_run_item_result`; `emit_otel_synthetic_trace` → collector | `evaluation_run_items`; OTel → Arize AX/Langfuse/Grafana Cloud (metrics/logs; redacted traces) |
 | 11 | Aggregate and close | `aggregate_run_metrics` (means + `stderr_*`/`ci95_*`, coverage, skipped union, `judge_failures`, `judge_error_rate`), `mark_run_completed` or `mark_run_failed` | `evaluation_runs` |
 | 12 | Read on the page | `GET /evaluate/runs/{run_id}` → `get_run_progress`, `list_run_item_metrics`, `_run_diagnosis` | `evaluation_runs`, `evaluation_run_items` |
 
 A missing input never becomes a zero: `runner._score` writes `skipped: {metric: reason}` into each
 metric block (reasons include `no_expected_sources`, `no_reference`, `no_reference_contexts`,
-`no_contexts`, `refusal_row`, `judge_timeout`, `judge_error`), and `aggregate_run_metrics` reports
+`no_contexts`, `refusal_row`, `judge_timeout`, `judge_error`, `tier_fast`, `ragas_disabled`,
+`not_reasoning_strategy`, `not_self_reflective`, `grader_fail_open`, `grader_unavailable`,
+`grounding_unavailable`, `image_evidence_not_in_text_context`, `no_adaptive_queries`,
+`no_expected_pages`, `no_visual_citations`, `route_unavailable`), and `aggregate_run_metrics` reports
 coverage beside each mean. `GET /evaluate/datasets/{id}/coverage` runs the pure
 `eval_core.coverage.preview_coverage` over row dicts before a run and returns per-family
 `full`/`partial`/`none` statuses plus warnings; the page renders it under the dataset-kind radios

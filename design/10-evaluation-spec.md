@@ -26,7 +26,7 @@ RQ queue `eval` on Redis; the API enqueues, the worker executes. DB access is sy
 |---|---|---|
 | `question` | string | Required, non-blank |
 | `ground_truth_answer` | string or null | The reference for judge metrics |
-| `expected_sources` | list | `{name, page?}` objects, or strings normalized to them |
+| `expected_sources` | list | `{name, page?}` objects or strings; storage keeps the supplied shape and `source_match.parse_expected_sources` interprets it at scoring time |
 | `reference_contexts` | list[str] | The row's gold passages (real column, migration 017); non-empty strings; a `NONE ...` unanswerable marker is dropped |
 | `turns` | list or null | `{role, content}` with role `user`/`assistant`; must hold one user turn |
 | `metadata` | dict | Free-form; also carries `question_type` / `evolutions`, `category`, `label`, the legacy `reference_context` mirror, and optional strategy extensions (`expected_route`, `expected_subqueries`, `expected_sql`, `expected_result`, `expected_tables`, `expected_columns`) |
@@ -58,8 +58,12 @@ reference would score a run against itself; it is a fallback only when no answer
 scalar key becomes metadata.
 
 Source values: a string or list; `CSR_p5;CSR_p6` splits on `;` and `,`; `N/A`, `none`, `null`,
-`-` mean no source. A `_p<digits>` suffix parses into `{name, page}` so a CSV can carry a page.
-`reference_contexts` accepts a list, a JSON-ish list string, or a string split on blank lines; a
+`-` mean no source. Storage keeps strings such as `CSR_p5`; `source_match.parse_expected_sources`
+splits a `_p<digits>` suffix into `{name, page}` at scoring time. Matching is case-insensitive on
+the normalized basename; a page-less expected source matches any page of that name, while an
+expected page requires the chunk's page to equal it (source metadata `page_index` is 0-based and
+becomes page 1). `reference_contexts` accepts a list, a JSON-ish list string, or a string split on
+blank lines; a
 value starting with `none` (the unanswerable marker) is dropped. A single string is mirrored into
 `metadata.reference_context` for legacy readers; migrate 017 backfills the column from that mirror
 and splits it into separate passages.
@@ -138,10 +142,19 @@ retrieval settings (`retrieval_mode`, `retrieve_limit`, `rerank_enabled`, `reran
 `top_k`), `generation_model`, `k_values` (`[1,3,5,10]`), store names (`collection`,
 `embedding_model`, `sparse_embedding_model`, `rag_strategy`, `opensearch_index`, `pg_schema`,
 `pg_table`), `sample_size` (1-500), `seed`, `row_concurrency` (1-16; default
-`settings.eval_row_concurrency`, **4**), `paired_dataset_id`, `paired_dataset_name`,
-`rag_mode`, `self_corrective_max_loops`, `router_enabled`
-(false for determinism), `judge_model`, `judge_model_replaced`, `rerank_model_replaced`,
-`ragas_enabled` (pinned), `pipeline_slug`, `session_memory_prefix`, `session_memory_ttl_s`.
+`settings.eval_row_concurrency`, **4**), `evaluation_tier` (`fast`/`standard`/`deep`), `paired_dataset_id`,
+`paired_dataset_name`, `primary_dataset_name`, `dataset_scopes`, `strategy_config`,
+`rag_mode`, `self_corrective_max_loops`, `router_enabled` (false for determinism), `judge_model`,
+`judge_model_replaced`, `rerank_model_replaced`, `judge_same_as_generator`, `ragas_enabled`
+(pinned), `deep_judge_metrics` (pinned), `pipeline_slug`, `session_memory_prefix`,
+`session_memory_ttl_s`, and the prompt pinning fields `system_prompt`, `prompt_template_id`,
+`prompt_template_name`, `prompt_version_no`, `prompt_commit_sha`.
+
+Tiers: `fast` sets `ragas_enabled=false` and records judge metrics as skipped with `tier_fast`;
+`standard` runs the core suite and respects `deep_judge_metrics` (default false);
+`deep` enables `ragas_context_entity_recall_enabled` and `ragas_deep_judge_enabled` and adds the
+optional context-entity plus claim-heavy deep diagnostics. `ragas_judge_model` falls back to the
+proxy catalog when its configured alias is unavailable (`og-muse-ember-1.1` today).
 
 `GET /evaluate/datasets/{id}/coverage` is the pre-run check: it calls
 `eval_core.coverage.preview_coverage` over row dicts and returns counts, predicted per-family
@@ -163,24 +176,27 @@ requires a same-kind paired dataset when `paired_dataset_id` is sent. It resolve
 retrieval/embedding settings and session-memory namespace, and resolves
 the judge and rerank roles through `eval_core.model_catalog.resolve_model` against LiteLLM
 `GET /v1/model/info` (cached 300 s): a requested alias the proxy does not serve is replaced by a
-live fallback (`og-hy4-flash` for judge, `nvidia-nemotron-3.5-rerank-8b` for rerank) and
-the replaced name is stored (`judge_model_replaced`, `rerank_model_replaced`). It also pins
-`settings.ragas_enabled` into the run config, creates the `queued` run and enqueues
-`eval_worker.tasks.run_evaluation`. `GET /evaluate/runs/{id}` returns status, progress,
+live fallback (`og-muse-ember-1.1` for judge, `nvidia-nemotron-3.5-rerank-8b` for rerank) and
+the replaced name is stored (`judge_model_replaced`, `rerank_model_replaced`). For a pipeline run
+it resolves the active prompt template (or an explicit `prompt_template_id` request override),
+stores `prompt_template_id`, `prompt_template_name`, `prompt_version_no`, `prompt_commit_sha` and
+the rendered `system_prompt` on the run, pins `evaluation_tier`/`ragas_enabled`/`deep_judge_metrics`,
+creates the `queued` run and enqueues `eval_worker.tasks.run_evaluation`. `GET /evaluate/runs/{id}` returns status, progress,
 `aggregate_metrics` and a `diagnosis` block rebuilt from the stored row metrics; it reads row
 metrics only, not chunk text, because the page polls it every 2.5 s.
 
 Worker flow: mark running; build `KpStores`, `PipelineConfig` and (if named) `SessionMemory`;
 load the items; apply `_sample(size, seed)`; score each row. `evaluate_item` calls
-`RAGPipeline.chat` using the configured retrieval strategy, stores and models. Every row gets
+`RAGPipeline.chat` using the configured retrieval strategy, stores, models and the run's pinned
+`system_prompt` (the pipeline's active prompt template or explicit request override). Every row gets
 its own `PipelineConfig` copy with empty history, so multi-turn replay cannot leak one row's
-conversation into another row. It does **not** apply a pipeline's prompt template or guardrails
-config; guardrails have their own evaluation flow. `_score` computes formula retrieval, rerank,
+conversation into another row. It does **not** apply the pipeline's guardrails config; guardrails
+have their own evaluation flow. `_score` computes formula retrieval, rerank,
 the judge-free `nonllm_context_*` pair, the judge metrics and custom checks; a failed judge call
 is recorded, not silently dropped, and a skipped metric's numeric value is removed rather than
 left in the mean beside its `skipped` entry. Judge scoring uses the standalone
 `effective_query` when a session turn was rewritten. Each row is saved as it finishes and an OTel
-synthetic trace is emitted (traces to Phoenix/Langfuse, a redacted trace copy and metrics/logs to
+synthetic trace is emitted (traces to Arize AX/Langfuse, a redacted trace copy and metrics/logs to
 Grafana Cloud). Rows are independent and run through `ThreadPoolExecutor` at
 `config.row_concurrency or settings.eval_row_concurrency` (`4` by default; `1` = sequential).
 A paired run adds a second same-kind dataset's items, each with `benchmark_scope` `core` or
@@ -189,8 +205,9 @@ each scope separately in metrics and question rows. It samples `sample_size` fro
 the frontend sends the clamped per-profile count. `structured` and `image_vision` are evaluable
 through the normal pipeline path. The Offline Evaluation page shows every assistant strategy; only
 the memory gate can freeze a run (a missing Core/strategy profile shows the profile-required
-warning). For `image_vision`, text-context judges receive empty contexts and are recorded as skipped
-with `image_evidence_not_in_text_context`; reference, custom and visual-citation metrics still run.
+warning). For `image_vision`, LLM/non-LLM context metrics plus `context_relevance` and
+`response_groundedness` are recorded as skipped with `image_evidence_not_in_text_context`;
+reference, custom and visual-citation metrics still run.
 Each row's asyncio event loop gets its own `AsyncOpenAI` judge client and closes it when the
 loop ends, so concurrent worker threads do not share one httpx pool across loops. The run
 completes with `aggregate_run_metrics`, or fails with the error text.
@@ -207,19 +224,23 @@ waves: `compute_row_metrics` gathers retrieval, generation and triad together. T
 | Retrieval (judge-free) | `nonllm_context_recall`, `nonllm_context_precision` | retrieved contexts + `reference_contexts` |
 | Rerank | `kendall_tau` | pre/post chunk lists |
 | Rerank | `mrr_before`, `mrr_after`, `mrr`, `mrr_delta`, `mrr_before_at_k`, `ndcg`, `ndcg_at_{k}` (k != 5) | `expected_sources` |
-| Judge retrieval | `context_precision`, `context_recall`, `context_entity_recall` (last is gated by `settings.ragas_context_entity_recall_enabled`, default false) | contexts + reference |
-| Judge generation | `faithfulness`, `answer_relevancy`, `answer_correctness` (also `accuracy`), `semantic_similarity`, `factual_correctness`, `bleu`, `rouge`, `chrf` | contexts for `faithfulness`; question + answer for `answer_relevancy`; reference for correctness/similarity/factual/BLEU/ROUGE/chrF (these run without contexts) |
+| Judge retrieval | `context_precision`, `context_recall`, `context_entity_recall` (last is enabled by `evaluation_tier="deep"` or `settings.ragas_context_entity_recall_enabled`, default false) | contexts + reference |
+| Judge generation | `faithfulness`, `answer_relevancy`, `answer_correctness` (also legacy `accuracy`), `semantic_similarity`, `factual_correctness`, `bleu`, `rouge`, `chrf` | contexts for `faithfulness`; question + answer for `answer_relevancy`; reference for correctness/similarity/factual/BLEU/ROUGE/chrF (these run without contexts) |
+| Deep diagnostics | `context_utilization`, `noise_sensitivity_relevant`, `noise_sensitivity_irrelevant` | only when `deep_judge_metrics=true` or `evaluation_tier="deep"` |
+| Conversation | `conversation_completeness`, `conversation_relevancy`, `knowledge_retention` | multi-turn generated transcript (user/assistant turns); scored even when the final answer alone is not enough |
 | Triad | `context_relevance`, `response_groundedness`, `answer_relevancy` | question + answer for `answer_relevancy`; contexts for the other two; no reference |
+| Reasoning strategy | `abstention_rate`, `grader_keep_rate`, `grader_reject_rate`, `grounding_rate`, `revision_rate` | `self_rag`/`corrective` route, grader counts, grounding verdict and revision flag |
 | Custom | `behavior_match`, `keypoint_coverage` | `metadata.expected_behavior`, `metadata.keypoints_covered` |
-| Strategy extension | `route_accuracy` (`adaptive`/`self_rag`/`corrective`); `adaptive_rounds`, `subquery_recall` (`adaptive`); `sql_valid`, `sql_exact_match`, `execution_accuracy`, `table_recall`, `column_recall` (`structured`); `visual_citation_recall`, `visual_citation_precision` (`image_vision`; precision uses answer `Image N` citations, recall checks reranked visual evidence); `over_refusal_rate`, `under_refusal_rate` | optional metadata fields in the table below; absent expected fields are skipped, not zeroed |
-| Timing | `retrieve_ms`, `rerank_ms`, `generate_ms`, `total_ms` | pipeline stage timings |
+| Strategy extension | `route_accuracy` (`adaptive`/`self_rag`/`corrective`; adaptive values `no_retrieval`/`single_step`/`multi_step`, self-reflective `normal`/`abstained`); `adaptive_rounds`, `subquery_recall` (`adaptive`); `sql_valid`, `sql_exact_match`, `execution_accuracy`, `table_recall`, `column_recall` (`structured`); `visual_citation_recall`, `visual_citation_precision` (`image_vision`; precision uses answer `Image N` citations, recall checks reranked visual evidence); `over_refusal_rate`, `under_refusal_rate` | optional metadata fields in the table below; absent expected fields are skipped, not zeroed |
+| Timing | `retrieve_ms`, `rerank_ms`, `generate_ms`, `grade_ms`, `grounding_ms`, `revise_ms`, `total_ms` | pipeline stage timings; reasoning stages appear when the strategy reports them |
+| Token usage | `prompt_tokens`, `completion_tokens`, `total_tokens` | provider `usage` copied from the pipeline latency map when > 0 |
 
 Strategy extension inputs (`metadata`; JSON/JSONL top-level keys fold into `metadata`, CSV cells
 arrive as strings):
 
 | Field | Used by | Metric |
 |---|---|---|
-| `expected_route` | `adaptive`, `self_rag`, `corrective` | `route_accuracy` against `adaptive_route` or `route` |
+| `expected_route` | `adaptive`: `no_retrieval`, `single_step`, `multi_step`; `self_rag`/`corrective`: `normal`, `abstained` | `route_accuracy` against `adaptive_route` or `route` |
 | `expected_subqueries` | `adaptive` | `subquery_recall` against `adaptive_queries`; `adaptive_rounds` always reports rounds run |
 | `expected_sql` | `structured` | `sql_exact_match` (whitespace/case/semicolon and identifier quoting normalised); `sql_valid` reports execution validity |
 | `expected_result` | `structured` | `execution_accuracy` (order-insensitive row comparison against `structured_rows`) |
@@ -230,8 +251,9 @@ Relevance is chunk-level, so one file can match several chunks. `map`'s divisor 
 `max(expected_count, hits)`; bare `ndcg` is the k=5 value stored chat traces read.
 `answer_relevancy` needs embeddings; its failure loses only the embedding metrics.
 `behavior_match` is one column for every row, so its mean means one thing; `keypoint_coverage`
-is absent when the row lists tags instead of phrases. `effective_query` is a string and the
-aggregate skips it.
+is absent when the row lists tags instead of phrases. `route` is stored as a string (`normal` /
+`abstained` or the adaptive route) for detail/diagnostics and the aggregate skips it.
+`effective_query` is also a string and is skipped by the aggregate.
 
 `nonllm_context_recall` and `nonllm_context_precision` use RAGAS `NonLLMContextRecall` /
 `NonLLMContextPrecisionWithReference` over a pure text comparison (`rapidfuzz`), so they run even
@@ -251,22 +273,35 @@ A metric with missing input is absent with a reason, never zero:
 | `no_reference` | `context_precision`, `context_recall`, `context_entity_recall`, `answer_correctness`, `semantic_similarity`, `factual_correctness`, `bleu`, `rouge`, `chrf` |
 | `no_reference_contexts` | `nonllm_context_recall`, `nonllm_context_precision` |
 | `no_contexts` | Every metric that reads retrieved passages: LLM/non-LLM context precision/recall, `faithfulness`, `context_relevance`, `response_groundedness` |
-| `refusal_row` | Those same passage-reading metrics when `metadata.expected_behavior == "refuse_or_abstain"` |
+| `refusal_row` | Those same passage-reading metrics, including `nonllm_context_recall`/`nonllm_context_precision`, when `metadata.expected_behavior == "refuse_or_abstain"` |
 | `judge_timeout` | The metric whose judge call timed out |
 | `judge_error` | The metric whose judge call raised or returned an invalid/parseable response |
-| `image_evidence_not_in_text_context` | Passage-reading judge metrics on `image_vision`: the answer is visual, so empty text contexts are not scored |
+| `tier_fast` | Every LLM judge metric (retrieval, generation, triad, conversation, deep) when `evaluation_tier="fast"` disables judges |
+| `ragas_disabled` | Every RAGAS judge metric when `ragas_enabled=false` outside the fast tier |
+| `not_reasoning_strategy` | Grader/grounding/revision strategy metrics on plain retrieval strategies |
+| `not_self_reflective` | Grounding/revision metrics when a corrective strategy does not check or revise grounding |
+| `grader_fail_open` | Grader keep/reject metrics when the relevance grader failed open and kept every passage |
+| `grader_unavailable` | Grader keep/reject metrics when the grader produced no verdict |
+| `grounding_unavailable` | Grounding/revision metrics when the self-reflective check produced no verdict |
+| `image_evidence_not_in_text_context` | LLM and non-LLM context metrics plus `context_relevance`/`response_groundedness` on `image_vision`: visual answers have no text passages |
 | `route_unavailable` | `route_accuracy` when the pipeline result has no route |
 | `no_adaptive_queries` | `subquery_recall` when adaptive ran no subqueries |
 | `no_expected_pages` | `visual_citation_recall`, `visual_citation_precision` when expected sources carry no page |
 | `no_visual_citations` | `visual_citation_precision` when the answer cites no `Image N` reference |
 | `incorrect_label` | LLM context precision/recall when the row is labelled `incorrect` |
 | `unanswerable_category` | LLM context precision/recall when the row category is `out_of_corpus` or `unanswerable` |
-| `ragas_disabled` | every RAGAS judge metric when the run has `ragas_enabled=false` outside the fast tier |
 
 Context precision and recall are also skipped for `label == "incorrect"` and for category
 `out_of_corpus` or `unanswerable`, where the whole retrieval judge block is empty. Reasons are
 stored in each block as `skipped: {key: reason}`. A static missing-input reason wins over a judge
 failure for the same metric, because that metric was never attempted.
+
+`image_evidence_not_in_text_context` overrides passage-reading metric scores on
+`image_vision` (LLM/non-LLM context precision/recall, `context_relevance`,
+`response_groundedness`); reference-based generation, custom and visual-citation metrics still run.
+`evaluation_tier="deep"` forces `ragas_context_entity_recall_enabled` and
+`ragas_deep_judge_enabled`; `standard` respects the deployment defaults; `fast` records every
+LLM judge key under `tier_fast`.
 
 **Coverage preview.** `GET /evaluate/datasets/{id}/coverage` returns
 `items_total`, `rows_with_ground_truth`, `rows_with_expected_sources`,
@@ -282,7 +317,8 @@ failure for the same metric, because that metric was never attempted.
 
 `eval_core.coverage.preview_coverage(rows)` is a pure function over row dicts. Warnings say how
 many rows lack expected sources, lack a ground-truth answer, lack reference contexts, and how many
-rows use turns (final answer only). The Offline Evaluation page fetches it on dataset selection
+rows use turns (the warning text still says final answer only, although multi-turn scoring also
+emits conversation metrics). The Offline Evaluation page fetches it on dataset selection
 and renders counts and warning alerts under the dataset-kind radios. Nothing is blocked: the
 preview only states what the dataset can score.
 
@@ -297,8 +333,9 @@ and a mean of 40 must not read the same — and `skipped[stage]` is the union of
 those by failed plus scored judge metrics (from `JUDGE_METRIC_KEYS`), so a run with half its judge
 grading missing cannot look clean. `categories` repeats the shape per `metadata.question_type`
 (falling back to `category`) with its own coverage and `item_count`; a row with neither is left
-out. The result also carries `item_count` and the run `config` (including resolved judge/rerank
-models and any `*_model_replaced`).
+out. `scopes` repeats the shape per `benchmark_scope` (`core` / `strategy`) for paired runs, with
+the same stage means, `coverage`, `skipped` and `item_count`. The result also carries `item_count`
+and the run `config` (including resolved judge/rerank models and any `*_model_replaced`).
 
 The Offline Evaluation KPI grid hides `stderr_*`, `ci95_*` and BLEU/ROUGE/chrF from the card
 list: it prints the 95 % interval under a mean and keeps the string-overlap proxies in the stored
@@ -315,9 +352,11 @@ score is `unknown`, never a pass.
 
 `_run_conversation` generates one session id, loads memory before each user turn, calls
 `pipeline.chat`, appends the user/assistant pair to memory and records the transcript; it
-clears the session in `finally` (a failed clear expires on TTL). Only the last turn is scored,
-so `question` equals the last user turn, and `generated_turns` holds the transcript the page
-pairs with `metadata.expected_turns` by index. The Redis path is the production one.
+clears the session in `finally` (a failed clear expires on TTL). The single-turn metrics score
+the last turn (`question` equals the last user turn), and `generated_turns` holds the transcript
+the page pairs with `metadata.expected_turns` by index. When turns were generated, the judge
+also scores `conversation_completeness`, `conversation_relevancy` and `knowledge_retention` over
+that transcript and merges them into the generation block. The Redis path is the production one.
 
 ## 12. Synthetic generation
 
@@ -402,10 +441,10 @@ in `raw_ragas`. Read paths: `GET /chat/messages/{id}/metrics`, `GET /chat/stats?
 
 ## 15. Current limits
 
-- `image_vision` skips text-context judges (`image_evidence_not_in_text_context`); reference/custom and visual citation metrics still score.
+- `image_vision` skips LLM/non-LLM context metrics and `context_relevance`/`response_groundedness` (`image_evidence_not_in_text_context`); reference/custom and visual citation metrics still score. Its run uses `generation_model` as the vision model.
 - Strategy extension metrics run only when their optional metadata fields are present. Gold SQL is compared as text/result data and is not executed; `execution_accuracy` compares returned rows with `expected_result`.
-- Multi-turn rows replay every user turn but only the final answer is scored; conversation-level metrics are not implemented.
-- Offline evaluation applies the pipeline's retrieval strategy, stores, models and session memory, but not its prompt template or guardrails config. Prompt/guardrail behaviour is only measured live and by Guard Evaluation.
+- Multi-turn rows replay every user turn; the last answer plus conversation-level metrics are scored. Conversation-level metrics require generated turns and are skipped on single-turn rows.
+- Offline evaluation applies the pipeline's retrieval strategy, stores, models, session memory and active prompt template (pinned on the run); it does not apply the pipeline's guardrails config. Guardrails are measured live or by Guard Evaluation.
 - `rag_mode`, `self_corrective_max_loops` and `router_enabled` remain in `EvalRunConfig` but are not `PipelineConfig` fields, so they have no effect.
 - A multi-turn run needs an enabled Redis destination on the Knowledge Product; without one it runs stateless.
 - Synthetic rows do not emit `question_type` or `category` in `_base_metadata`, so the per-category aggregate is empty unless `additional_metadata` supplies a label.
@@ -417,7 +456,7 @@ in `raw_ragas`. Read paths: `GET /chat/messages/{id}/metrics`, `GET /chat/stats?
 - [ ] Implement the contract (including the `reference_contexts` column, migration 017 and legacy `reference_context` mirror/splitting), aliases, metadata folding, mixed-kind rejection and JSONL output.
 - [ ] Create the dataset, profile and version tables with `version_id` linkage; accept all six sources; implement copy-on-write synthetic regeneration and validator trace enrichment.
 - [ ] Implement run creation, LiteLLM model-role resolution, coverage preview, enqueue and the polling response.
-- [ ] Implement the worker row loop with per-row saves, sampling and `ThreadPoolExecutor` (default concurrency 2).
-- [ ] Implement every metric in section 8 (including judge-free `nonllm_context_*` and strategy extension metrics) with its input requirement and skip reason; record `judge_timeout`/`judge_error`.
-- [ ] Compute `mean_*` with `stderr_*`/`ci95_*`, `p50_*`, `p95_*`, coverage, skipped, `judge_failures`/`judge_error_rate`, categories and the diagnosis block.
-- [ ] Implement multi-turn replay, the DeepEval synthesizer, the validator builder and the online metrics.
+- [ ] Implement the worker row loop with per-row saves, sampling and `ThreadPoolExecutor` (default concurrency 4).
+- [ ] Implement every metric in section 8 (including judge-free `nonllm_context_*`, conversation, reasoning, deep-diagnostic and strategy extension metrics) with its input requirement and skip reason; record `judge_timeout`/`judge_error`.
+- [ ] Compute `mean_*` with `stderr_*`/`ci95_*`, `p50_*`, `p95_*`, coverage, skipped, `judge_failures`/`judge_error_rate`, categories, `scopes` and the diagnosis block.
+- [ ] Implement multi-turn replay with conversation metrics, the DeepEval synthesizer, the validator builder and the online metrics.

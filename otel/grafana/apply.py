@@ -227,7 +227,7 @@ def rule_payload(
         "folderUID": folder_uid,
         "ruleGroup": "rag-platform",
         "condition": "C",
-        "noDataState": "NoData",
+        "noDataState": spec.get("no_data_state", "OK"),
         "execErrState": "Error",
         "for": spec.get("for", "10m"),
         "isPaused": False,

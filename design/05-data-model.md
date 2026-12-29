@@ -64,8 +64,8 @@ rows live in the retrieval database, and the ingestion database must not depend 
 |---|---|---|---|
 | `chat_sessions` | One conversation, soft-deletable | `id`, `created_at`, `source_type`, `source_id`, `metadata` JSONB, `deleted_at` | 1-N `chat_messages` |
 | `chat_messages` | One user or assistant turn | `id`, `session_id` FK, `role`, `content`, `created_at`, `deleted_at` | N-1 `chat_sessions`; 1-1 `chat_pipeline_traces`, 1-1 `chat_message_metrics` |
-| `chat_pipeline_traces` | What the turn retrieved, reranked and how long each stage took | `id`, `chat_message_id` FK unique, `query`, `retrieval_mode`, `retrieve_limit`, `rerank_enabled`, `rerank_model`, `generation_model`, `retrieved_chunks` JSONB, `reranked_chunks` JSONB, `latency_ms` JSONB, `trace_mode` (`test`/`prod`), `otel_trace_id`, `otel_span_id` | N-1 `chat_messages` |
-| `chat_message_metrics` | RAGAS scores for one assistant message, computed asynchronously | `id`, `chat_message_id` FK unique, `faithfulness`, `answer_relevancy`, `context_precision`, `context_recall`, `raw_ragas` JSONB, `status` (pending/completed/failed), `error_message`, `computed_at` | N-1 `chat_messages` |
+| `chat_pipeline_traces` | What the turn retrieved, reranked and how long each stage took | `id`, `chat_message_id` FK unique, `query`, `retrieval_mode`, `retrieve_limit`, `rerank_enabled`, `rerank_model`, `generation_model`, `prompt_template_id`, `prompt_version_no`, `prompt_commit_sha`, `retrieved_chunks` JSONB, `reranked_chunks` JSONB, `latency_ms` JSONB, `trace_mode` (`test`/`prod`), `otel_trace_id`, `otel_span_id` | N-1 `chat_messages` |
+| `chat_message_metrics` | RAGAS scores for one assistant message, computed asynchronously | `id`, `chat_message_id` FK unique, `faithfulness`, `answer_relevancy`, `context_precision`, `context_recall`, `mrr`, `ndcg`, `kendall_tau`, `raw_ragas` JSONB, `status` (pending/completed/failed), `error_message`, `computed_at` | N-1 `chat_messages` |
 | `conversation_turns` | One chat turn as the OTel Collector delivered it, for Dataset Validator | `id`, `trace_id`, `span_id`, `session_id`, `pipeline_slug`, `trace_mode`, `question`, `answer`, `message_id` (no FK), `blocked`, `chunks_used`, `model`, `started_at`, `created_at`; unique (`trace_id`, `span_id`) | none (deliberately detached) |
 
 ### 3.2 Dataset authoring
@@ -137,7 +137,8 @@ Retrieval stores statuses as `String`, not enums: run `queued|running|completed|
 `synthetic|manual`, guard run mode `service|pipeline` (the page's `Both` choice creates two runs;
 no `both` mode is stored), trace mode `test|prod`. Evaluation run `config` JSONB also records
 resolved `judge_model` / `rerank_model` aliases, `*_model_replaced` values and pinned
-`ragas_enabled`; aggregate JSONB carries `judge_failures`, `judge_error_rate`, coverage and
+`ragas_enabled`; aggregate JSONB carries `judge_failures`, `judge_error_rate`, coverage,
+per-stage `skipped` maps, `categories`, `scopes` (paired `core`/`strategy` breakdowns) and
 `stderr_*` / `ci95_*` keys beside the means.
 
 ## 5. Relationships at a glance
@@ -192,7 +193,8 @@ intact.
 - Retrieval: `rag-retrieval-chat-manager/backend/libs/database/alembic/versions`, revisions
   `001`-`022`; head `022_guardrails_dataset_versions.py`. `016_guardrails_eval_mode` added
   `guardrails_eval_runs.mode` and `pipeline_slug`; `017_golden_dataset_reference_contexts` added
-  and backfilled `reference_contexts`; `018_prompt_libraries` added prompt library/version tables;
+  and backfilled `reference_contexts`; `018_prompt_libraries` added prompt library/version tables
+  and `prompt_template_id`/`prompt_version_no`/`prompt_commit_sha` on `chat_pipeline_traces`;
   `019_dataset_profile_strategy` added `profile_type`, `pipeline_strategy` and the unique Core
   index; `020_guard_libraries` added guard library/version tables plus `knowledge_product_id` and
   `slug` on `guardrails_configs`; `021_archive_state` added `archived_at` to prompt libraries,
@@ -214,7 +216,7 @@ intact.
 
 | Store | Name | Written by | Read by |
 |---|---|---|---|
-| MinIO source bucket | `source-<slug>-<id8>` (`minio_bucket_prefix` default `source`); local sources use `storage/local_sources/<folder>` and `local-` bucket labels | `_make_bucket_name`, connector adapters | fanout, File Browser |
+| MinIO source bucket | `source-<name>-<id8>` (`minio_bucket_prefix` default `source`; sanitized display name); local sources use `storage/local_sources/<folder>` and `local-` bucket labels | `_make_bucket_name`, connector adapters | fanout, File Browser |
 | MinIO page images | `<bucket>/_pages/<file_key>/page-00000.png` | `_page_image_records` → `page_image_object_key` | vision retrieval |
 | MinIO datasets | bucket `dataset-fabric`; key `datasets/<kp>/<profile>/v<n>/<kind>/<file>`; legacy `datasets/<profile>/<kind>/<file>` | `dataset_storage.put_dataset` | `get_dataset`, dataset detail |
 | Qdrant, scraper | collection `scrape_embeddings` on `qdrant_url` | legacy pipeline indexer / scraper | `search_scrape_chunks` |
@@ -227,7 +229,7 @@ intact.
 | Redis sync lock | `knowledge:sync:lock:<product_id>`, TTL 900 s, compare-and-delete | `sync_knowledge_product` | the same function |
 | Redis sync version | `knowledge:sync:version:<product_id>`, incremented when fanout adds/updates/deletes files | `sync_knowledge_product` | retrieval result-cache key |
 | Redis retrieval result cache | `{cache_prefix}:ragcache:v1:<kp_id>:<sync_version>:<sha256>`, TTL from `cache_redisvl` (default 86400 s); non-image hits only | `rag_core.result_cache` | `RAGPipeline.retrieve` |
-| RQ queue | `eval` (`rq_eval_queue`), worker class `SimpleWorker` on Windows | `queue.enqueue` in `rag-api` | `apps/eval-worker` |
+| RQ queue | `eval` (`rq_eval_queue`), `python -m eval_worker.main` selects `SimpleWorker` on Windows | `queue.enqueue` in `rag-api` | `apps/eval-worker` |
 | Ingestion queues | `file_manager:jobs`, `ingestion:pipeline:jobs`, `ingestion:sync:jobs`, `ingestion:webscrape:jobs`, `pathway_sync_queue` | `shared/queue/client.py` | `apps/worker`, `apps/pathway_worker` |
 
 Per-product names are generated once by `product_store_names` and `apply_store_namespace` from

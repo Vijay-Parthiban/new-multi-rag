@@ -1,21 +1,15 @@
 """Run the OTel collector natively on Windows, for local verification.
 
-Two things differ from the Docker deployment. Both are environment limits of
-this host, not defects in otel-collector-config.yaml, so that file is left
-untouched and this script derives a local copy from it.
+One thing differs from the Docker deployment for this host and is not a defect in
+otel-collector-config.yaml, so that file is left untouched and this script derives
+a local copy from it.
 
-1. Phoenix Cloud is unreachable. otel/.env points at
-   https://app.phoenix.arize.com/v1/traces, which now answers
-   410 "This endpoint has been removed. Phoenix apps are addressed at
-   /s/<handle>." The handle is not in this repository, so this script points
-   the Phoenix exporter at a self-hosted Phoenix instead, which needs no
-   handle and no auth.
-
-2. The gRPC receiver cannot bind on this host.
-   "listen tcp 0.0.0.0:4317: socket: The requested service provider could not be
-   loaded or initialized" (WSAEPROVIDERFAILEDINIT), while the HTTP receiver on
-   the same host binds fine. The application exports over OTLP/HTTP to 4318, so
-   the gRPC receiver is dropped for the local run.
+The gRPC receiver cannot bind on this host.
+"listen tcp 0.0.0.0:4317: socket: The requested service provider could not be
+loaded or initialized" (WSAEPROVIDERFAILEDINIT), while the HTTP receiver on
+the same host binds fine. The application exports over OTLP/HTTP to 4318, so
+the gRPC receiver is dropped for the local run. The active exporters (Arize AX,
+Langfuse, Grafana Cloud and feedback) keep the same configuration as Docker.
 
 The collector's own Prometheus telemetry is also disabled: it binds
 localhost:8888, and Go's resolver cannot resolve "localhost" here.
@@ -54,9 +48,6 @@ def load_env():
             # one-off run point an exporter somewhere else without editing the file.
             env.setdefault(key.strip(), value.strip())
 
-    # Phoenix comes from otel/.env unchanged, so this launcher sends traces to the
-    # same backend the Docker collector would. To use a local Phoenix instead, set
-    # PHOENIX_OTLP_ENDPOINT=http://localhost:6006 and blank PHOENIX_AUTH_HEADER.
     env["OTEL_DEBUG_VERBOSITY"] = "detailed"  # log every exported span
     # The host binary reaches rag-api on loopback, not through host.docker.internal.
     endpoint = env.get("FEEDBACK_OTLP_ENDPOINT", "")
@@ -67,12 +58,10 @@ def load_env():
 
 
 def derive_config(base_text: str) -> str:
-    # Drop the gRPC receiver. Port 4317 is already taken: a self-hosted Phoenix
-    # serves its own OTLP/gRPC collector there (PHOENIX_GRPC_PORT defaults to 4317),
-    # so the receiver cannot bind. The application exports over OTLP/HTTP to 4318,
-    # so gRPC is not needed. Earlier attempts also hit a transient
-    # "socket: The requested service provider could not be loaded or initialized",
-    # which clears on its own and is unrelated to the config.
+    # Drop the gRPC receiver: it cannot bind on this host. The application exports
+    # over OTLP/HTTP to 4318, so gRPC is not needed. Earlier attempts also hit a
+    # transient "socket: The requested service provider could not be loaded or
+    # initialized", which clears on its own and is unrelated to the config.
     text = re.sub(r"\n\s*grpc:\n\s*endpoint: [^\n]+", "", base_text)
     # Loopback only, matching what the application connects to.
     text = text.replace("0.0.0.0:4317", "127.0.0.1:4317")
@@ -93,7 +82,7 @@ if __name__ == "__main__":
     env = load_env()
 
     print(f"derived config: {derived.name}")
-    print(f"  phoenix  -> {env['PHOENIX_OTLP_ENDPOINT']}")
+    print(f"  arize    -> {env.get('ARIZE_OTLP_ENDPOINT', '')}")
     print(f"  langfuse -> {env['LANGFUSE_OTLP_ENDPOINT']}")
     print(f"  otlp/http-> {[l.strip() for l in derived.read_text().splitlines() if '127.0.0.1:4318' in l]}")
     subprocess.run([str(here / "otelcol.exe"), "--config", str(derived)],

@@ -13,7 +13,7 @@ new-multi-rag/
   guardrails-service/        FastAPI + NeMo Guardrails + Guardrails AI, runs in Docker
   shared-libs/platform-common/  embeddings, qdrant, auth, contracts shared by both backends
   shared-contracts/          cross-project wire schemas + storage contracts (consumed by both backends)
-  otel/                      collector config (Phoenix, Langfuse, Grafana Cloud) and Grafana dashboards/alerts
+  otel/                      collector config (Arize AX, Langfuse, Grafana Cloud) and Grafana dashboards/alerts
   otel/grafana/              dashboards/, alerts/rules.json, apply.py, README.md
   golden/                    bundled golden datasets
   scripts/dev.sh             runs host processes, dependencies in Docker
@@ -40,15 +40,16 @@ cd rag-ingestion-manager/frontend && npm install && node node_modules/vite/bin/v
 cd rag-retrieval-chat-manager/backend && uv sync --all-packages --python 3.12
 cd rag-retrieval-chat-manager/backend && uv run rag-db-migrate
 cd rag-retrieval-chat-manager/backend && uv run uvicorn rag_api.main:app --port 8001 --reload
-cd rag-retrieval-chat-manager/backend && uv run rq worker eval --url redis://localhost:6379/0 --worker-class rq.worker.SimpleWorker
+cd rag-retrieval-chat-manager/backend && uv run python -m eval_worker.main
 cd rag-retrieval-chat-manager/frontend && npm install && node node_modules/vite/bin/vite.js --port 5174
 ```
 
 Ports: ingestion API 8007, ingestion web 5173, retrieval API 8001, retrieval web 5174, guardrails
 18000, LiteLLM 4000, Postgres 5432, Redis 6379, Qdrant 6333, MinIO 9000, OpenSearch 9200.
 
-Windows: every RQ worker needs `--worker-class rq.worker.SimpleWorker`; the default calls
-`os.fork()` and dies on the first job. Run exactly one `eval` worker.
+Windows: the `eval_worker.main` entry point selects `SimpleWorker` (the default RQ worker
+calls `os.fork()` and dies on the first job) and initializes tracing, metrics and logs.
+Run exactly one `eval` worker.
 
 ## 3. Tests and checks
 
@@ -59,10 +60,14 @@ cd rag-retrieval-chat-manager/frontend && npx tsc -b        # typecheck; build i
 cd rag-ingestion-manager/frontend && npx tsc -b
 ```
 
-Current baseline (measured 2026-12-24): the retrieval unit suite runs **438 passed**
-over 61 unit files; the ingestion suite runs **89 passed**. Both are green. Keep the rule: no
-new failure; a regression is reported, not hidden by baseline drift.
-`design/13-testing-and-acceptance.md` holds the full matrix.
+Current baseline (measured 2026-12-29): the retrieval unit suite collects **491 tests**
+over 67 files and runs **488 passed, 3 failed** in 62.49 s. The three failures are
+environment/test-fixture drift: two `test_ragas_client` assertions expect
+`http://localhost:4000/v1` while the host `.env.local` resolves LiteLLM at
+`http://127.0.0.1:4000/v1`, and `test_stats.py::test_get_chat_session_messages` receives a
+`MagicMock` for `rerank_model`. The ingestion suite still has **89 passed** (measured
+2026-12-24). Keep the rule: no new failure; report a regression, never hide it with baseline
+drift. `design/13-testing-and-acceptance.md` holds the full matrix.
 
 ## 4. Code rules
 
@@ -84,8 +89,13 @@ new failure; a regression is reported, not hidden by baseline drift.
 - A guardrail decision reads the config's `on_fail`. Do not add a second block rule.
 - Observability setup lives in `rag_shared/tracing.py`, `rag_shared/metrics.py`,
   `rag_shared/logs.py` and `rag_shared/genai.py`; both `rag-api` and `eval-worker` initialise
-  traces, metrics and logs at startup. The collector routes traces to Phoenix/Langfuse, a redacted
-  copy to Grafana Cloud, metrics and logs to Grafana Cloud, and chat-turn spans to `/otlp/v1/traces`.
+  traces, metrics and logs at startup. `eval-worker` must start through
+  `python -m eval_worker.main`, which installs all three telemetry signals and selects
+  `SimpleWorker` on Windows; `rq worker` bypasses that setup. The collector routes full traces to
+  Arize AX and Langfuse, a redacted copy to Grafana Cloud, metrics and logs to Grafana Cloud, and
+  chat-turn spans to `/otlp/v1/traces`. Grafana has four dashboards (Overview, GenAI / LLM,
+  Offline Evaluation, Traces) and seven alert rules; metric panels use per-series delta queries so
+  the first exported sample counts, and `noDataState` is `OK` for idle traffic.
 
 ## 5. Invariants that must survive a change
 
@@ -98,12 +108,14 @@ new failure; a regression is reported, not hidden by baseline drift.
    legacy mirror only; do not collapse the list back into metadata or claim it is unscored.
 6. An evaluation row for a rail the config does not select is skipped, and a rail stopped by an
    earlier block is unverified, never a miss.
-7. One `eval` worker; one `ingestion` worker process per deployment. On Windows use
-   `rq.worker.SimpleWorker`; drain the worker's output to a file/supervisor (a stalled stdout pipe
-   can block a run). Restart the worker after `eval_core` changes.
-8. Offline evaluation uses the pipeline's retrieval strategy, stores, models and session memory; it
-   does not apply the pipeline's prompt template or guardrails config. Guardrails are scored by the
-   separate Guard Evaluation flow.
+7. One `eval` worker; one `ingestion` worker process per deployment. Start the eval worker with
+   `python -m eval_worker.main` (it initialises telemetry and uses `SimpleWorker` on Windows);
+   the scraper worker CLI still needs `--worker-class rq.worker.SimpleWorker` on Windows. Drain
+   the worker's output to a file/supervisor (a stalled stdout pipe can block a run). Restart the
+   worker after `eval_core` changes.
+8. Offline evaluation uses the pipeline's retrieval strategy, stores, models, session memory and
+   active prompt template; the run pins `prompt_template_id`, version and commit. It does not apply
+   the pipeline's guardrails config; guardrails are scored by the separate Guard Evaluation flow.
 9. Synthetic regeneration is copy-on-write: it creates a new dataset row and releases the previous
    version link, so completed evaluation runs stay attached to the previous dataset.
 10. Prompt and guard-config libraries are one bare Git repo per Knowledge Product. Activating a

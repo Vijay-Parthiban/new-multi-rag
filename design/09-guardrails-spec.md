@@ -12,8 +12,8 @@ guard evaluation built on it. Page usage is in
 catalog, coercion, Guard building and judges; `nemo.py` holds NeMo generation and execution.
 
 Environment: `LITELLM_BASE_URL` (default `http://host.docker.internal:4000`), `LLM_API_KEY`
-(falls back to `OPENAI_API_KEY`), `GUARDRAIL_LLM_MODEL` (code default `og-hy4-flash`; the deployed
-`rag-ingestion-manager/.env.guardrails` also uses `og-hy4-flash`, the stable proxy judge),
+(falls back to `OPENAI_API_KEY`), `GUARDRAIL_LLM_MODEL` (code default `og-muse-ember-1.1`; the deployed
+`rag-ingestion-manager/.env.guardrails` also uses `og-muse-ember-1.1`, the stable proxy judge),
 `GUARDRAIL_LLM_TIMEOUT_S` (code default 30; `.env.guardrails` sets 30),
 `GUARDRAIL_LLM_MAX_TOKENS` (4096). The retrieval client budget is 90 s so a phase with several
 judges can finish before the client times out. `nemoguardrails` is imported in a `try`: without it
@@ -203,7 +203,7 @@ file lands in MinIO under `guardrails_datasets/<profile>/v<version>/<file>` and 
 `storage_key`, `original_filename`, `source_format` and `row_count`; items go to
 `guardrails_golden_dataset_items`. Uploading again replaces that version's dataset and deletes the
 previous dataset's runs. Activating a version changes only the profile marker; Guard Evaluation
-lists every uploaded version/row, not only the active version. The legacy seed/upload routes remain
+lists every versioned dataset, including inactive versions, not only the active version. The legacy seed/upload routes remain
 for unversioned datasets, and migration `022_guardrails_dataset_versions` adds the profile/version
 tables and these columns.
 

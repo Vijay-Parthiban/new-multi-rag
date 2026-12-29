@@ -119,7 +119,7 @@ Quality scoring is asynchronous: `routes/chat.py` inserts a `pending` metrics ro
 | Pipeline Management | `/pipelines` | Creates or edits an assistant, copies its endpoint |
 | Prompt Studio | `/prompts` | Edits the system message a pipeline attaches |
 | Knowledge Store | `/knowledge-store` | Inspects a product; `View` opens the read-only detail page |
-| Real-Time Monitoring | `/evaluations` | Reads recent latencies and metrics, opens Langfuse or Phoenix |
+| Real-Time Monitoring | `/evaluations` | Reads recent latencies and metrics, opens Arize AX or Langfuse (the header's `Open Phoenix` link is legacy) |
 | Guardrail Policy Rules | `/guardrails/config` | Selects guards and their failure actions |
 
 The page has no link to Browse, Sources, Upload, either dataset authoring page or Offline

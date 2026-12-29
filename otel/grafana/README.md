@@ -28,11 +28,13 @@ Rule group **rag-platform** (7 rules, `alerts/rules.json`):
 
 The thresholds use the metric names the app already emits:
 
-- `rag_chat_duration_bucket` (ms), `rag_stage_duration_bucket`, `rag_chat_chunks_bucket`
+- `rag_chat_duration_milliseconds_bucket`, `rag_stage_duration_milliseconds_bucket`,
+  `rag_chat_chunks_bucket`
 - `rag_llm_errors_total{kind}`, `rag_guardrail_blocks_total{phase,guard}`
-- `gen_ai_client_operation_duration_bucket` (seconds), `gen_ai_client_token_usage_*`
-- `eval_row_duration_bucket`, `eval_run_duration_bucket`, `eval_rows_failed_total`,
-  `eval_judge_failures_total{metric,reason}`
+- `gen_ai_client_operation_duration_seconds_bucket`,
+  `gen_ai_client_token_usage_*`
+- `eval_row_duration_seconds_bucket`, `eval_run_duration_seconds_bucket`,
+  `eval_rows_failed_total`, `eval_judge_failures_total{metric,reason}`
 
 Grafana's Prometheus layer drops the dots (`gen_ai.client.token.usage` becomes
 `gen_ai_client_token_usage_*`) and appends the unit to duration metrics: the app's
@@ -79,8 +81,9 @@ API-format specs; use `apply.py` rather than pasting them into the UI.
 
 - The dashboards are read-only by convention, not by the API: `apply.py` uses
   `overwrite: true` and `X-Disable-Provenance`, so a UI edit survives until the next apply.
-- Alert rule queries are instant PromQL with a 30-minute lookback; `NoData` is alarm-free
-  and `execErrState` is `Error`.
+- Alert rule queries are instant PromQL with a 30-minute lookback; no data is `OK`
+  (idle traffic is not an incident), counter rules return 0 via `or vector(0)`, and
+  `execErrState` is `Error`.
 - The evaluation dashboard shows runtime metrics only. Per-dataset coverage (sources,
   ground truth, reference contexts) is on the Offline Evaluation page, not exported as a
   metric.

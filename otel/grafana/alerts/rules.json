@@ -5,7 +5,7 @@
     {
       "uid": "rag-chat-p95-latency-warning",
       "title": "RAG chat p95 latency above 20s",
-      "expr": "histogram_quantile(0.95, sum by (le) (rate(rag_chat_duration_milliseconds_bucket[5m])))",
+      "expr": "histogram_quantile(0.95, sum by (le) (clamp_min((rag_chat_duration_milliseconds_bucket - (rag_chat_duration_milliseconds_bucket offset 5m)) or rag_chat_duration_milliseconds_bucket, 0)))",
       "threshold": 20000,
       "for": "10m",
       "severity": "warning",
@@ -15,7 +15,7 @@
     {
       "uid": "rag-chat-p95-latency-critical",
       "title": "RAG chat p95 latency above 45s",
-      "expr": "histogram_quantile(0.95, sum by (le) (rate(rag_chat_duration_milliseconds_bucket[5m])))",
+      "expr": "histogram_quantile(0.95, sum by (le) (clamp_min((rag_chat_duration_milliseconds_bucket - (rag_chat_duration_milliseconds_bucket offset 5m)) or rag_chat_duration_milliseconds_bucket, 0)))",
       "threshold": 45000,
       "for": "5m",
       "severity": "critical",
@@ -25,7 +25,7 @@
     {
       "uid": "rag-llm-error-spike",
       "title": "LLM errors above 5 in 10 minutes",
-      "expr": "sum(increase(rag_llm_errors_total[10m]))",
+      "expr": "sum(clamp_min((rag_llm_errors_total - (rag_llm_errors_total offset 10m)) or rag_llm_errors_total, 0)) or vector(0)",
       "threshold": 5,
       "for": "5m",
       "severity": "warning",
@@ -35,7 +35,7 @@
     {
       "uid": "rag-guardrail-block-spike",
       "title": "Guardrail blocks above 20 in 15 minutes",
-      "expr": "sum(increase(rag_guardrail_blocks_total[15m]))",
+      "expr": "sum(clamp_min((rag_guardrail_blocks_total - (rag_guardrail_blocks_total offset 15m)) or rag_guardrail_blocks_total, 0)) or vector(0)",
       "threshold": 20,
       "for": "10m",
       "severity": "warning",
@@ -45,7 +45,7 @@
     {
       "uid": "genai-p95-operation-duration",
       "title": "GenAI p95 operation duration above 60s",
-      "expr": "histogram_quantile(0.95, sum by (le) (rate(gen_ai_client_operation_duration_seconds_bucket[5m])))",
+      "expr": "histogram_quantile(0.95, sum by (le) (clamp_min((gen_ai_client_operation_duration_seconds_bucket - (gen_ai_client_operation_duration_seconds_bucket offset 5m)) or gen_ai_client_operation_duration_seconds_bucket, 0)))",
       "threshold": 60,
       "for": "10m",
       "severity": "warning",
@@ -55,7 +55,7 @@
     {
       "uid": "rag-eval-rows-failed",
       "title": "Offline evaluation failed a row",
-      "expr": "sum(increase(eval_rows_failed_total[30m]))",
+      "expr": "sum(clamp_min((eval_rows_failed_total - (eval_rows_failed_total offset 30m)) or eval_rows_failed_total, 0)) or vector(0)",
       "threshold": 0,
       "for": "5m",
       "severity": "warning",
@@ -65,7 +65,7 @@
     {
       "uid": "rag-eval-judge-failures",
       "title": "Offline evaluation judge failures above 3 in 30 minutes",
-      "expr": "sum(increase(eval_judge_failures_total[30m]))",
+      "expr": "sum(clamp_min((eval_judge_failures_total - (eval_judge_failures_total offset 30m)) or eval_judge_failures_total, 0)) or vector(0)",
       "threshold": 3,
       "for": "10m",
       "severity": "warning",

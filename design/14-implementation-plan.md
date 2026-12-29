@@ -67,8 +67,10 @@ store.
 | Adaptive routing (`adaptive`) and Structured RAG read-only SQL (`structured`) | `libs/rag-core/src/rag_core/adaptive.py`, `libs/rag-core/src/rag_core/structured.py` |
 | `/search`, `/retrieve`, `/rerank`, `/generate` | `routes/*.py` |
 
-**Acceptance:** a query returns ranked passages; rerank off by default; a stream emits deltas.
-**Status:** Done; rerank is unusable until a live model replaces the EOL `nvidia-rerank`.
+**Acceptance:** a query returns ranked passages; reranking is enabled by default on the live
+`nvidia-nemotron-3.5-rerank-8b` alias (a pipeline can disable it); a stream emits deltas.
+**Status:** Done; the live rerank default replaced the retired `nvidia-rerank`, and offline run
+creation resolves/records retired aliases.
 2026-12-24 UI verification: `Structured RAG Local` answered `699.93 USD` from `csv_orders.csv`;
 the Create Pipeline dialog offers only `Structured RAG` for `Structured RAG KP`.
 
@@ -101,12 +103,12 @@ survives a restart when Redis memory is enabled.
 | Task | Evidence file |
 |---|---|
 | OTel spans per turn/stage and GenAI client spans | `libs/shared/tracing.py`, `libs/shared/genai.py` |
-| OTLP metrics, logs and collector fanout | `libs/shared/metrics.py`, `libs/shared/logs.py`, `otel/otel-collector-config.yaml` (Phoenix, Langfuse, Grafana Cloud redacted traces, metrics/logs, feedback) |
+| OTLP metrics, logs and collector fanout | `libs/shared/metrics.py`, `libs/shared/logs.py`, `eval_worker/main.py`, `otel/otel-collector-config.yaml` (Arize AX, Langfuse, Grafana Cloud redacted traces, metrics/logs, feedback) |
 | Chat metrics worker (RAGAS triad) | `tasks.compute_chat_metrics` |
 | Monitoring page, trace detail, Grafana provisioning | `pages/...Monitoring`, `otel/grafana/apply.py`, `otel/grafana/dashboards/`, `otel/grafana/alerts/rules.json` |
 
-**Acceptance:** a turn appears in Phoenix/Langfuse and (redacted) in Grafana Cloud; metrics and logs reach Grafana; the three dashboards and seven alert rules apply through `apply.py`.
-**Status:** Done; Grafana dashboards and alerts were applied through the service-account token; the collector routes traces, a redacted trace copy, metrics and logs to their backends.
+**Acceptance:** a turn appears in Arize AX and Langfuse and (redacted) in Grafana Cloud; metrics and logs reach Grafana; the four dashboards (`rag-platform-overview`, `rag-genai-llm`, `rag-offline-evaluation`, `rag-traces`) and seven alert rules apply through `apply.py`.
+**Status:** Done; Grafana dashboards and alerts were applied through the service-account token; the collector routes traces, a redacted trace copy, metrics and logs to their backends. The eval worker entrypoint initializes tracing/metrics/logs and selects `SimpleWorker` on Windows; Phoenix Cloud is retired.
 
 ## M8 — Guardrails
 
@@ -146,11 +148,12 @@ the canonical schema with `reference_contexts`; files land in `dataset-fabric`.
 | Coverage preview API + UI card | `eval_core/coverage.py`, `GET /evaluate/datasets/{id}/coverage`, `GoldenEvaluationsPage.tsx` |
 | Aggregate with coverage, percentiles, standard error/95% CI, judge health | `repositories/evaluation_repository.py` |
 | Judge wave, concurrency default 4, timeouts | `eval_core/ragas_client.py`, `run_config` (`eval_row_concurrency=4`) |
-| Evaluation pages and run detail | `GoldenEvaluationsPage`, `EvalRunDetailPage` |
+| Evaluation pages, run detail, compare and leaderboard | `GoldenEvaluationsPage`, `EvalRunDetailPage`, `LeaderboardPage` |
+| Evaluation tiers, deep diagnostics, prompt-template pinning and conversation metrics | `routes/evaluate.py`, `eval_worker/tasks.py`, `eval_core/runner.py`, `eval_core/ragas_client.py` |
 | Profile/source filtering, paired row clamping and full metrics/row UI verified | `GoldenEvaluationsPage.tsx` (`effectiveRows` → `sample_size`), `EvalRunDetailPage.tsx` |
 
 **Acceptance:** a run reports retrieval, rerank, judge, judge-free context and latency blocks; undefined metrics are absent with reasons (including `no_reference_contexts`, `judge_timeout`, `judge_error`); the aggregate carries `stderr_*`/`ci95_*`, coverage and `judge_failures`/`judge_error_rate`; the coverage preview states per-family status before a run; a multi-turn row replays its turns; retired judge/rerank aliases are recorded when replaced.
-**Status:** Done; metric set as in `design/10-evaluation-spec.md`. Offline runs do not apply a pipeline prompt template or guardrails config (see known gaps). The Offline Evaluation page accepts every assistant strategy including `structured` and `image_vision`, filters Core/strategy profiles by the selected pipeline's Knowledge Product and source tab, shows every strategy profile linked to that pipeline, and sends clamped `effectiveRows` as paired `sample_size`; single-turn and multi-turn runs are separate. `image_vision` skips text-context judges with `image_evidence_not_in_text_context`; optional strategy extension metrics score only when their metadata fields are present. Verified 2026-12-28 with BoB Vector 5+5 paired runs and full metrics/row views; image-vision/extension behavior covered by unit tests.
+**Status:** Done; metric set as in `design/10-evaluation-spec.md`. Offline runs apply the pipeline's active prompt template (pinned on the run) but not its guardrails config. The Offline Evaluation page accepts every assistant strategy including `structured` and `image_vision`, filters Core/strategy profiles by the selected pipeline's Knowledge Product and source tab, shows every strategy profile linked to that pipeline, and sends clamped `effectiveRows` as paired `sample_size`; single-turn and multi-turn runs are separate. It supports `fast`/`standard`/`deep` tiers, deep-judge diagnostics, paired run comparison and the Performance Leaderboard. `image_vision` skips LLM/non-LLM context metrics plus `context_relevance`/`response_groundedness` with `image_evidence_not_in_text_context`; optional strategy extension metrics score only when their metadata fields are present. Verified 2026-12-28 with BoB Vector 5+5 paired runs and full metrics/row views; image-vision/extension behavior covered by unit tests.
 
 ## M11 — Guard evaluation
 
@@ -184,9 +187,9 @@ Evaluation single/multi paired runs and Guardrails Dataset/Guard Evaluation flow
 
 ## Known gaps carried into the next iteration
 
-1. Multi-turn rows replay every user turn but score only the final answer; no conversation-level or per-turn metrics exist.
-2. `image_vision` skips text-context judges offline (`image_evidence_not_in_text_context`); reference/custom and visual-citation metrics score. Strategy extension metrics require optional metadata fields; gold SQL is not executed.
-3. Offline evaluation uses the pipeline's retrieval strategy, stores, models and session memory, but not its prompt template or guardrails config; those are measured only live or through Guard Evaluation. Run config also does not pin prompt/guard versions.
+1. Multi-turn rows replay every user turn; the final answer plus conversation metrics score. There are no per-turn scores beyond the stored generated transcript.
+2. `image_vision` skips LLM/non-LLM context metrics plus `context_relevance`/`response_groundedness` offline (`image_evidence_not_in_text_context`); reference/custom and visual-citation metrics score. Strategy extension metrics require optional metadata fields; gold SQL is not executed.
+3. Offline evaluation uses the pipeline's retrieval strategy, stores, models, session memory and active prompt template (pinned on the run); it does not apply the pipeline's guardrails config. Guardrails are measured only live or through Guard Evaluation.
 4. GraphRAG is still not implemented. Adaptive routing and Structured RAG are implemented (ingestion migrations `020`/`021`, `structured_loader.py`, `adaptive.py`, `structured.py`); structured synthetic profiles currently use the `general` preset rather than a specialized generator.
 5. Uploaded dataset re-upload inside a version and dataset/version deletion cascade evaluation runs; synthetic Regenerate is copy-on-write. Prompt and guard configs have Git-backed libraries (migrations `018`/`020`); pipelines and ingestion profiles still have no version history.
 6. Guardrails LLM rails depend on the shared proxy and fail closed on provider failures; the turn is blocked and the trace records the error. Offline judge failures are recorded and counted (`judge_timeout`/`judge_error`, `judge_failures`, `judge_error_rate`), but the affected scores are still absent.

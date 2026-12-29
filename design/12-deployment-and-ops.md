@@ -39,7 +39,7 @@ The ingestion compose is the only file that declares infrastructure. The retriev
 
 ## 3. External containers
 
-Two services are not declared here: `litellm` on 4000 (the only model gateway; it requires `Authorization: Bearer sk-bot` unless the key changed) and `litellm_db` on 5433 (LiteLLM's own keys and spend). Start them from their own compose directory first. Qdrant is **not** external: one instance on 6333 holds `scrape_embeddings` and every `kp_*` collection. Phoenix, Langfuse and Grafana Cloud are optional external observability backends reached by the collector; their endpoints and credentials live in gitignored `otel/.env`.
+Two services are not declared here: `litellm` on 4000 (the only model gateway; it requires `Authorization: Bearer sk-bot` unless the key changed) and `litellm_db` on 5433 (LiteLLM's own keys and spend). Start them from their own compose directory first. Qdrant is **not** external: one instance on 6333 holds `scrape_embeddings` and every `kp_*` collection. Arize AX, Langfuse and Grafana Cloud are optional external observability backends reached by the collector; their endpoints and credentials live in gitignored `otel/.env`. Phoenix Cloud is retired and is no longer an active Docker collector exporter.
 
 ## 4. Port map
 
@@ -77,7 +77,7 @@ One foreground process per invocation. Read `.env` then `.env.local`; nothing is
 | `scraper-api` | `uv run crawler-db-migrate`, then uvicorn on 8000 `--reload` | Port 8000 must be free |
 | `scraper-worker` | `rq worker crawl scrape scrape-page --worker-class rq.worker.SimpleWorker` | Shared working directory |
 | `retrieval-api` | `uv run rag-db-migrate`, then uvicorn on 8001 `--reload` | Migration runs first |
-| `retrieval-worker` | `rq worker eval --worker-class rq.worker.SimpleWorker` | Exactly one |
+| `retrieval-worker` | `python -m eval_worker.main` | Exactly one; initializes telemetry |
 | `retrieval-web` | `node node_modules/vite/bin/vite.js --port 5174` | Hot reload |
 
 On Windows run `sh scripts/dev.sh`, never `bash scripts/dev.sh`: `bash` resolves to the WSL launcher, which has no Docker and no `uv`.
@@ -121,7 +121,8 @@ Reads `backend/.env` then `backend/.env.local`; a real environment variable wins
 | `webscrape_poll_seconds`, `webscrape_job_timeout_seconds`, `webscrape_max_seeds`, `webscrape_reconcile_minutes`, `webscrape_queue` | `5`, `1800`, `50`, `10`, `ingestion:webscrape:jobs` |
 | `opensearch_url`, `opensearch_username`, `opensearch_password` | `http://opensearch:9200` (host `localhost:9200`), `""`, `""` |
 | `neo4j_bolt_uri`, `neo4j_http_url`, `neo4j_user`, `neo4j_password`, `neo4j_auth_disabled` | `bolt://neo4j:7687`, `http://neo4j:7474`, `neo4j`, `password`, `True`; unused |
-| `caption_model`, `summary_model` | `groq-vision`, `Gpt-oss-20b` (RAPTOR summaries) |
+| `caption_model`, `summary_model` | `og-muse-ember-1.1-vision`, `og-muse-ember-1.1` (RAPTOR summaries) |
+| `retrieval_service_url`, `retrieval_api_key` | `http://127.0.0.1:8001`, `""` (used when ingestion calls the retrieval service) |
 
 ### 9.2 Retrieval backend (`rag_shared/config.py`)
 
@@ -133,7 +134,7 @@ Reads `backend/.env` then `backend/.env.local`. `.env` holds container hostnames
 | `rq_default_timeout`, `rq_eval_queue` | `3600`, `eval` |
 | `qdrant_url`, `qdrant_api_key`, `qdrant_collection`, `qdrant_kp_url` | `http://qdrant:6333` (host `localhost:6333`), `qdrant`, `scrape_embeddings`, `""` falls back to `qdrant_url` |
 | `opensearch_url`, `opensearch_username`, `opensearch_password` | `http://localhost:9200`, `""`, `""` |
-| `ingestion_service_url`, `ingestion_database_url` | `http://localhost:8007` (container `host.docker.internal:8007`), `postgresql://ingestion:ingestion@localhost:5432/ingestion` |
+| `ingestion_service_url`, `ingestion_database_url` | `http://127.0.0.1:8007` (container `host.docker.internal:8007`), `postgresql://ingestion:ingestion@localhost:5432/ingestion` |
 | `ingestion_cache_ttl_s`, `ingestion_http_timeout_s` | `5.0`, `15.0` (pipeline-by-slug lookup uses 10 s); metadata cache TTL 0 disables it; retrieval result cache uses the same Redis and fails open |
 | `guardrails_url`, `guardrails_timeout_s`, `guardrails_golden_dataset_path` | `http://localhost:18000`, `90.0` (`.env` `90.0`), `../../golden/guardrails-dataset.json` |
 | `pipeline_base_url`, `rag_api_key` | `http://127.0.0.1:8001`, `""` |
@@ -142,14 +143,14 @@ Reads `backend/.env` then `backend/.env.local`. `.env` holds container hostnames
 | `sparse_embedding_model`, `default_retrieval_mode`, `retrieve_limit` | `Qdrant/bm25`, `hybrid`, `20` |
 | `reranker_enabled`, `reranker_model`, `rerank_top_k` | `True`, `nvidia-nemotron-3.5-rerank-8b` (live proxy alias; `.env.example` and `backend/.env` match), `5` |
 | `relevance_threshold` | `0.5` |
-| `chat_model`, `vision_model`, `fusion_model` | code defaults `og-hy4-flash`, `groq-vision`, `llama-3.3-70b-versatile`; the local `.env` uses `og-hy4-flash`, `nemotron-vision-NVIDIA`, `Gpt-oss-120b`; a pipeline may override |
+| `chat_model`, `vision_model`, `fusion_model` | `og-muse-ember-1.1`, `og-muse-ember-1.1-vision`, `og-muse-ember-1.1`; `.env.example` and the current `.env` match; a pipeline may override |
 | `chat_max_tokens`, `chat_temperature` | `8192`, `0.2` |
-| `ragas_judge_model`, `ragas_context_entity_recall_enabled`, `eval_row_concurrency` | `og-hy4-flash`, `False`, `4` (per-row judge client; lower only when the proxy cannot hold concurrent judge prompts) |
-| `prompt_git_root` | `backend/data/prompt-repos` (bare Git repos shared by prompt and guard libraries) |
+| `ragas_judge_model`, `ragas_embedding_model`, `ragas_context_entity_recall_enabled`, `ragas_deep_judge_enabled`, `eval_row_concurrency` | `og-muse-ember-1.1`, `collab-embeddinggemma-2`, `False`, `False`, `4` (per-row judge client; lower only when the proxy cannot hold concurrent judge prompts); `backend/.env.example` sets `EVAL_ROW_CONCURRENCY=2` as an override |
+| `prompt_git_root`, `prompt_git_author_name`, `prompt_git_author_email`, `prompt_template_max_bytes` | `data/prompt-repos` (bare Git repos shared by prompt and guard libraries), `RAG Platform`, `rag-platform@local`, `65536` |
 | `ragas_enabled`, `chat_metrics_async`, `eval_worker_concurrency`, `eval_default_k` | `True`, `True`, `2`, `5` |
 | `minio_endpoint`, `minio_access_key`, `minio_secret_key`, `minio_use_ssl`, `dataset_fabric_bucket` | `localhost:9000`, `minioadmin`, `minioadmin`, `False`, `dataset-fabric` |
 | `api_host`, `api_port`, `api_key` | `0.0.0.0`, `8001`, `""` (auth off; `/health` public) |
-| `otel_tracing_enabled`, `otel_service_name` | `True` (must stay true for real runs), `rag-platform` (compose `rag-api` / `eval-worker`) |
+| `otel_tracing_enabled`, `otel_service_name` | `True` (must stay true for real runs), `rag-platform` (`.env.example` `rag-api`; compose sets `rag-api` for the API and `eval-worker` for the worker) |
 | `otel_exporter_otlp_endpoint`, `otel_console_export` | `http://otel:4318` (host `localhost:4318`), `False` |
 | `otel_metrics_enabled`, `otel_logs_enabled` | `True`, `True`; each disables its OTLP signal independently and silently |
 
@@ -158,7 +159,7 @@ Reads `backend/.env` then `backend/.env.local`. `.env` holds container hostnames
 | Setting | Default / deployment |
 |---|---|
 | `LITELLM_BASE_URL`, `LLM_API_KEY` | `http://host.docker.internal:4000`, `sk-bot` (falls back to `OPENAI_API_KEY`) |
-| `GUARDRAIL_LLM_MODEL`, `GUARDRAIL_LLM_MAX_TOKENS`, `GUARDRAIL_LLM_TIMEOUT_S` | `og-hy4-flash`, `4096`, `30`; `.env.guardrails` sets `og-hy4-flash`, `4096`, `30`; retrieval client timeout is 90 s |
+| `GUARDRAIL_LLM_MODEL`, `GUARDRAIL_LLM_MAX_TOKENS`, `GUARDRAIL_LLM_TIMEOUT_S` | `og-muse-ember-1.1`, `4096`, `30`; `.env.guardrails` sets `og-muse-ember-1.1`, `4096`, `30`; retrieval client timeout is 90 s |
 | `HF_TOKEN` | none; a dummy value is enough because Hub packages are installed at build time |
 
 ### 9.4 OTel collector (`otel/.env`)
@@ -167,11 +168,12 @@ Reads `backend/.env` then `backend/.env.local`. `.env` holds container hostnames
 |---|---|
 | `OTEL_LOG_LEVEL`, `OTEL_DEBUG_VERBOSITY` | Collector log level; `basic` logs accepted spans |
 | `OTEL_DEPLOYMENT_ENVIRONMENT`, `OTEL_SERVICE_NAMESPACE` | Resource attributes on every span |
-| `PHOENIX_OTLP_ENDPOINT`, `PHOENIX_AUTH_HEADER`, `PHOENIX_PROJECT_NAME` | Phoenix **base** URL (exporter appends `/v1/traces`), bearer token, `x-project-name` |
+| `ARIZE_OTLP_ENDPOINT`, `ARIZE_API_KEY`, `ARIZE_SPACE_ID` | Active Arize AX OTLP/gRPC endpoint, API key and space id; the exporter sends `authorization` and `arize-space-id` |
+| `ARIZE_MODEL_ID`, `ARIZE_PROJECT_NAME` | Backend tracing (`backend/.env`) sets the `model_id`/`arize.project.name` resource attributes; the collector maps `ARIZE_PROJECT_NAME` to `openinference.project.name` for the Arize project |
 | `LANGFUSE_OTLP_ENDPOINT`, `LANGFUSE_AUTH_HEADER` | Langfuse OTLP/HTTP endpoint and `Basic base64(public:secret)` |
 | `FEEDBACK_OTLP_ENDPOINT`, `FEEDBACK_API_KEY` | rag-api trace receiver (`POST /otlp/v1/traces`); default `http://host.docker.internal:8001/otlp` |
 | `GRAFANA_OTLP_ENDPOINT`, `GRAFANA_AUTH_HEADER` | Active Grafana Cloud OTLP gateway base URL (`/otlp`) and `Basic <base64(instanceId:token)>` header; used by `traces/grafana`, `metrics` and `logs` |
-| `ARIZE_*`, other `GRAFANA_*` | Disabled extension examples |
+| `PHOENIX_*` | Legacy Phoenix Cloud/self-hosted variables; Phoenix Cloud is retired and the Docker collector does not reference these keys |
 
 Grafana dashboard/alert provisioning uses shell variables `GRAFANA_URL` and `GRAFANA_API_TOKEN` (a service-account token with dashboards/folders/alert.rules write and datasources read) with `python otel/grafana/apply.py`; see `otel/grafana/README.md` for `--dry-run`, `--only dashboards|alerts`, datasource UID overrides and the optional `GRAFANA_ALERT_WEBHOOK_URL`. A `glc_…` grafana.com Cloud API key is rejected by the stack API. Collector credentials live in gitignored `otel/.env`; root `.env.grafana` is also gitignored.
 
@@ -182,7 +184,7 @@ Grafana dashboard/alert provisioning uses shell variables `GRAFANA_URL` and `GRA
 | `VITE_API_URL` | both | retrieval `http://127.0.0.1:8007`; ingestion `""` (same origin) |
 | `VITE_RAG_API_URL`, `VITE_SCRAPER_URL` | both / ingestion | `http://127.0.0.1:8001` / `http://127.0.0.1:8000` |
 | `VITE_API_KEY`, `VITE_SCRAPER_API_KEY`, `VITE_RAG_API_KEY` | both | `""`; the last two fall back to `VITE_API_KEY` |
-| `VITE_LANGFUSE_TRACES_URL`, `VITE_PHOENIX_URL` | both / retrieval | Langfuse project trace URL / Phoenix app URL |
+| `VITE_LANGFUSE_TRACES_URL`, `VITE_PHOENIX_URL` | both / retrieval | Langfuse project trace URL / legacy "Open Phoenix" button URL; its default `https://app.phoenix.arize.com` is retired, so point it at Arize AX (or the desired trace UI) when configuring the deployment |
 
 `VITE_API_URL` and `VITE_RAG_API_URL` are not interchangeable. Vite reads them at dev-server start, so set them in `environment:` or the shell, not at build time.
 
@@ -203,14 +205,14 @@ Never write a dataset into a source bucket: the ingestion service lists a produc
 |---|---|---|
 | Ingestion worker | `file_manager:jobs`, `ingestion:pipeline:jobs`, `ingestion:sync:jobs`, `ingestion:webscrape:jobs` | One worker process per deployment; no hot reload; restart to pick up code |
 | Ingestion pathway worker | Pathway/knowledge pollers | Same |
-| Retrieval eval worker | `eval` | Exactly one. Several workers with different code versions produce inconsistent numbers. `--worker-class rq.worker.SimpleWorker` on Windows. Drain stdout to a file or supervisor (a stalled pipe can block a run); `eval_row_concurrency` defaults to 4; restart after `eval_core` changes. |
+| Retrieval eval worker | `eval` | Exactly one. Several workers with different code versions produce inconsistent numbers. Start with `python -m eval_worker.main`: it initializes tracing, metrics and logs and selects `SimpleWorker` on Windows; the `rq worker` CLI bypasses telemetry. Drain stdout to a file or supervisor (a stalled pipe can block a run); `eval_row_concurrency` defaults to 4; restart after `eval_core` changes. |
 | Scraper worker | `crawl`, `scrape`, `scrape-page` | `SimpleWorker` on Windows; API and worker must share a working directory because `SCRAPE_DATA_DIR` is relative |
 
-Windows has no `os.fork()`. The default RQ worker dies on the first job; `SimpleWorker` is mandatory for both RQ workers.
+Windows has no `os.fork()`. The default RQ worker dies on the first job; the eval worker's `python -m eval_worker.main` entry point selects `SimpleWorker` itself, while the scraper worker CLI still needs `--worker-class rq.worker.SimpleWorker`.
 
 ## 12. Observability
 
-The retrieval API and the eval worker initialise OTLP/HTTP exporters to the collector on 4318 (`rag_shared.tracing.init_tracing`, `rag_shared.metrics.init_metrics`, `rag_shared.logs.init_logs`). The ingestion backend does not export OTLP. Each app exports three signals:
+The retrieval API and the eval worker initialise OTLP/HTTP exporters to the collector on 4318 (`rag_shared.tracing.init_tracing`, `rag_shared.metrics.init_metrics`, `rag_shared.logs.init_logs`). `rag_api.main` does this in its lifespan; the eval worker does it in `eval_worker.main:run`, so start it with `python -m eval_worker.main`, not the `rq worker` CLI. The ingestion backend does not export OTLP. Each app exports three signals:
 
 - **Traces**: `rag.*` spans for turns/sessions/metrics and `chat <model>` CLIENT spans emitted by `rag_shared.genai.llm_span` for text completions (GenAI attributes and `gen_ai.client.*` metrics). `HTTPXClientInstrumentor` nests downstream calls.
 - **Metrics**: `rag.chat.duration`, `rag.stage.duration`, `rag.chat.chunks`, `rag.llm.errors`, `rag.guardrail.blocks`, `eval.row.duration`, `eval.run.duration`, `eval.rows.failed`, `eval.judge.failures`, `gen_ai.client.operation.duration` and `gen_ai.client.token.usage`; labels stay low-cardinality (no query/session/chunk ids).
@@ -218,12 +220,12 @@ The retrieval API and the eval worker initialise OTLP/HTTP exporters to the coll
 
 The collector (`otel/otel-collector-config.yaml`) applies `memory_limiter`, resource attributes and `batch`, then fans out:
 
-- `traces` → `debug`, Phoenix, Langfuse (full spans).
-- `traces/grafana` → `attributes/redact` removes prompt/answer attributes (`input.value` / `output.value` and Langfuse input/output attributes) → Grafana Cloud. Grafana shows latency and metadata, never prompt or answer text.
+- `traces` → `debug`, Arize AX (OTLP/gRPC), Langfuse (full spans).
+- `traces/grafana` → `attributes/redact` deletes `input.value`, `output.value`, `langfuse.trace.input`, `langfuse.trace.output`, `langfuse.observation.input`, `langfuse.observation.output`, `openinference.span.kind`, `rag.session.transcript`, `eval.effective_query`, `latency.effective_query`, `langfuse.observation.metadata.effective_query` and `eval.raw_ragas` → Grafana Cloud. Grafana shows latency, token counts, scores and metadata, never prompt or answer text.
 - `traces/feedback` → `filter/rag_turns` keeps only spans named `rag.chat` and `rag.chat.stream` → rag-api `POST /otlp/v1/traces`.
 - `metrics` and `logs` → `debug`, Grafana Cloud.
 
-Phoenix requires a base URL and the explicit `User-Agent: rag-platform-otel/1.0`; Langfuse accepts OTLP/HTTP only, never gRPC. Grafana Cloud takes the redacted trace copy plus metrics and logs through one `otlp_http/grafana` exporter; a missing `GRAFANA_OTLP_ENDPOINT`/`GRAFANA_AUTH_HEADER` breaks that exporter, not the app.
+Arize AX takes OTLP/gRPC authenticated with `ARIZE_API_KEY` and `ARIZE_SPACE_ID`; its span resource carries `openinference.project.name` from `ARIZE_PROJECT_NAME`. Langfuse accepts OTLP/HTTP only, never gRPC. Grafana Cloud takes the redacted trace copy plus metrics and logs through one `otlp_http/grafana` exporter; a missing `GRAFANA_OTLP_ENDPOINT`/`GRAFANA_AUTH_HEADER` breaks that exporter, not the app. Phoenix Cloud is retired; the native host launcher derives the current Docker config and therefore uses the same active exporters.
 
 Trace modes: `normalize_trace_mode` maps anything other than `test` to `prod`. The turn spans carry `deployment.environment` and `rag.trace_mode`, plus tags from `turn_tags` (test tag and session-memory tag). A `test` turn and a `prod` turn are separated in the trace backends by these attributes.
 
@@ -236,9 +238,10 @@ Tracing/metrics/log export is silent when disabled or when the endpoint is unrea
 | `dashboards/rag-platform-overview.json` | `rag-platform-overview` | turns/s, turn and stage p95, chunks, LLM errors, guardrail blocks, trace-mode split, recent error logs, trace drill-down |
 | `dashboards/genai-llm.json` | `rag-genai-llm` | tokens/s by model/type, completion p50/p95, calls/s, failures by `error.type`, avg input/output tokens, empty completions |
 | `dashboards/offline-evaluation.json` | `rag-offline-evaluation` | eval runs and failed rows, row/run p50/p95, judge failures by metric/reason |
+| `dashboards/traces.json` | `rag-traces` | Tempo TraceQL tables for recent/chat/LLM/test/prod/slow traces and async pipeline metrics spans; redaction legend |
 | `alerts/rules.json` | rule group `rag-platform` | 7 rules: chat p95 warning/critical, LLM error spike, guardrail block spike, GenAI p95, failed eval rows, eval judge failures |
 
-Datasources are discovered from `/api/datasources` (Prometheus/Mimir required, Loki and Tempo optional; overrides `GRAFANA_PROM_DS_UID`, `GRAFANA_LOKI_DS_UID`, `GRAFANA_TEMPO_DS_UID`). Run `python otel/grafana/apply.py --dry-run` to validate files offline, `--only dashboards` or `--only alerts` to apply one group. Optional `GRAFANA_ALERT_WEBHOOK_URL` creates a contact point; notification policies are attached in Grafana. The dashboards are read-only by convention (`overwrite: true` with `X-Disable-Provenance`).
+The metric dashboards use per-series delta queries (`clamp_min((metric - (metric offset ...)) or metric, 0)`) so the first exported sample counts, including after a process restart; per-second charts use a 1-minute delta divided by 60. Datasources are discovered from `/api/datasources` (Prometheus/Mimir required, Loki optional, Tempo required for the Traces panels; overrides `GRAFANA_PROM_DS_UID`, `GRAFANA_LOKI_DS_UID`, `GRAFANA_TEMPO_DS_UID`). Alert rules use the same delta pattern and default `noDataState: OK`, because idle traffic is not an incident; counter rules also have an `or vector(0)` fallback. Run `python otel/grafana/apply.py --dry-run` to validate files offline, `--only dashboards` or `--only alerts` to apply one group. Optional `GRAFANA_ALERT_WEBHOOK_URL` creates a contact point; notification policies are attached in Grafana. Dashboard upserts use `overwrite: true`; `X-Disable-Provenance` is sent for alert rules and contact points, not for dashboard upserts.
 
 ## 13. Health checks
 
@@ -271,11 +274,11 @@ The retrieval container probe `scripts/check_deps.py` reads the resolved `Settin
 | Retired rerank alias | Chat rerank fails with a proxy 4xx; offline run creation replaces a retired alias from `/v1/model/info` and stores `rerank_model_replaced`, failing only if the fallback is unreachable | `RERANKER_ENABLED`, `RERANKER_MODEL`, run config | Use the live default `nvidia-nemotron-3.5-rerank-8b` or disable rerank; inspect `rerank_model_replaced` on the run |
 | Proxy quota / judge failure | A wave of `500`/`503`; chat and metrics fail together; guard judge times out; judge metrics are skipped with `judge_timeout`/`judge_error` and counted in `judge_failures` / `judge_error_rate` | LiteLLM logs; metrics stay `pending`; Offline Evaluation KPI header shows judge failures | Wait for the quota to reset or switch chat/judge models; lower `eval_row_concurrency` (default 4) if concurrent judge calls overload the proxy; keep the judge-free `nonllm_context_*` pair |
 | Structured RAG query failure | Structured answer returns `I could not query the structured data...`; route `structured_error` | Chat trace latency `structured_*`; generated SQL is rejected or DB error | Check product schema tables/`_structured_tables`, confirm the chat model returned a read-only SELECT, and verify `relational_pgvector` synced the files |
-| Grafana exporter / token | Collector logs retry errors; dashboards/alerts are not updated on apply; app requests are unaffected | Collector log; `apply.py` output; failure alert rules | Fix `GRAFANA_OTLP_ENDPOINT`/`GRAFANA_AUTH_HEADER` in `otel/.env`; for apply use a Grafana service-account token, not a `glc_…` Cloud API key; confirm a Prometheus/Mimir datasource exists |
+| Grafana exporter / token | Collector logs retry errors; dashboards/alerts are not updated on apply; app requests are unaffected | Collector log; `apply.py` output; failure alert rules | Fix `GRAFANA_OTLP_ENDPOINT`/`GRAFANA_AUTH_HEADER` (or `ARIZE_*`/`LANGFUSE_*`) in `otel/.env`; for apply use a Grafana service-account token, not a `glc_…` Cloud API key; confirm a Prometheus/Mimir datasource exists and Tempo is configured for the Traces dashboard |
 | Dataset lacks gold passages | Coverage card warns "x of n rows have no reference contexts"; `nonllm_context_*` are absent with `no_reference_contexts` for those rows | `GET /evaluate/datasets/{id}/coverage`; run `skipped` | Re-import/generate rows with `reference_contexts`, or accept LLM-only context metrics; legacy `metadata.reference_context` was backfilled by migration 017 |
 | Ingestion timeout / unreachable | Assistant routes `503`; a scrape job exceeds 1800 s; an RQ job exceeds 3600 s | `INGESTION_SERVICE_URL`; `webscrape_job_timeout_seconds`; `rq_default_timeout` | Restore `:8007`; raise the timeout only with a reason; re-queue the job |
 | Guardrails unreachable | The turn is blocked; traces show `validation_passed: false` and `error` per guard; guard evaluation `infra_error_rate` rises | `:18000/health-check`; trace error fields | Restore the service. Guardrails fail closed by design: a service error blocks instead of silently passing. |
-| Eval worker down / stalled | `metrics_status` stays `pending`; offline and guard runs stay `queued`; a run stalls after a row log line when stdout is not drained | `rq` queue depth; worker log/supervisor | Start exactly one worker with `SimpleWorker` on Windows, with output drained to a log file; restart it after `eval_core` changes; do not raise `eval_row_concurrency` without a proxy concurrency check |
+| Eval worker down / stalled | `metrics_status` stays `pending`; offline and guard runs stay `queued`; a run stalls after a row log line when stdout is not drained | `rq` queue depth; worker log/supervisor | Start exactly one worker with `python -m eval_worker.main` (initializes telemetry and picks `SimpleWorker` on Windows), with output drained to a log file; restart it after `eval_core` changes; do not raise `eval_row_concurrency` without a proxy concurrency check |
 
 ## Recreate checklist
 
@@ -285,6 +288,6 @@ The retrieval container probe `scripts/check_deps.py` reads the resolved `Settin
 - [ ] Both `.env` files are read before `.env.local`; every default in §9 matches the two `Settings` classes.
 - [ ] Migration heads are `021_structured_strategy` and `022_guardrails_dataset_versions`.
 - [ ] Source buckets are `source-<name>-<id8>`; dataset files go only to `dataset-fabric`.
-- [ ] Both RQ workers use `rq.worker.SimpleWorker` on Windows, drain stdout to a file, and only one `eval` worker runs; `eval_row_concurrency` defaults to 4.
-- [ ] Both retrieval processes initialize traces, metrics and logs; the collector has `traces`, `traces/grafana` (redacted), `traces/feedback`, `metrics` and `logs` pipelines; Phoenix, Langfuse and Grafana Cloud receive their signals with `test`/`prod` trace modes preserved.
-- [ ] `python otel/grafana/apply.py --dry-run` validates the three dashboards and rule group; applying uses a service-account token and discovered Prometheus/Mimir datasource.
+- [ ] The eval worker starts with `python -m eval_worker.main` (initializes telemetry and uses `SimpleWorker` on Windows), the scraper worker uses `--worker-class rq.worker.SimpleWorker` on Windows, both drain stdout to a file, and only one `eval` worker runs; `eval_row_concurrency` defaults to 4.
+- [ ] Both retrieval processes initialize traces, metrics and logs; the collector has `traces`, `traces/grafana` (redacted), `traces/feedback`, `metrics` and `logs` pipelines; Arize AX, Langfuse and Grafana Cloud receive their signals with `test`/`prod` trace modes preserved; Phoenix Cloud is retired.
+- [ ] `python otel/grafana/apply.py --dry-run` validates the four dashboards and rule group; applying uses a service-account token and discovered Prometheus/Mimir datasource, and alert rules keep `noDataState: OK`.

@@ -59,6 +59,14 @@ processors:
         action: delete
       - key: rag.session.transcript
         action: delete
+      - key: eval.effective_query
+        action: delete
+      - key: latency.effective_query
+        action: delete
+      - key: langfuse.observation.metadata.effective_query
+        action: delete
+      - key: eval.raw_ragas
+        action: delete
 
   # Keeps only the two turn spans for the feedback pipeline. rag-api ignores any other
   # span anyway, so removing this processor is safe if a collector build lacks `filter`.

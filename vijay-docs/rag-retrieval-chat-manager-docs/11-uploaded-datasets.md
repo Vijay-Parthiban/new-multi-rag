@@ -54,10 +54,11 @@ rows with a fixed page size.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/uploaded-datasets/profiles` | Manual profiles |
+| `GET` | `/api/uploaded-datasets/profiles` | Manual profiles (`?archived=true` lists profiles archived with a deleted product) |
 | `POST` | `/api/uploaded-datasets/profiles` | Create (`name`, `description`, `knowledge_product_id`, `profile_type`, `pipeline_slug` for strategy) |
 | `GET` | `/api/uploaded-datasets/profiles/{id}` | Profile with versions and datasets |
-| `DELETE` | `/api/uploaded-datasets/profiles/{id}` | Delete profile, versions, datasets and objects |
+| `DELETE` | `/api/uploaded-datasets/profiles/{id}` | Delete or archive profile (versions, datasets and objects) |
+| `DELETE` | `/api/uploaded-datasets/profiles/{id}/permanent` | Permanently delete an archived profile |
 | `POST` | `/api/uploaded-datasets/profiles/{id}/versions` | Create version (`version_no` optional, `description`) |
 | `POST` | `/api/uploaded-datasets/versions/{id}/activate` | Make active |
 | `DELETE` | `/api/uploaded-datasets/versions/{id}` | Delete a version and its objects |
@@ -66,9 +67,11 @@ rows with a fixed page size.
 | `GET` | `/api/uploaded-datasets/versions/{id}/items?kind=&limit=&offset=` | Rows of one kind |
 | `GET` | `/api/knowledge-products` | Product select (`8007`) |
 
-Client functions in `api.ts`: `listUploadedProfiles`, `createUploadedProfile`, `getUploadedProfile`,
-`deleteUploadedProfile`, `createUploadedVersion`, `activateUploadedVersion`, `deleteUploadedVersion`,
-`uploadVersionDataset`, `deleteVersionDataset`, `listUploadedVersionItems`.
+Client functions in `api.ts`: `listUploadedProfiles`, `listArchivedUploadedProfiles`,
+`createUploadedProfile`, `getUploadedProfile`, `deleteUploadedProfile`,
+`deleteArchivedUploadedProfile`, `createUploadedVersion`, `activateUploadedVersion`,
+`deleteUploadedVersion`, `uploadVersionDataset`, `deleteVersionDataset`,
+`listUploadedVersionItems`.
 
 ## 4. Backend behaviour
 

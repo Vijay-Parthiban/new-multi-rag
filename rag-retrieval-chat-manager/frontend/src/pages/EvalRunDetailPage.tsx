@@ -431,6 +431,13 @@ export default function EvalRunDetailPage() {
     return () => clearInterval(timer);
   }, [runId, active, load]);
 
+  useEffect(() => {
+    setOpenItems(new Set());
+    setOnlyProblems(false);
+    setView("metrics");
+    setError(null);
+  }, [runId]);
+
   const diagnosis = useMemo<RunDiagnosis | null>(() => {
     const d = run?.diagnosis as RunDiagnosis | undefined;
     return d && "stage_counts" in d ? d : null;
@@ -466,8 +473,18 @@ export default function EvalRunDetailPage() {
           <span
             className="status-badge"
             style={{
-              background: active ? "rgba(56,189,248,0.15)" : "rgba(52,211,153,0.15)",
-              color: active ? "#38bdf8" : "#34d399",
+              background:
+                run.status === "failed"
+                  ? "rgba(248,113,113,0.15)"
+                  : active
+                    ? "rgba(56,189,248,0.15)"
+                    : "rgba(52,211,153,0.15)",
+              color:
+                run.status === "failed"
+                  ? "#f87171"
+                  : active
+                    ? "#38bdf8"
+                    : "#34d399",
             }}
           >
             {run.status}
@@ -539,7 +556,11 @@ export default function EvalRunDetailPage() {
         </div>
       )}
 
-      {run?.error_message && <div className="alert alert-warn">{run.error_message}</div>}
+      {run?.error_message && (
+        <div className={`alert ${run.status === "failed" ? "alert-error" : "alert-warn"}`}>
+          {run.error_message}
+        </div>
+      )}
 
       {run && (
         <TriadPanel
@@ -577,7 +598,7 @@ export default function EvalRunDetailPage() {
         </div>
       )}
 
-      {run && view === "metrics" && <FullMetricsPanel run={run} />}
+      {run && view === "metrics" && <FullMetricsPanel key={run.run_id} run={run} />}
 
       {run && view === "rows" && (
         <div className="panel">

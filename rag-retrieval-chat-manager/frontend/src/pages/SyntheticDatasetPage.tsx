@@ -698,7 +698,7 @@ export default function SyntheticDatasetPage() {
         multi: kinds.includes("multi_turn") ? configFromDraft(creator.multi) : null,
       });
       setCreatorOpen(false);
-      await loadDetail(profileId);
+      await Promise.all([loadDetail(profileId), loadProfiles()]);
       openVersion(created);
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : String(exc));
@@ -714,7 +714,7 @@ export default function SyntheticDatasetPage() {
     try {
       const next = await activateSyntheticVersion(row.id);
       if (versionId === row.id) setVersion(next);
-      if (profileId) await loadDetail(profileId);
+      if (profileId) await Promise.all([loadDetail(profileId), loadProfiles()]);
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : String(exc));
     } finally {
@@ -758,7 +758,7 @@ export default function SyntheticDatasetPage() {
         setVersion(null);
         setRowsKind(null);
       }
-      if (profileId) await loadDetail(profileId);
+      if (profileId) await Promise.all([loadDetail(profileId), loadProfiles()]);
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : String(exc));
     } finally {

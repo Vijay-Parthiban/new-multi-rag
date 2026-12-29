@@ -131,11 +131,12 @@ Per-guard verdicts: keys are the config's guard ids plus any rail the prompt tem
 `chat_message_id` is accepted by `record_trace` but the chat call path never passes it, so it is null
 for chat writes. The Guard Evaluation pipeline mode looks traces up by query and time instead.
 
-A transport or configuration problem is recorded on the same shape with `validation_passed: true`
-and a non-null `error` (`"HTTP <code>"` plus the body, or the exception message), so it is
-distinguishable from a real block. A guard missing from the service reply is reported as
-`"validator missing from the response"` in `error`. There are no confidence scores, matched-entity
-spans or offsets.
+A transport or configuration problem fails closed: `guardrails_client.py::_fail` records every
+requested guard with `validation_passed: false` and a non-null `error` (`"HTTP <code>"` plus the
+first 500 characters of the body, or the exception message), sets `blocked: true` and
+`blocked_by` to the first guard, and the turn is recorded as blocked. A guard missing from the
+service reply is reported as `"validator missing from the response"` with
+`validation_passed: false`. There are no confidence scores, matched-entity spans or offsets.
 
 Guard display names come from `frontend/src/utils/guardLabels.ts` (`guardMeta`, `guardTitle`,
 `humanizeGuardId`). An id the map does not know renders as a readable slug. The map keeps entries for
