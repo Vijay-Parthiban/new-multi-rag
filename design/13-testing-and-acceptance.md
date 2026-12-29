@@ -249,8 +249,15 @@ The full stack was started through `scripts/dev.sh` and checked in Chromium:
   from a multi-turn BoB profile to single-only Valero automatically selected Single-turn and loaded
   coverage. Valero paired runs with complete factual ground truths completed `4/4`, failed `0`
   rows, judge failures `0`; latest run `4a9e4e93-18e9-48ce-b77e-4db0f06eec29` reported mean
-  factual correctness `1.0`, answer correctness `0.9883`. Targeted backend suite passed
-  `102 passed`; `npx tsc -b` was clean.
+  factual correctness `1.0`, answer correctness `0.9883`.
+- Offline Evaluation UI sweep on 2026-12-29 across the latest run of all eight pipelines
+  (`structured`, `image_vision`, `adaptive`, `corrective`, `self_rag`, `hybrid`, `lexical`,
+  `vector`) verified RAG triad, Overall KPIs, Strategy checks, Metrics by benchmark profile,
+  Retrieval/Reranker/Generation stage tabs, Open full metrics details and Question rows with no
+  NaN or empty sections. Image-vision runs show `Text-context triad metrics were skipped for
+  page-image evidence` and `TEXT-CONTEXT SKIPPED: 4` (not a run problem); fast-tier runs show the
+  fast-tier explanation. Valero pipeline now auto-selects Manual profiles. Targeted backend tests
+  `33 passed` (`test_attribution.py`, `test_run_diagnosis_summary.py`); `npx tsc -b` was clean.
 
 ## 13. Observability verification (2026-12-29)
 

@@ -965,6 +965,7 @@ export type DiagnosisStage =
   | "rerank"
   | "generation_grounding"
   | "generation_relevance"
+  | "not_applicable"
   | "unknown";
 
 export interface ItemDiagnosis {

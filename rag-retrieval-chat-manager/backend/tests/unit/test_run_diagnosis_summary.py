@@ -47,6 +47,50 @@ def test_a_run_with_no_rows_yet_says_so():
     assert "No row has been scored yet" in summary
 
 
+def test_image_vision_summary_does_not_call_intentional_skips_an_error():
+    summary = _diagnosis_summary(_counts(not_applicable=4), None)
+
+    assert "expected for image_vision" in summary
+    assert "That is a run problem" not in summary
+
+
+def test_non_image_context_skips_do_not_blame_page_images():
+    row = _Item(
+        triad={
+            "answer_relevancy": 0.91,
+            "skipped": {
+                "context_relevance": "no_contexts",
+                "response_groundedness": "no_contexts",
+            },
+        }
+    )
+
+    diagnostics = _run_diagnosis([row, _Item(triad={"context_relevance": 0.9, "response_groundedness": 0.9, "answer_relevancy": 0.9})])
+
+    assert diagnostics["stage_counts"]["not_applicable"] == 1
+    assert "page-image" not in diagnostics["summary"]
+    assert "1 row(s) skipped text-context triad metrics" in diagnostics["summary"]
+
+
+def test_image_vision_partial_triad_is_not_reported_as_a_run_problem():
+    row = _Item(
+        triad={
+            "answer_relevancy": 0.935,
+            "skipped": {
+                "context_relevance": "image_evidence_not_in_text_context",
+                "response_groundedness": "image_evidence_not_in_text_context",
+            },
+        }
+    )
+
+    diagnostics = _run_diagnosis([row, row], {"rag_strategy": "image_vision"})
+
+    assert diagnostics["stage_counts"]["not_applicable"] == 2
+    assert diagnostics["stage_counts"]["unknown"] == 0
+    assert "expected for image_vision" in diagnostics["summary"]
+    assert "That is a run problem" not in diagnostics["summary"]
+
+
 def test_the_scored_count_excludes_unscored_rows():
     diagnostics = _run_diagnosis(
         [

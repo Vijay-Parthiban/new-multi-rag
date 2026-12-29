@@ -1206,6 +1206,15 @@ export default function GoldenEvaluationsPage() {
   }, [selectedPipeline, profileSource, loadProfiles]);
 
   useEffect(() => {
+    if (!selectedPipeline || profiles.length === 0) return;
+    if (profiles.some((profile) => profile.source === profileSource)) return;
+    const alternative: ProfileSource = profileSource === "synthetic" ? "manual" : "synthetic";
+    if (profiles.some((profile) => profile.source === alternative)) {
+      setProfileSource(alternative);
+    }
+  }, [selectedPipeline, profiles, profileSource]);
+
+  useEffect(() => {
     void refresh();
   }, [refresh]);
 

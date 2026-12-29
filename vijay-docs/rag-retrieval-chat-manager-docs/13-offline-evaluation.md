@@ -20,7 +20,9 @@ strategy profiles may be linked to the same pipeline and all appear. The `Synthe
 `Manual profiles` toggle at the top of the Dataset profile section filters **both** the Core profile
 card and the strategy-profile cards: Synthetic shows Synthetic Core + Synthetic strategy profiles,
 Manual shows Manual Core + Manual strategy profiles. Profiles from another Knowledge Product never
-appear.
+appear. If the selected source has no profiles for the selected pipeline's Knowledge Product while
+the other source has profiles (for example Valero has Manual profiles only), the page switches to
+that available source automatically.
 
 The operator selects one Core profile and one linked strategy profile; both must have the chosen
 dataset kind (single-turn or multi-turn). If a pipeline, profile or source change leaves the chosen
@@ -102,7 +104,10 @@ Every assistant strategy is selectable and accepted by the run route, including 
 `structured`. `image_vision` scores reference/custom metrics and visual citation metrics against
 `expected_sources` pages; LLM and non-LLM context metrics plus `context_relevance` and
 `response_groundedness` are skipped with `image_evidence_not_in_text_context` rather than scoring
-page text as evidence.
+page text as evidence. Its RAG triad therefore shows Answer relevance only; the two text-context
+metrics read `not scored`, the badge reads `TEXT-CONTEXT SKIPPED: n`, and the summary states that
+this is expected for `image_vision` rather than a run error. Intentional skips (page-image
+evidence, missing contexts, refusal rows) are diagnosed as `not_applicable`, not `unknown`.
 
 The run panel's **Strategy** row shows the pipeline strategy; **Strategy settings** appears for
 `self_rag`/`corrective` (relevance threshold, max revisions) and `adaptive` (rounds, direct answer,

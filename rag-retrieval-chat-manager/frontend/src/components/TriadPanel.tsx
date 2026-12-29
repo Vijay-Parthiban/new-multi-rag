@@ -51,6 +51,7 @@ export const STAGE_TONE: Record<DiagnosisStage, string> = {
   rerank: "#f472b6",
   generation_grounding: "#f87171",
   generation_relevance: "#fb923c",
+  not_applicable: "#94a3b8",
   unknown: "#94a3b8",
 };
 
@@ -194,6 +195,7 @@ const LABELS: Record<DiagnosisStage, string> = {
   rerank: "Reranker",
   generation_grounding: "Generation — invented",
   generation_relevance: "Generation — off the question",
+  not_applicable: "Text-context skipped",
   unknown: "Not scored",
 };
 

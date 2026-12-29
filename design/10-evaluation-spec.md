@@ -214,7 +214,10 @@ through the normal pipeline path. The Offline Evaluation page shows every assist
 the memory gate can freeze a run (a missing Core/strategy profile shows the profile-required
 warning). For `image_vision`, LLM/non-LLM context metrics plus `context_relevance` and
 `response_groundedness` are recorded as skipped with `image_evidence_not_in_text_context`;
-reference, custom and visual-citation metrics still run.
+reference, custom and visual-citation metrics still run. The diagnosis classifies intentional
+triad skips (`image_evidence_not_in_text_context`, `no_contexts`, `refusal_row`) as
+`not_applicable` rather than `unknown`; when Answer relevance is still scored, the summary calls
+this expected image-vision behavior instead of a run problem.
 Each row's asyncio event loop gets its own `AsyncOpenAI` judge client and closes it when the
 loop ends, so concurrent worker threads do not share one httpx pool across loops. The run
 completes with `aggregate_run_metrics`, or fails with the error text.

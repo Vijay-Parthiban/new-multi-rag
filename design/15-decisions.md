@@ -522,6 +522,29 @@ state), force single-turn globally (rejected: blocks multi-turn runs), replace f
 with a semantic metric (rejected: changes the benchmark definition; ground-truth quality is the
 documented fix).
 
+## ADR-033 — Intentional triad skips are not a run problem; profile source follows availability
+
+**Status:** accepted (2026-12-29).
+**Context:** Image-vision runs intentionally skip `context_relevance` and
+`response_groundedness` (`image_evidence_not_in_text_context`) because answers use page images.
+`diagnose` treated the partial triad as `unknown`, so `_diagnosis_summary` printed “No row produced
+a readable score ... run problem” despite scored Answer relevance. Selecting a pipeline whose
+profiles exist only under the other author tab also left the page showing “No synthetic profile”
+and a disabled run button.
+**Decision:** `diagnose` accepts the stored triad skip reasons and returns a `not_applicable`
+stage when remaining Answer relevance is scored and missing text-context metrics were skipped for
+`image_evidence_not_in_text_context`, `no_contexts` or `refusal_row`. Stage counts/summaries
+distinguish page-image skips from missing text-passage skips and never call them a run problem.
+The Offline Evaluation page auto-selects the Synthetic/Manual source that has profiles for the
+selected pipeline's Knowledge Product.
+**Consequences:** RAG triad summaries and per-row diagnosis are accurate for image-vision and
+contextless rows; detail page shows `TEXT-CONTEXT SKIPPED: 4`; Valero opens its Manual core and
+strategy profiles without a manual tab switch. Grounded failures still outrank intentional skips.
+**Alternatives:** report all partial triads as unknown (rejected: false run failures for image
+vision), treat image-vision triads as healthy (rejected: only Answer relevance scored), hide the
+empty-source tabs (rejected: users can still inspect them), force manual source globally (rejected:
+BoB and Structured have synthetic profiles).
+
 ## Recreate checklist
 
 - [ ] Each decision above is reflected in code or configuration, not only in prose.

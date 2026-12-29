@@ -51,6 +51,7 @@ STAGES = (
     "rerank",
     "generation_grounding",
     "generation_relevance",
+    "not_applicable",
     "unknown",
 )
 
@@ -60,8 +61,18 @@ STAGE_LABELS = {
     "rerank": "Reranker",
     "generation_grounding": "Generation — invented",
     "generation_relevance": "Generation — off the question",
+    "not_applicable": "Text-context skipped",
     "unknown": "Not scored",
 }
+
+# Missing triad scores caused by an honest input/evidence rule, not a judge failure.
+INTENTIONAL_TRIAD_SKIPS = frozenset(
+    {
+        "image_evidence_not_in_text_context",
+        "no_contexts",
+        "refusal_row",
+    }
+)
 
 
 def _winner(
@@ -110,6 +121,7 @@ def diagnose(
     retrieval_mrr: float | None = None,
     rerank_mrr: float | None = None,
     rerank_enabled: bool | None = True,
+    triad_skips: Mapping[str, str] | None = None,
 ) -> Diagnosis:
     """Read the triad and name the stage.
 
@@ -177,6 +189,25 @@ def diagnose(
         if value is None
     ]
     if missing:
+        skips = triad_skips or {}
+        skip_reasons = {skips.get(name) for name in missing}
+        if (
+            answer_relevancy is not None
+            and skip_reasons
+            and skip_reasons.issubset(INTENTIONAL_TRIAD_SKIPS)
+        ):
+            if "image_evidence_not_in_text_context" in skip_reasons:
+                reason = (
+                    "Image-vision answers use page-image evidence, so text-context triad "
+                    "metrics (context_relevance, response_groundedness) were skipped; "
+                    "answer relevance is scored from the question and answer."
+                )
+            else:
+                reason = (
+                    f"No text-passage triad evidence was scored for {', '.join(missing)}; "
+                    "answer relevance is scored from the question and answer."
+                )
+            return Diagnosis("not_applicable", reason, evidence)
         return Diagnosis(
             "unknown",
             f"The triad is incomplete: {', '.join(missing)} did not score, so no stage can be "
@@ -214,7 +245,7 @@ def dominant_stage(counts: Mapping[str, int]) -> str | None:
     failures = {
         stage: n
         for stage, n in counts.items()
-        if stage not in ("healthy", "unknown") and n
+        if stage not in ("healthy", "unknown", "not_applicable") and n
     }
     if not failures:
         return None

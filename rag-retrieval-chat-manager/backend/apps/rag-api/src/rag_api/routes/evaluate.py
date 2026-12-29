@@ -1199,8 +1199,9 @@ def _item_diagnosis(
     rerank_enabled: bool | None = True,
 ) -> Diagnosis:
     rerank = rerank_metrics or {}
+    generation = generation_metrics or {}
     return diagnose(
-        _item_triad(generation_metrics),
+        _item_triad(generation),
         # `mrr_before_at_k` is the retrieved ranking cut to the depth the reranker produced,
         # which is the only pair that isolates the reranker's own effect. It is absent on runs
         # recorded before it existed, so the score over every retrieved chunk is the fallback.
@@ -1209,6 +1210,9 @@ def _item_diagnosis(
         else _as_float((retrieval_metrics or {}).get("mrr")),
         rerank_mrr=_as_float(rerank.get("mrr_after")),
         rerank_enabled=rerank_enabled,
+        triad_skips=generation.get("skipped")
+        if isinstance(generation.get("skipped"), dict)
+        else None,
     )
 
 
@@ -1228,12 +1232,34 @@ def _mean_triad(triads: list[dict[str, float]]) -> dict[str, float | None]:
     }
 
 
-def _diagnosis_summary(counts: dict[str, int], dominant: str | None) -> str:
+def _diagnosis_summary(
+    counts: dict[str, int], dominant: str | None, skipped_reason: str | None = None
+) -> str:
     # `unknown` means the row produced no reading at all, so it can neither pass nor fail.
-    # Counting it as scored is how a run that read nothing printed "All 65 scored rows pass".
-    scored = sum(n for stage, n in counts.items() if stage != "unknown")
+    # `not_applicable` means an intentional input rule (page-image evidence, no text
+    # contexts, refusal) skipped the text-context triad metrics while answer relevance ran.
+    scored = sum(n for stage, n in counts.items() if stage not in ("unknown", "not_applicable"))
     unscored = counts.get("unknown", 0)
+    skipped_context = counts.get("not_applicable", 0)
+    image_skipped = skipped_reason is None or "image-vision" in skipped_reason.lower()
     if not scored:
+        if skipped_context and not unscored:
+            if image_skipped:
+                return (
+                    "Text-context triad metrics were skipped for page-image evidence; answer "
+                    "relevance is scored. This is expected for image_vision, not a run problem."
+                )
+            return (
+                "Text-context triad metrics were skipped for rows without text-passage "
+                "evidence; answer relevance is scored."
+            )
+        if skipped_context and unscored:
+            basis = "page-image evidence" if image_skipped else "missing text-passage evidence"
+            return (
+                f"{skipped_context} row(s) skipped text-context triad metrics for {basis}; "
+                f"{unscored} row(s) produced no readable score. Check the row errors and the "
+                "worker log."
+            )
         if unscored:
             return (
                 f"No row produced a readable score ({unscored} unscored). That is a run problem, "
@@ -1242,6 +1268,9 @@ def _diagnosis_summary(counts: dict[str, int], dominant: str | None) -> str:
         return "No row has been scored yet."
     healthy = counts.get("healthy", 0)
     tail = f" {unscored} row(s) produced no score and are not counted." if unscored else ""
+    if skipped_context:
+        evidence = " for page-image evidence." if image_skipped else "."
+        tail += f" {skipped_context} row(s) skipped text-context triad metrics{evidence}"
     if dominant is None:
         return (
             f"All {scored} scored rows pass the triad. The retriever found relevant passages, "
@@ -1275,15 +1304,19 @@ def _run_diagnosis(items: list, config: dict | None = None) -> dict:
     ]
     counts = stage_counts(diagnoses)
     dominant = dominant_stage(counts)
+    skipped_diagnoses = [d for d in diagnoses if d.stage == "not_applicable"]
+    skipped_reason = skipped_diagnoses[0].reason if skipped_diagnoses else None
     return {
         "triad": _mean_triad([_item_triad(i.generation_metrics) for i in items]),
         "stage_counts": counts,
         "dominant_stage": dominant,
         "dominant_label": STAGE_LABELS.get(dominant) if dominant else None,
-        "summary": _diagnosis_summary(counts, dominant),
-        # Rows that produced no reading are counted in stage_counts but not here, so this
-        # number always equals the rows the summary reasons about.
-        "scored_items": sum(n for stage, n in counts.items() if stage != "unknown"),
+        "summary": _diagnosis_summary(counts, dominant, skipped_reason),
+        # Rows that produced a full triad reading are counted here; unknown and
+        # intentional text-context skips stay in stage_counts separately.
+        "scored_items": sum(
+            n for stage, n in counts.items() if stage not in ("unknown", "not_applicable")
+        ),
         "unscored_items": counts.get("unknown", 0),
     }
 

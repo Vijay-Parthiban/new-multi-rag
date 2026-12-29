@@ -156,6 +156,32 @@ def test_no_scores_at_all_is_unknown():
     assert "no triad score" in result.reason.lower()
 
 
+def test_image_vision_context_skips_are_not_a_run_problem():
+    result = diagnose(
+        _triad(context_relevance=None, response_groundedness=None, answer_relevancy=0.935),
+        triad_skips={
+            "context_relevance": "image_evidence_not_in_text_context",
+            "response_groundedness": "image_evidence_not_in_text_context",
+        },
+    )
+
+    assert result.stage == "not_applicable"
+    assert "image" in result.reason.lower()
+    assert "answer relevance" in result.reason.lower()
+
+
+def test_unexplained_partial_triad_remains_unknown():
+    result = diagnose(
+        _triad(context_relevance=None, response_groundedness=None, answer_relevancy=0.935),
+        triad_skips={
+            "context_relevance": "judge_error",
+            "response_groundedness": "judge_error",
+        },
+    )
+
+    assert result.stage == "unknown"
+
+
 def test_every_reading_carries_its_numbers():
     result = diagnose(_triad(0.2, 0.8, 0.9), retrieval_mrr=0.7, rerank_mrr=0.7)
     evidence = result.evidence
