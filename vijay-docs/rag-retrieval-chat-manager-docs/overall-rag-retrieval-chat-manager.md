@@ -173,7 +173,9 @@ Three distinct loops share `eval_core` and the `eval` queue:
    `RAGPipeline.chat`, so every evaluable strategy including `self_rag`, `corrective`, `adaptive`,
    `structured` and `image_vision` is measured. It resolves the pipeline's active prompt template
    and pins it on the run (`prompt_template_id`, `name`, `version_no`, `commit_sha`,
-   `system_prompt`); it does **not** apply the pipeline's guardrails config. Runs accept
+   `system_prompt`), pins pipeline `model_settings`, and for `image_vision` uses
+   `knowledge_product.image_embedding_model`; it does **not** apply the pipeline's guardrails
+   config. Runs accept
    `evaluation_tier` (`fast`/`standard`/`deep`). A paired run scores the Knowledge Product's
    source-filtered Core profile and one pipeline-linked strategy profile of the same source: the
    page clamps `Rows to test` to the smaller dataset and sends it as `sample_size`, each profile
@@ -186,15 +188,18 @@ Three distinct loops share `eval_core` and the `eval` queue:
    precision/recall, entity recall off by default, faithfulness, answer relevancy/correctness,
    similarity, factual correctness, BLEU/ROUGE/chrF), triad and
    `behavior_match`/`keypoint_coverage`, plus stage timings. A metric that cannot score is stored
-   with a skip reason (including `no_reference_contexts` and `judge_timeout`/`judge_error`); the
-   aggregate carries per-metric coverage, p50/p95 for timings, `stderr_*`/`ci95_*` uncertainty and
-   `judge_failures`/`judge_error_rate`. Judge/rerank aliases are resolved against LiteLLM
-   `/v1/model/info` at run creation and replacements are recorded. Rows run concurrently
-   (`eval_row_concurrency` default 4) with a per-row judge client.
-   `GET /evaluate/datasets/{id}/coverage` reports per-family full/partial/none status and warnings
-   before a run; synthetic regeneration is copy-on-write. `GET /evaluate/runs/{id}/compare`
-   provides paired comparisons and `GET /evaluate/leaderboard` / `leaderboard/compare` feed the
-   `/leaderboard` page.
+   with a skip reason (including `no_reference_contexts`, `judge_timeout`/`judge_error`, and
+   explicit `no_expected_*` strategy metadata skips); the aggregate carries per-metric coverage,
+   p50/p95 for timings, `stderr_*`/`ci95_*` uncertainty and `judge_failures`/`judge_error_rate`.
+   Strategy checks appear in the selected-run panel, full metrics, profile comparison and
+   leaderboard comparison, with `Partial · reason` for partial rows and `not_recorded` for legacy
+   runs. Judge/rerank aliases are resolved against LiteLLM `/v1/model/info` at run creation and
+   replacements are recorded. Rows run concurrently (`eval_row_concurrency` default 4) with a
+   per-row judge client. `GET /evaluate/datasets/{id}/coverage` reports per-family full/partial/none
+   status and warnings before a run; synthetic regeneration is copy-on-write, structured profiles
+   require a structured source (`NO_STRUCTURED_FILES`), and per-context scaling covers small
+   corpora. `GET /evaluate/runs/{id}/compare` provides paired comparisons and
+   `GET /evaluate/leaderboard` / `leaderboard/compare` feed the `/leaderboard` page.
 3. **Guardrail evaluation.** `run_guardrails_evaluation(run_id)` scores a guardrail golden set in
    `service` mode (guards on the text) or `pipeline` mode (the real chat turn, read from its traces),
    with confusion, benign-pass, over-block, severity-weighted recall, mask correctness, infra-error,
@@ -357,9 +362,11 @@ cd ../frontend && node node_modules/vite/bin/vite.js --force --host 0.0.0.0 --po
 
 - `image_vision` is evaluable offline: LLM/non-LLM context metrics plus `context_relevance` and
   `response_groundedness` are skipped with `image_evidence_not_in_text_context`;
-  reference/custom and visual-citation metrics still score.
-  Optional strategy extension fields in row metadata drive route, SQL/result, citation and
-  refusal metrics; absent expected fields are skipped, not zeroed.
+  reference/custom and visual-citation metrics still score. Optional strategy extension fields in
+  row metadata drive route, SQL/result, citation and refusal metrics; absent expected fields are
+  recorded as explicit `no_expected_*` skips, not zeroed. The Strategy checks panel, Full metrics
+  details, profile comparison and Leaderboard comparison show strategy metrics by default;
+  partial rows render `Partial · reason`, and legacy missing checks render `not_recorded`.
 - A multi-turn run needs an enabled Redis destination on the pipeline's Knowledge Product; without
   one the run is stateless whatever the dataset kind, and the page refuses to start it.
 - The OpenAI-compatible route is single-turn; multi-turn memory needs the `session_id` extension.
@@ -375,12 +382,16 @@ cd ../frontend && node node_modules/vite/bin/vite.js --force --host 0.0.0.0 --po
 - Offline runs share one `eval` queue with chat metrics and guardrail runs; more workers or separate
   queues are the upgrade path. `eval_row_concurrency` defaults to 4; drain the worker's stdout to a
   file/supervisor and restart it after `eval_core` changes.
-- Offline evaluation applies and pins the pipeline's active prompt template, and uses its
-  configured retrieval strategy, stores, models and session memory; it does not apply the
-  guardrails config. Guardrail behaviour is measured live or by Guard Evaluation.
+- Offline evaluation applies and pins the pipeline's active prompt template, sampling settings and
+  image-vision embedding model, and uses its configured retrieval strategy, stores and session
+  memory; it does not apply the guardrails config. Guardrail behaviour is measured live or by
+  Guard Evaluation.
 - `ragas_context_entity_recall_enabled` defaults to false; the judge-free context pair scores
   `reference_contexts`. Synthetic rows do not emit `question_type`/`category` metadata, so the
-  per-category aggregate is empty unless `additional_metadata` supplies a label.
+  per-category aggregate is empty unless `additional_metadata` supplies a label. Synthetic profiles
+  enforce `NO_STRUCTURED_FILES` for structured strategies and raise the effective per-context
+  golden request when contexts are fewer than the target rows; structured result chunks match
+  paged sources by name.
 - The knowledge-products proxy (`routes/knowledge.py`) is reachable but unused: the frontend calls
   the ingestion API directly. Both backends import `shared-contracts`; wire compatibility is still
   checked by `scripts/e2e_kp_contract.py`.

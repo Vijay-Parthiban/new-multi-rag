@@ -65,10 +65,21 @@ export default function RowDrawer({
 }) {
   const conversation = rowConversation(item);
   const sources = Array.isArray(item.expected_sources)
-    ? item.expected_sources.map(sourceLabel)
+    ? item.expected_sources.map((source) => {
+        const label = sourceLabel(source);
+        const page =
+          source && typeof source === "object"
+            ? (source as { page?: unknown }).page
+            : null;
+        return page !== null && page !== undefined && page !== ""
+          ? `${label} · p${String(page)}`
+          : label;
+      })
     : [];
   const evolutions = rowQuestionTypes(item.metadata);
-  const contexts = asList(item.metadata?.source_contexts);
+  const contexts = item.reference_contexts?.length
+    ? asList(item.reference_contexts)
+    : asList(item.metadata?.source_contexts);
   const scenario = typeof item.metadata?.scenario === "string" ? item.metadata.scenario : null;
   const model = typeof item.metadata?.model === "string" ? item.metadata.model : null;
 
@@ -197,7 +208,10 @@ export default function RowDrawer({
           {Object.entries(item.metadata ?? {})
             .filter(
               ([key, value]) =>
-                key !== "expected_turns" && value !== null && value !== "" && value !== undefined,
+                !["expected_turns", "source_contexts"].includes(key) &&
+                value !== null &&
+                value !== "" &&
+                value !== undefined,
             )
             .map(([key, value]) => (
               <section className="sd-row-section" key={key}>

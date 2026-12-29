@@ -131,12 +131,12 @@ survives a restart when Redis memory is enabled.
 | Uploaded datasets: profiles, versions, storage | `routes/uploaded_datasets.py` |
 | Dataset validator: conversations, rows, output datasets; profile/version preview/edit scope | `routes/dataset_validator.py`, `routes/dataset_profiles.py` |
 | Validator profile scoping: Core covers all KP pipelines, strategy linked pipeline, source filter filters both; multi-slug conversation repository | `dataset_validator.py::_profile_pipeline_slugs`, `conversation_turn_repository.py`, `DatasetValidatorPage.tsx` |
-| Synthetic datasets: evolutions, single/multi, quality fields, Core/strategy profiles and strategy presets | `routes/synthetic_datasets.py`, `eval_core/synthesis.py`, `eval_core/synthesis_strategy.py`, migration `019` |
+| Synthetic datasets: evolutions, single/multi, quality fields, Core/strategy profiles and strategy presets, structured-source guard, dynamic per-context scaling | `routes/synthetic_datasets.py`, `eval_core/synthesis.py`, `eval_core/synthesis_constants.py`, `eval_core/synthesis_strategy.py`, migration `019` |
 | Pages: uploaded, synthetic, validator | `pages/*` |
 
 **Acceptance:** each source produces a dataset the Offline Evaluation page can select; rows follow
 the canonical schema with `reference_contexts`; files land in `dataset-fabric`.
-**Status:** Done; every producer populates `reference_contexts` (migration `017`), synthetic regeneration is copy-on-write, the Dataset Validator enriches rows from the graded turn's trace, and its Core/strategy profile scoping and profile/version-scoped preview/edit were verified on 2026-12-28.
+**Status:** Done; every producer populates `reference_contexts` (migration `017`), synthetic regeneration is copy-on-write, the Dataset Validator enriches rows from the graded turn's trace, its Core/strategy profile scoping and profile/version-scoped preview/edit were verified on 2026-12-28, and the row editor exposes optional strategy check metadata. Synthetic generation enforces the hard filtration threshold, low-information chunk drop and single-turn validity filter, uses a dedicated `structured` preset with `NO_STRUCTURED_FILES` guards, exposes `reference_contexts`, and raises the effective per-context golden request when contexts are fewer than the row target.
 
 ## M10 — Offline evaluation
 
@@ -151,9 +151,11 @@ the canonical schema with `reference_contexts`; files land in `dataset-fabric`.
 | Evaluation pages, run detail, compare and leaderboard | `GoldenEvaluationsPage`, `EvalRunDetailPage`, `LeaderboardPage` |
 | Evaluation tiers, deep diagnostics, prompt-template pinning and conversation metrics | `routes/evaluate.py`, `eval_worker/tasks.py`, `eval_core/runner.py`, `eval_core/ragas_client.py` |
 | Profile/source filtering, paired row clamping and full metrics/row UI verified | `GoldenEvaluationsPage.tsx` (`effectiveRows` → `sample_size`), `EvalRunDetailPage.tsx` |
+| Strategy-specific metrics/skips and strategy checks UI | `eval_core/strategy_metrics.py`, `EvalRunDetailPage.tsx`, `GoldenEvaluationsPage.tsx`, `LeaderboardPage.tsx` |
+| Strategy execution parity: structured source matching, image-vision embedding model and pipeline sampling | `eval_core/source_match.py`, `routes/evaluate.py`, `tasks.py`, `GoldenEvaluationsPage.tsx` |
 
 **Acceptance:** a run reports retrieval, rerank, judge, judge-free context and latency blocks; undefined metrics are absent with reasons (including `no_reference_contexts`, `judge_timeout`, `judge_error`); the aggregate carries `stderr_*`/`ci95_*`, coverage and `judge_failures`/`judge_error_rate`; the coverage preview states per-family status before a run; a multi-turn row replays its turns; retired judge/rerank aliases are recorded when replaced.
-**Status:** Done; metric set as in `design/10-evaluation-spec.md`. Offline runs apply the pipeline's active prompt template (pinned on the run) but not its guardrails config. The Offline Evaluation page accepts every assistant strategy including `structured` and `image_vision`, filters Core/strategy profiles by the selected pipeline's Knowledge Product and source tab, shows every strategy profile linked to that pipeline, and sends clamped `effectiveRows` as paired `sample_size`; single-turn and multi-turn runs are separate. It supports `fast`/`standard`/`deep` tiers, deep-judge diagnostics, paired run comparison and the Performance Leaderboard. `image_vision` skips LLM/non-LLM context metrics plus `context_relevance`/`response_groundedness` with `image_evidence_not_in_text_context`; optional strategy extension metrics score only when their metadata fields are present. Verified 2026-12-28 with BoB Vector 5+5 paired runs and full metrics/row views; image-vision/extension behavior covered by unit tests.
+**Status:** Done; metric set as in `design/10-evaluation-spec.md`. Offline runs apply the pipeline's active prompt template, sampling settings and image-vision embedding model (pinned on the run) but not its guardrails config. The Offline Evaluation page accepts every assistant strategy including `structured` and `image_vision`, shows truthful strategy path/settings in the pipeline summary, filters Core/strategy profiles by the selected pipeline's Knowledge Product and source tab, shows every strategy profile linked to that pipeline, and sends clamped `effectiveRows` as paired `sample_size`; single-turn and multi-turn runs are separate. It supports `fast`/`standard`/`deep` tiers, deep-judge diagnostics, paired run comparison and the Performance Leaderboard. Strategy extension metrics record explicit `no_expected_*` skips when metadata is absent; strategy checks are shown in the selected-run panel, full metrics, profile table and leaderboard comparison, with legacy `not_recorded` and `Partial · reason` states. Structured result chunks match paged sources by name. `image_vision` skips LLM/non-LLM context metrics plus `context_relevance`/`response_groundedness` with `image_evidence_not_in_text_context`. Verified 2026-12-29 with all non-vision pipeline runs and strategy checks/skip/partial UI coverage; unit tests cover image-vision and extension behavior.
 
 ## M11 — Guard evaluation
 
@@ -181,16 +183,16 @@ skipped; a rail behind an earlier block is unverified.
 | Typed ingestion boundary, store contracts and sync-versioned retrieval result cache | `libs/shared/src/rag_shared/ingestion_client.py`, `shared-contracts/shared_contracts/storage.py`, `libs/rag-core/src/rag_core/result_cache.py` |
 | Live browser verification of all ingestion/retrieval routes and Structured RAG chat | `design/13-testing-and-acceptance.md` §11 |
 
-**Status:** Done for the current scope; verified 2026-12-28 with retrieval/dataset/offline/guardrails
-test files, frontend `npx tsc -b`, and browser verification of Dataset Validator, Offline
-Evaluation single/multi paired runs and Guardrails Dataset/Guard Evaluation flows.
+**Status:** Done for the current scope; verified 2026-12-29 with retrieval/dataset/offline/guardrails
+test files, frontend `npx tsc -b`, live browser verification of all non-vision pipeline runs,
+strategy checks/skip/partial rendering, and Guardrails Dataset/Guard Evaluation flows.
 
 ## Known gaps carried into the next iteration
 
 1. Multi-turn rows replay every user turn; the final answer plus conversation metrics score. There are no per-turn scores beyond the stored generated transcript.
-2. `image_vision` skips LLM/non-LLM context metrics plus `context_relevance`/`response_groundedness` offline (`image_evidence_not_in_text_context`); reference/custom and visual-citation metrics score. Strategy extension metrics require optional metadata fields; gold SQL is not executed.
+2. `image_vision` skips LLM/non-LLM context metrics plus `context_relevance`/`response_groundedness` offline (`image_evidence_not_in_text_context`); reference/custom and visual-citation metrics score. Strategy extension metrics score from optional metadata fields or appear as explicit `no_expected_*` skips; the Dataset Validator row editor can add those fields, and gold SQL is not executed.
 3. Offline evaluation uses the pipeline's retrieval strategy, stores, models, session memory and active prompt template (pinned on the run); it does not apply the pipeline's guardrails config. Guardrails are measured only live or through Guard Evaluation.
-4. GraphRAG is still not implemented. Adaptive routing and Structured RAG are implemented (ingestion migrations `020`/`021`, `structured_loader.py`, `adaptive.py`, `structured.py`); structured synthetic profiles currently use the `general` preset rather than a specialized generator.
+4. GraphRAG is still not implemented. Adaptive routing and Structured RAG are implemented (ingestion migrations `020`/`021`, `structured_loader.py`, `adaptive.py`, `structured.py`); structured synthetic profiles use the `structured` preset and require at least one structured source file, but do not generate SQL/result expectation metadata.
 5. Uploaded dataset re-upload inside a version and dataset/version deletion cascade evaluation runs; synthetic Regenerate is copy-on-write. Prompt and guard configs have Git-backed libraries (migrations `018`/`020`); pipelines and ingestion profiles still have no version history.
 6. Guardrails LLM rails depend on the shared proxy and fail closed on provider failures; the turn is blocked and the trace records the error. Offline judge failures are recorded and counted (`judge_timeout`/`judge_error`, `judge_failures`, `judge_error_rate`), but the affected scores are still absent.
 7. Both ingestion and retrieval import `shared-contracts` for wire/store models; `scripts/e2e_kp_contract.py` remains the HTTP wire-equality check.
@@ -213,5 +215,6 @@ Each milestone ends with its acceptance check from this file and the matching se
 - [ ] One `eval` worker, output drained to a file/supervisor, `eval_row_concurrency=4`.
 - [ ] Structured RAG and Adaptive RAG acceptance checks pass; prompt/guard libraries activate and materialize their active version.
 - [ ] Coverage preview, reference-context non-LLM metrics, model-catalog resolution, profile/version-scoped validation/preview, paired row clamping and copy-on-write regeneration are in place; guardrails dataset profiles/versions and archive stamps are in place.
+- [ ] Strategy-specific metrics/skips, Strategy checks panel, partial `Partial · reason` / legacy `not_recorded` states, structured source matching, image-vision embedding/sampling parity and Dataset Validator strategy metadata fields are in place.
 - [ ] Typed `IngestionClient`, store-contract constants and sync-versioned retrieval cache are in place; the browser smoke record is current.
 - [ ] Known gaps listed and reproduced before they are "fixed".

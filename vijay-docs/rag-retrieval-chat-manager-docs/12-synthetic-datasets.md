@@ -54,7 +54,7 @@ and permanent delete.
 Generation status is polled while a version is generating: per-kind phases are
 `reading_chunks`, `generating_single`, `generating_multi`, `saving`, plus progress counters for
 contexts and rows. A version whose run produced fewer rows than asked carries a
-`contexts exhausted` warning.
+`contexts exhausted` warning, and the page renders that warning on the dataset slot.
 
 ## 3. Generation settings
 
@@ -69,18 +69,18 @@ Each dataset kind carries one `KindConfig`:
 | `evolutions` | the four RAG-safe names | see below | Evolution strategies and their shares |
 | `num_evolutions` | 1 | 1–3 | Evolutions applied per input |
 | `filtration.enabled` | true | bool | Enable the Synthesizer's quality filtration |
-| `filtration.threshold` | 0.5 | 0–1 | Synthetic-input quality threshold |
+| `filtration.threshold` | 0.5 | 0–1 | Hard post-filter threshold; goldens below it are dropped after DeepEval retries |
 | `filtration.max_retries` | 3 | >= 1 | Quality retries |
 | `styling` | empty (or strategy preset) | `task`, `scenario`, `input_format`, `expected_output_format` | Single-turn style |
 | `conversational_styling` | empty (or strategy preset) | `scenario_context`, `conversational_task`, `participant_roles` | Multi-turn style |
 
 **Strategy presets.** `GET /api/synthetic-datasets/strategy-presets` returns the `core`, `vector`,
-`lexical`, `hybrid`, `self_rag`, `corrective`, `adaptive`, `image_vision` and `general` presets. A strategy
+`lexical`, `hybrid`, `self_rag`, `corrective`, `adaptive`, `structured`, `image_vision` and `general` presets. A strategy
 profile prefills evolutions, styling and conversational styling from its pipeline's strategy. The
 API and worker merge the preset into any blank saved fields; explicit user settings win. The
 `self_rag` preset adds about 15% unanswerable rows and the `corrective` preset about 30%, keeping
-at least one answerable row. A `structured` strategy profile has no bespoke preset yet and resolves to
-the `general` preset.
+at least one answerable row. `structured` has its own preset and structured profiles require at
+least one structured source file (CSV, Excel, Parquet, JSON, XML or SQL) in the Knowledge Product.
 
 Evolution names: `reasoning`, `multicontext`, `concretizing`, `constrained`, `comparative`,
 `hypothetical`, `in_breadth`. The default set is the four that leave a question answerable from the
@@ -135,6 +135,9 @@ refused with `409 CORE_PROFILE_EXISTS`, backed by the partial unique index
 A strategy profile requires a pipeline slug (`PIPELINE_REQUIRED`); the ingestion service is queried
 by slug, the pipeline must belong to the selected Knowledge Product
 (`PIPELINE_KNOWLEDGE_PRODUCT_MISMATCH`), and its name and RAG strategy are snapshotted on the profile.
+A `structured` strategy profile is refused with `422 NO_STRUCTURED_FILES` on create/update and
+again by the worker when its Knowledge Product has no structured source file (`.csv`, `.xlsx`,
+`.xls`, `.parquet`, `.json`, `.xml`, `.sql`); generic text rows cannot exercise SQL scoring.
 
 **Queue.** `_enqueue` pushes one `eval_worker.tasks.run_synthesis` job **per kind** with a 7200 s
 timeout, so a slow multi-turn run cannot hold the single-turn one and two workers can run them side
@@ -146,16 +149,22 @@ by side.
    to different keys, so neither overwrites the other).
 2. Reads the Knowledge Product's text chunks from its Qdrant collection
    (`chunks_for_product`, filter `type = "text"`, `qdrant_kp_url or qdrant_url`), caches them for the
-   run, and groups them into contexts of `chunks_per_context`.
+   run, drops low-information chunks for both kinds, groups contexts of `chunks_per_context`, and
+   interleaves files with a seed derived from profile/version/kind. When the available context
+   groups would cap output below the requested target, the worker raises the effective
+   per-context request to `ceil(needed / group_count)` (for example one context and two configured
+   goldens for a four-row target asks for four); the stored config is unchanged.
 3. Builds a `Synthesizer` with the selected evolutions (equal shares), `num_evolutions`, filtration
-   and styling, using a LiteLLM adapter and `async_mode=True`.
+   and styling, using a LiteLLM adapter and `async_mode=True`. Goldens below the configured
+   `filtration.threshold` are dropped rather than stored; single-turn goldens asking about
+   titles/pages/update dates or answering evasively are also dropped.
 4. Resolves the profile type and pipeline strategy, selects the matching preset, and merges blank
    config fields. Single-turn: `synthesize_single`; multi-turn: `synthesize_multi`, which also
    returns the number of conversations skipped for a malformed turn payload. For a strategy profile
    whose preset has a `refusal_ratio`, `synthesize_refusal_rows` adds unanswerable rows with
    `expected_behavior = refuse_or_abstain`, no expected sources, and no gold answer.
 5. Writes rows through `add_dataset_item` as they arrive, updates `row_count` and progress, and sets
-   a warning when fewer rows were produced than requested.
+   a warning when fewer rows were produced than requested; the page renders that warning.
 6. Saves the rows to the `dataset-fabric` bucket under
    `datasets/<kp>/<profile>/v<version>/<kind>/<file>` and marks the version `completed` or `failed`
    per kind.
@@ -172,7 +181,10 @@ user turns only, with the question and ground truth taken from the last user tur
 `synthetic_profile_id` and `synthetic_version_id`, plus `expected_behavior = answer_from_corpus`,
 `profile_type`, `rag_strategy` / `target_strategy` and `capability` when a strategy profile supplied
 them. Refusal rows carry `expected_behavior = refuse_or_abstain`, `question_type = unanswerable`,
-empty `expected_sources` and `reference_contexts`, and no ground-truth answer.
+ empty `expected_sources` and `reference_contexts`, and no ground-truth answer.
+The version-items API (`GET /versions/{id}/items?kind=&limit=&offset=`) exposes the canonical
+`reference_contexts`; the row drawer falls back to `metadata.source_contexts` only for legacy
+rows and shows the source file/page alongside the question and answer.
 
 **Regeneration is copy-on-write.** A `Regenerate` click creates a new dataset named
 `<profile> v<version> · <kind> · regen <UTC stamp>`, moves the version's link to it, and releases the
@@ -204,8 +216,16 @@ marks only that kind failed; the other keeps its rows.
   optional Fabric link is not required) and uses all Knowledge Product pipelines for a Core profile;
   Offline Evaluation shows the selected pipeline's Knowledge Product Core profile for the active
   source plus all same-source strategy profiles linked to that pipeline.
-- The Synthesizer reads chunks, not documents, so a Knowledge Product with no ingested text chunks
-  fails with `No text chunks in this Knowledge Product's Qdrant collection.`
+ - The Synthesizer reads chunks, not documents, so a Knowledge Product with no ingested text chunks
+   fails with `No text chunks in this Knowledge Product's Qdrant collection.`
+- Structured profiles need a structured source file in the Knowledge Product: a PDF-only product
+  is rejected with `422 NO_STRUCTURED_FILES` on profile create/update and by the worker. The
+  `structured` preset still does not generate SQL/result expectation metadata; optional strategy
+  checks remain explicit skips unless rows carry it.
+- A small corpus can have fewer context groups than requested rows. The worker automatically raises
+  the effective per-context golden request so the target row count is reachable; the saved
+  `max_goldens_per_context` is not rewritten. A warning is emitted only if the model still produces
+  fewer valid rows than requested.
 - The four RAG-safe evolutions are the default because the other three produce rows with no source
   in the product; switching them on trades retrieval measurability for variety.
 - `filtration.max_retries` is clamped to at least 1: the installed DeepEval reads `score` after a

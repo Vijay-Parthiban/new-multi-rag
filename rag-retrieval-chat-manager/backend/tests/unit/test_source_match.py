@@ -17,19 +17,25 @@ from rag_shared.types import RetrievedChunk
 WHISTLE = "TCS-Global-Whistle-Blower-Policy.pdf"
 
 
-def chunk(page_index: int | None, name: str = WHISTLE) -> RetrievedChunk:
+def chunk(
+    page_index: int | None, name: str = WHISTLE, chunk_type: str = "text"
+) -> RetrievedChunk:
     """A retrieved chunk as the reader returns it: a connector path plus a page index."""
     return RetrievedChunk(
         id="c1",
         content="text",
-        chunk_type="text",
+        chunk_type=chunk_type,
         source_type="file_ingest",
         source_id="s1",
         chunk_index=0,
         retrieval_score=1.0,
         source_locator=f"connectors/aa/bb/{name}",
         title=name,
-        metadata={"file_name": name, "page_index": page_index},
+        metadata=(
+            {"file_name": name}
+            if page_index is None
+            else {"file_name": name, "page_index": page_index}
+        ),
     )
 
 
@@ -95,3 +101,11 @@ def test_a_name_without_a_page_ignores_the_page():
 
 def test_a_chunk_with_no_page_fails_a_paged_source():
     assert not matches_expected_source(chunk(None), parse_expected_sources([f"{WHISTLE}_p3"])[0])
+
+
+def test_a_structured_chunk_matches_a_paged_source_by_name():
+    """Structured RAG returns a SQL row set, which has no document page."""
+    assert matches_expected_source(
+        chunk(None, chunk_type="structured"),
+        parse_expected_sources([f"{WHISTLE}_p1"])[0],
+    )

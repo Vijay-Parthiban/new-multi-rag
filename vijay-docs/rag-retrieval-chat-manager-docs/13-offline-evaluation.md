@@ -50,11 +50,10 @@ Knowledge Product can be inspected and permanently deleted.
 |  Synthetic / Manual source toggle                   | Pipeline configuration                    |
 |  Core profile card for the active source (selected) |                                           |
 |  Strategy profile cards (source filter + pipeline)  |  name · strategy · product                 |
-|  Paired run summary (Core + Strategy)               |  strategy, chat model, sampling            |
-|  (*) Only Single turn  n Core + n strategy rows     |  prompt template, guardrails              |
-|  ( ) Only Multi-Turn   not uploaded for both        |  product, modality                         |
-|  Coverage for Core and Strategy profiles            |  Memory: enabled · 86400 s TTL             |
-|                                                     |  chunking, retrieval, the three stores     |
+|  Paired run summary (Core + Strategy)               |  strategy + strategy settings, chat model  |
+|  (*) Only Single turn  n Core + n strategy rows     |  sampling, prompt template, guardrails     |
+|  ( ) Only Multi-Turn   not uploaded for both        |  product, modality, Memory, chunking       |
+|  Coverage for Core and Strategy profiles            |  truthful retrieval path + relevant stores |
 |                                                     |  Rows to test [ 3 ] (clamped per profile)  |
 |                                                     |  Evaluation tier [ Standard — core metrics ] |
 |                                                     |  Parallel rows [ 4 ]                       |
@@ -67,7 +66,8 @@ Knowledge Product can be inspected and permanently deleted.
 +------------------------------------------------------------------------------------------------+
 | Overall KPIs: headline KPI scorecard with per-metric row coverage + stage tabs                 |
 |   Retrieval / Reranker / Generation, list or bar toggle, skipped metrics listed                |
-| Metrics by benchmark profile: Core vs Strategy comparison per stage (headline + coverage)      |
+| Strategy checks: strategy-specific metrics, values/skips for this run, legacy "not recorded"    |
+| Metrics by benchmark profile: Core vs Strategy comparison per stage (headline + strategy metrics)|
 | RAG TRIAD: context relevance, groundedness, answer relevance + reading sentence + stage chips    |
 | [Open full metrics details] -> /golden-evaluations/runs/<id>                                    |
 |   Tabs: Metrics (all groups, scope/stage/search, diagnostics toggle) and Question rows         |
@@ -101,9 +101,15 @@ Every assistant strategy is selectable and accepted by the run route, including 
 `response_groundedness` are skipped with `image_evidence_not_in_text_context` rather than scoring
 page text as evidence.
 
-The run panel's **Retrieval** line reads the selected pipeline's chunk count, rerank switch,
-reranker model and top count; when reranking is off it reads "rerank off, all of them reach the
-prompt". The **Memory** row reads `enabled · <n> s TTL` or `none · <reason>`.
+The run panel's **Strategy** row shows the pipeline strategy; **Strategy settings** appears for
+`self_rag`/`corrective` (relevance threshold, max revisions) and `adaptive` (rounds, direct answer,
+router). The **Retrieval** line is truthful to the branch: `structured` reads
+`structured SQL over <schema>.<table>`, while retrieval strategies show their dense/sparse/hybrid
+path with chunk count, rerank switch, reranker model and top count; when reranking is off it reads
+"rerank off, all of them reach the prompt". Only the stores the strategy uses are listed (dense +
+image embedding model for vector/image-vision; lexical for lexical; relational for structured;
+both for hybrid and reasoning patterns). The **Memory** row reads `enabled · <n> s TTL` or
+`none · <reason>`.
 
 The Run panel also offers optional run-level overrides for retrieval count, rerank top K, rerank
 on/off and prompt template. Leaving them blank uses the selected pipeline. Using identical
@@ -151,11 +157,14 @@ sensitivity) on top of standard.
 
 1. Resolves the selected pipeline through `pipeline_slug` and uses its `rag_strategy`, store names,
    `retrieve_limit`, `rerank_enabled`, `rerank_model`, `top_k`, Knowledge Product embedding model,
-   session memory and active prompt template as the run defaults. Explicit request fields are
-   run-level overrides. `retrieval_mode` is derived from the strategy and stores (`lexical` →
-   `sparse`, both stores for hybrid/patterns → `hybrid`, etc.).
+   `model_settings`, session memory and active prompt template as the run defaults. Explicit
+   request fields are run-level overrides. `retrieval_mode` is derived from the strategy and stores
+   (`lexical` → `sparse`, both stores for hybrid/patterns → `hybrid`, etc.). For `image_vision`,
+   the embedding model is the Knowledge Product's `image_embedding_model` (falling back to
+   `text_embedding_model`), matching a live assistant turn.
 2. Accepts every assistant strategy, including `image_vision`; resolves the pipeline's stores,
-   retrieval settings and pair as above.
+   retrieval settings and pair as above. The pipeline's `model_settings` are pinned into the run
+   config so offline sampling (temperature, top_p, top_k, max_tokens) matches live turns.
 3. Resolves the session-memory handle from `pipeline_slug`: `_resolve_assistant` returns
    `pipeline["_session_memory"]`, and the `(prefix, ttl)` tuple is written into the stored config.
    The Redis namespace never reaches the browser.
@@ -177,7 +186,7 @@ pins the resolved `generation_model`, the `deep_judge_metrics` switch and
 equals the pipeline's chat model.
 
 **Worker.** `run_evaluation(run_id)` marks the run `running`, rebuilds a `PipelineConfig` from the
-stored config including `strategy`, `stores` and `system_prompt`, reads the items of the primary
+stored config including `strategy`, `stores`, `system_prompt` and `model_settings`, reads the items of the primary
 strategy dataset and, when `config.paired_dataset_id` is set, the items of the paired Core dataset
 as well. Each sampled row carries its source dataset id and `benchmark_scope` (`strategy` or
 `core`); both datasets use the same `sample_size` and seed rule. The worker builds one
@@ -203,6 +212,9 @@ pipeline's own Redis memory, one `chat` call per turn, and clears the session in
 |---|---|
 | `self_rag` | Drops passages below `relevance_threshold` (default 0.5); an ungrounded answer is rewritten once |
 | `corrective` | Drops the same; with nothing left it answers `NO_RELEVANT_PASSAGES_ANSWER` and returns no chunks |
+| `adaptive` | Routes `no_retrieval` (direct answer), `single_step`, or `multi_step` iterative retrieval |
+| `structured` | Generates and executes one read-only SQL query; returns one `chunk_type="structured"` result chunk |
+| `image_vision` | Sends page images to the vision model; uses the image embedding model for retrieval |
 | any mode | Rerank cuts to `effective_top_k()`: `top_k` when reranking is on, `retrieve_limit` when off |
 
 A corrective abstention stores the strategy metrics (`abstention_rate`, grader keep/reject), its
@@ -239,7 +251,9 @@ same binary gain.
 With no expected sources the block is **empty**, not zero. Source matching is name-substring after
 normalisation (URL `netloc + path`, otherwise basename), with an optional exact page comparison
 (`metadata.page_index + 1`). A source is `{name}` or `{name, page}`: a page-less source matches any
-page of that file, a paged source only that page.
+page of that file, a paged source only that page. Structured RAG result chunks carry no document
+page (`chunk_type="structured"`); when a synthetic row attaches page 1 to `sales_orders.csv`, the
+structured chunk matches by source name because its evidence is a SQL row set, not a page.
 
 The two `nonllm_*` keys score the dataset side of the retrieval block: they compare the retrieved
 passages with the row's own gold passages (`reference_contexts`) and need no judge, so they run even
@@ -315,7 +329,10 @@ OTel trace; the aggregate keeps the numeric `abstention_rate`.
 
 Optional strategy extension fields live in row `metadata`; top-level JSON/JSONL keys with these
 names fold into `metadata` on import, and CSV columns arrive as strings. Absent expected fields are
-skipped, never zeroed, so a strategy-neutral Core dataset keeps scoring the unified core metrics.
+recorded as explicit skips, never zeroed: `no_expected_route`, `no_expected_subqueries`,
+`no_expected_sql`, `no_expected_result`, `no_expected_tables`, `no_expected_columns`. A
+strategy-neutral Core dataset therefore keeps scoring the unified core metrics while the strategy
+panel still says which check could not run.
 `ChatResult` carries the extra execution fields (`adaptive_route`, `adaptive_queries`,
 `adaptive_rounds`, `structured_sql`, `structured_rows`, `structured_columns`, `structured_tables`,
 `structured_error`) per row for these metrics and diagnostics.
@@ -350,6 +367,12 @@ absent from the means instead of averaging in as a zero:
 | `image_evidence_not_in_text_context` | LLM and non-LLM context metrics plus `context_relevance` and `response_groundedness` on `image_vision` | visual answers have no text passages; reference, custom and visual citation metrics still run |
 | `route_unavailable` | `route_accuracy` | the pipeline did not expose an adaptive or route result |
 | `no_adaptive_queries` | `subquery_recall` | adaptive ran no subqueries |
+| `no_expected_route` | `route_accuracy` | row metadata has no `expected_route` |
+| `no_expected_subqueries` | `subquery_recall` | row metadata has no `expected_subqueries` |
+| `no_expected_sql` | `sql_exact_match` | row metadata has no `expected_sql` |
+| `no_expected_result` | `execution_accuracy` | row metadata has no `expected_result` |
+| `no_expected_tables` | `table_recall` | row metadata has no `expected_tables` |
+| `no_expected_columns` | `column_recall` | row metadata has no `expected_columns` |
 | `no_expected_pages` | `visual_citation_recall`, `visual_citation_precision` | expected sources carry no page number |
 | `no_visual_citations` | `visual_citation_precision` | the answer cites no `Image N` reference |
 | `incorrect_label` | LLM context precision/recall | the row is labelled `incorrect` |
@@ -372,8 +395,20 @@ starts. Nothing is blocked: the preview only states what the rows carry. It live
 The aggregate groups each stage's mean, and when the key ends in `_ms` also `p50_<key>` and
 `p95_<key>`. With more than one row it also carries `stderr_<key>` and `ci95_low_<key>` /
 `ci95_high_<key>`, so a mean over three rows reads as an estimate rather than a fact. It carries a
-`coverage` block per stage: the number of rows each metric could score. The page prints the interval
-under the mean and hides `stderr_`/`ci95_` from the card grid.
+`coverage` block per stage: the number of rows each metric could score. A partial metric can have
+both a mean and a skip reason from rows that lacked the input; the UI labels that cell
+**`Partial · <reason>`** beside its `n/total` coverage and reserves **Not scored** for no value.
+The page prints the interval under the mean and hides `stderr_`/`ci95_` from the card grid.
+
+**Strategy checks in the UI.** The selected-run overview renders a dedicated **Strategy checks**
+panel containing every strategy metric appropriate to the run's strategy: `abstention_rate`,
+grader keep/reject, grounding/revision, plus `route_accuracy` and `subquery_recall` for adaptive /
+reasoning, `sql_valid`, `sql_exact_match`, `execution_accuracy`, `table_recall`, `column_recall`
+for structured, and visual citation metrics for image vision. Values with coverage are shown
+beside skips. Legacy runs that predate a check show **Not scored · not recorded in this run**
+(`not_recorded`) instead of hiding the row. Run detail's Full metrics details shows the same
+strategy metrics by default (without enabling the diagnostics checkbox); the Core/Strategy
+profile table and the Leaderboard comparison include strategy metrics by default as well.
 
 `aggregate_run_metrics` returns:
 
@@ -469,9 +504,10 @@ version, commit and rendered `system_prompt` into the stored config.
 
 - `image_vision` rows skip LLM/non-LLM context metrics plus `context_relevance` and
   `response_groundedness` (`image_evidence_not_in_text_context`); reference generation, custom
-  checks and visual citation metrics still score. Strategy extension metrics only
-  run when their optional metadata fields are present; gold SQL is compared as text/result data and
-  is not executed against the product database.
+  checks and visual citation metrics still score. Strategy extension metrics are always reported:
+  they score when the optional metadata fields exist, otherwise they appear as explicit
+  `no_expected_*` skips. Gold SQL is compared as text/result data and is not executed against the
+  product database.
 - A multi-turn dataset needs an enabled Redis destination on the pipeline's Knowledge Product. A slug
   that resolves to a product without one runs stateless, whatever the dataset kind.
 - Judge output budget is 35000 tokens (`JUDGE_MAX_TOKENS`). A failed judge call is recorded as
@@ -498,8 +534,9 @@ version, commit and rendered `system_prompt` into the stored config.
   omitted unless enabled (it was slow and could exhaust a reasoning judge's budget). The judge-free
   `nonllm_context_recall` / `nonllm_context_precision` pair scores the row's `reference_contexts`
   and runs with the judge off.
-- Offline runs use the pipeline's retrieval strategy, stores, models, session memory and active
-  prompt template. They still **do not apply the pipeline's guardrails config**: guardrail
+- Offline runs use the pipeline's retrieval strategy, stores, models (including
+  `image_embedding_model` for `image_vision` and `model_settings` sampling), session memory and
+  active prompt template. They still **do not apply the pipeline's guardrails config**: guardrail
   behaviour is measured live or by Guard Evaluation; create a dataset case and run Guard
   Evaluation for safety. When comparing strategies, use the Optional fair-comparison overrides
   (retrieval count, rerank top K/on-off, prompt template) and a judge model different from the
@@ -520,4 +557,6 @@ version, commit and rendered `system_prompt` into the stored config.
   otherwise. The source toggle filters both sides, and each run belongs to either single-turn or
   multi-turn; runs from the two kinds remain separate in the pipeline-scoped Runs table.
 - Synthetic rows do not emit `question_type` or `category` metadata, so the per-category aggregate
-  is empty unless `additional_metadata` supplies one.
+  is empty unless `additional_metadata` supplies one. Synthetic rows emit `expected_behavior`, not
+  SQL/route/subquery ground truth; optional strategy checks stay explicit skips until the Dataset
+  Validator row editor (or upload) supplies them.

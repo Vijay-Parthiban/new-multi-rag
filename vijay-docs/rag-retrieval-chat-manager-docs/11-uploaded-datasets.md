@@ -136,6 +136,10 @@ columns are updated on upload.
   evaluator.
 - Uploads accept five formats. A list-valued field is exact only in JSON or JSONL; a CSV cell is
   text, so `reference_context` (or `context`) splits on blank lines into separate passages.
+  JSON/JSONL metadata (and CSV metadata columns) may carry optional strategy check labels
+  `expected_route`, `expected_subqueries`, `expected_sql`, `expected_result`, `expected_tables` and
+  `expected_columns`. Offline evaluation scores them when present and records explicit
+  `no_expected_*` skips otherwise; the Dataset Validator row editor can add or edit them later.
 - Deleting a profile also deletes its versions, datasets, runs and stored objects. Deleting a version
   deletes its objects after the database commit; a failed object delete is logged, not raised.
 - The page does not edit rows. Row edits are made in the Dataset Validator's row editor.

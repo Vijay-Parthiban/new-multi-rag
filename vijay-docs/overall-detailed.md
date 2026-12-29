@@ -135,10 +135,14 @@ and row edits are scoped by the synthetic/manual profile/version (Fabric link op
   `no_reference_contexts`, `no_contexts`, `refusal_row`, `tier_fast`, `ragas_disabled`,
   `not_reasoning_strategy`, `not_self_reflective`, `grader_fail_open`, `grader_unavailable`,
   `grounding_unavailable`, `image_evidence_not_in_text_context`, `no_adaptive_queries`,
-  `no_expected_pages`, `no_visual_citations`, `route_unavailable`), never a zero. A judge
-  timeout/error is stored as `judge_timeout`/`judge_error` and counted in `judge_failures` /
-  `judge_error_rate`. Coverage per stage, means' `stderr_*`, 95% `ci95_*`, p50/p95 and paired
-  `scopes`/`categories` blocks are stored on the aggregate.
+  `no_expected_pages`, `no_visual_citations`, `route_unavailable`, `no_expected_route`,
+  `no_expected_subqueries`, `no_expected_sql`, `no_expected_result`, `no_expected_tables`,
+  `no_expected_columns`), never a zero. A judge timeout/error is stored as
+  `judge_timeout`/`judge_error` and counted in `judge_failures`/`judge_error_rate`. Coverage per
+  stage, means' `stderr_*`, 95% `ci95_*`, p50/p95 and paired `scopes`/`categories` blocks are
+  stored on the aggregate. Partial metrics render `Partial · reason` with coverage; strategy
+  checks appear in the selected-run Strategy checks panel, Full metrics details, profile table and
+  Leaderboard comparison, with `not_recorded` for legacy runs.
 - A coverage preview (`GET /evaluate/datasets/{id}/coverage`) states per-family full/partial/none
   status and warnings before a run starts; the Offline Evaluation page renders it under the
   dataset-kind radios. Before creating a run, the API resolves judge/rerank roles via LiteLLM
@@ -223,11 +227,16 @@ Evaluation opens `/archived/:section` to inspect versions/datasets and permanent
   `image_vision` skips LLM/non-LLM context metrics plus `context_relevance`/`response_groundedness`
   with `image_evidence_not_in_text_context` and scores reference/custom plus visual-citation
   metrics. Optional strategy extension fields in row metadata drive route, SQL/result, citation
-  and refusal metrics; absent fields are skipped, not zeroed. Offline evaluation scores the last
-  answer plus conversation metrics for multi-turn rows and applies the pipeline's active prompt
-  template (pinned on the run) but not its guardrails config. Synthetic rows do not emit
+  and refusal metrics; absent fields are recorded as explicit `no_expected_*` skips, not zeroed.
+  The Strategy checks panel, Full metrics details, profile comparison and Leaderboard comparison
+  show strategy metrics by default; partial rows render `Partial · reason`, and legacy missing
+  checks render `not_recorded`. The Dataset Validator row editor can supply optional strategy
+  metadata. Offline evaluation scores the last answer plus conversation metrics for multi-turn
+  rows and applies the pipeline's active prompt template, sampling settings and image-vision
+  embedding model (pinned on the run) but not its guardrails config. Synthetic rows do not emit
   `question_type`/`category` metadata, so the per-category aggregate is empty unless
-  `additional_metadata` supplies it.
+  `additional_metadata` supplies it. Synthetic profiles enforce `NO_STRUCTURED_FILES` and dynamic
+  per-context scaling; structured result chunks match paged sources by name.
 - Uploaded dataset re-upload within a version and dataset/version deletion cascade evaluation runs;
   synthetic Regenerate is copy-on-write. Guardrails datasets have profile/version history but one
   JSON dataset per version; replacing it deletes the previous dataset and its runs. Prompts and guard

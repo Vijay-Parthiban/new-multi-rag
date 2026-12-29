@@ -246,7 +246,11 @@ Custom offline metrics (`eval_core/custom_metrics.py`):
 | `mrr`, `map`, `precision_at_k`, `recall_at_k`, `hit_at_k`, `ndcg_at_k` | retrieval formula metrics |
 | `kendall_tau`, `mrr_before`, `mrr_after`, `mrr_delta`, `ndcg` | rerank metrics |
 
-A metric with no input is absent with a skip reason, never zero.
+A metric with no input is absent with a skip reason, never zero. Strategy extension metrics are
+always named for the active strategy: missing optional metadata records `no_expected_route`,
+`no_expected_subqueries`, `no_expected_sql`, `no_expected_result`, `no_expected_tables` or
+`no_expected_columns`. Structured result chunks carry no page, so source matching ignores the
+expected page for `chunk_type="structured"` and matches by source name.
 
 ## 10. Streaming and endpoint behaviour
 

@@ -25,4 +25,23 @@ RAG_SAFE_EVOLUTIONS = ("multicontext", "concretizing", "constrained", "comparati
 KIND_CONFIG_KEY = {"single_turn": "single", "multi_turn": "multi"}
 KIND_WORD = {"single_turn": "single", "multi_turn": "multi"}
 
-__all__ = ["EVOLUTION_NAMES", "RAG_SAFE_EVOLUTIONS", "KIND_CONFIG_KEY", "KIND_WORD"]
+STRUCTURED_FILE_SUFFIXES = frozenset(
+    {".csv", ".xlsx", ".xls", ".parquet", ".json", ".xml", ".sql"}
+)
+
+
+def is_structured_source_key(key: str) -> bool:
+    """Whether an ingestion file key is one the structured loader indexes."""
+    from pathlib import Path
+
+    return Path(str(key or "")).suffix.lower() in STRUCTURED_FILE_SUFFIXES
+
+
+__all__ = [
+    "EVOLUTION_NAMES",
+    "RAG_SAFE_EVOLUTIONS",
+    "KIND_CONFIG_KEY",
+    "KIND_WORD",
+    "STRUCTURED_FILE_SUFFIXES",
+    "is_structured_source_key",
+]

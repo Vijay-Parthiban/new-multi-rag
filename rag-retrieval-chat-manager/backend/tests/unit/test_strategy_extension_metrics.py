@@ -64,6 +64,32 @@ def test_adaptive_route_mismatch_scores_zero():
     assert scores["adaptive_rounds"] == 1.0
 
 
+def test_missing_extension_metadata_records_explicit_skips():
+    names = extension_metric_names("structured", {})
+    assert {
+        "sql_valid",
+        "sql_exact_match",
+        "execution_accuracy",
+        "table_recall",
+        "column_recall",
+    } <= set(names)
+    scores, skipped = strategy_extension_metrics(
+        strategy="structured", result=_result(), metadata={}
+    )
+    assert scores["sql_valid"] == 0.0
+    assert skipped == {
+        "sql_exact_match": "no_expected_sql",
+        "execution_accuracy": "no_expected_result",
+        "table_recall": "no_expected_tables",
+        "column_recall": "no_expected_columns",
+    }
+    _, adaptive_skipped = strategy_extension_metrics(
+        strategy="adaptive", result=_result(), metadata={}
+    )
+    assert adaptive_skipped["route_accuracy"] == "no_expected_route"
+    assert adaptive_skipped["subquery_recall"] == "no_expected_subqueries"
+
+
 def test_structured_extension_metrics_score_sql_result_and_schema():
     result = _result(
         structured_sql="SELECT region, SUM(revenue_usd) AS total FROM orders GROUP BY region;",

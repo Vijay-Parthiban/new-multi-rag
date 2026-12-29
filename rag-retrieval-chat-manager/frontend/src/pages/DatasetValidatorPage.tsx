@@ -77,6 +77,38 @@ const SKIP_TEXT: Record<string, string> = {
 
 type Behavior = "answer_from_corpus" | "refuse_or_abstain";
 
+const STRATEGY_METADATA_KEYS = [
+  "expected_route",
+  "expected_subqueries",
+  "expected_sql",
+  "expected_result",
+  "expected_tables",
+  "expected_columns",
+] as const;
+
+function strategyMetadataKeys(metadata: Record<string, unknown> | undefined): string[] {
+  const strategy = String(metadata?.target_strategy ?? metadata?.rag_strategy ?? "");
+  if (strategy === "adaptive") return ["expected_route", "expected_subqueries"];
+  if (strategy === "self_rag" || strategy === "corrective") return ["expected_route"];
+  if (strategy === "structured") {
+    return ["expected_sql", "expected_result", "expected_tables", "expected_columns"];
+  }
+  return [...STRATEGY_METADATA_KEYS];
+}
+
+function strategyMetadataValue(key: string, text: string): unknown {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  if (key === "expected_subqueries" || key === "expected_result") {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
 const modeLabel = (modes: string[]) =>
   modes.map((m) => (m === "test" ? "Test" : "Prod")).join(" + ");
 
@@ -188,6 +220,12 @@ function RowEditor({
   const [meta, setMeta] = useState<Record<string, string>>(() =>
     Object.fromEntries(rowKeys.map((key) => [key, fieldText(item.metadata[key])])),
   );
+  const strategyKeys = strategyMetadataKeys(item.metadata).filter(
+    (key) => !rowKeys.includes(key),
+  );
+  const [strategyMeta, setStrategyMeta] = useState<Record<string, string>>(() =>
+    Object.fromEntries(strategyKeys.map((key) => [key, fieldText(item.metadata[key])])),
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -222,6 +260,11 @@ function RowEditor({
       ...(isMulti
         ? { expected_turns: answers.map((text) => ({ content: text.trim() })) }
         : {}),
+      ...Object.fromEntries(
+        strategyKeys
+          .map((key) => [key, strategyMetadataValue(key, strategyMeta[key] ?? "")])
+          .filter(([, value]) => value !== undefined),
+      ),
     },
   };
   const before = {
@@ -245,6 +288,7 @@ function RowEditor({
             })),
           }
         : {}),
+      ...Object.fromEntries(strategyKeys.map((key) => [key, item.metadata[key]])),
     },
   };
   const dirty = JSON.stringify(body) !== JSON.stringify(before);
@@ -411,6 +455,46 @@ function RowEditor({
             </div>
           </div>
 
+          {strategyKeys.length > 0 && (
+            <details className="sd-fieldset">
+              <summary>Strategy check metadata (optional)</summary>
+              <p className="field-hint" style={{ marginTop: "0.35rem" }}>
+                Optional golden labels for strategy checks: expected route/subqueries for
+                Adaptive or reasoning profiles, and SQL/result/tables/columns for Structured
+                profiles. Leave a field blank to skip that check.
+              </p>
+              {strategyKeys.map((key) => {
+                const wide = key === "expected_result" || key === "expected_subqueries";
+                return (
+                  <div key={key}>
+                    <label className="field-label" htmlFor={`dfb-edit-${key}`}>
+                      {key.replace(/_/g, " ")}
+                    </label>
+                    {wide ? (
+                      <textarea
+                        id={`dfb-edit-${key}`}
+                        className="input"
+                        rows={3}
+                        value={strategyMeta[key] ?? ""}
+                        onChange={(e) =>
+                          setStrategyMeta({ ...strategyMeta, [key]: e.target.value })
+                        }
+                      />
+                    ) : (
+                      <input
+                        id={`dfb-edit-${key}`}
+                        className="input"
+                        value={strategyMeta[key] ?? ""}
+                        onChange={(e) =>
+                          setStrategyMeta({ ...strategyMeta, [key]: e.target.value })
+                        }
+                      />
+                    )}
+                  </div>
+                );
+              })}
+            </details>
+          )}
           {rowKeys.length > 0 && (
             <fieldset className="sd-fieldset">
               <legend>Row fields</legend>

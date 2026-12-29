@@ -82,9 +82,13 @@ function scopeView(agg: Agg, scope: ScopeKey): ScopeView {
 function metricRows(stage: EvalStage, view: ScopeView, includeAll: boolean): MetricRow[] {
   const block = stageBag(view.aggregate, stage);
   const coverage = view.coverage?.[stage];
-  return includeAll
-    ? allMetrics(stage, block, coverage, view.itemCount)
-    : headlineMetrics(stage, block, coverage, view.itemCount);
+  if (includeAll) return allMetrics(stage, block, coverage, view.itemCount);
+  const rows = headlineMetrics(stage, block, coverage, view.itemCount);
+  const seen = new Set(rows.map((row) => row.def.key));
+  for (const row of allMetrics(stage, block, coverage, view.itemCount)) {
+    if (row.def.kind === "strategy" && !seen.has(row.def.key)) rows.push(row);
+  }
+  return rows;
 }
 
 function scoreTone(value: number | null): string | undefined {
@@ -155,7 +159,9 @@ function MetricCell({ row, metricKey }: { row?: MetricRow; metricKey: string }) 
       </div>
       <div style={{ fontSize: "0.65rem", color: "var(--muted, #94a3b8)" }}>
         {row.skipReason
-          ? skipReasonLabel(row.skipReason)
+          ? row.value === undefined
+            ? skipReasonLabel(row.skipReason)
+            : `${row.coverage ?? "—"} rows · Partial: ${skipReasonLabel(row.skipReason)}`
           : row.coverage !== undefined
             ? `${row.coverage} rows`
             : ""}
@@ -200,7 +206,7 @@ function MetricComparisonTable({
   if (!rows.length) {
     return (
       <p className="panel-empty" style={{ padding: "1.5rem 1rem" }}>
-        No {includeAll ? "metrics" : "headline metrics"} recorded for {STAGE_LABEL[stage].toLowerCase()}
+        No {includeAll ? "metrics" : "headline or strategy metrics"} recorded for {STAGE_LABEL[stage].toLowerCase()}
         {scope === "overall" ? "" : ` (${scope} profile)`}.
       </p>
     );

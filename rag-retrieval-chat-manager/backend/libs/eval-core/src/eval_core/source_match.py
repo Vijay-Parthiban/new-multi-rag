@@ -131,6 +131,12 @@ def matches_expected_source(chunk: RetrievedChunk, expected: ExpectedSource) -> 
     if expected.page is None:
         return True
 
+    # A Structured RAG result is a SQL row set, not a document page. Its
+    # source locator carries the file name, so the page on a synthetic row
+    # cannot be matched against a page-less query result.
+    if getattr(chunk, "chunk_type", None) == "structured":
+        return True
+
     return chunk_page is not None and chunk_page == expected.page
 
 

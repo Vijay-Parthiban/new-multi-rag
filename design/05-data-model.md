@@ -136,10 +136,12 @@ Retrieval stores statuses as `String`, not enums: run `queued|running|completed|
 `queued|running|completed|failed`, dataset kind `single_turn|multi_turn`, profile source
 `synthetic|manual`, guard run mode `service|pipeline` (the page's `Both` choice creates two runs;
 no `both` mode is stored), trace mode `test|prod`. Evaluation run `config` JSONB also records
-resolved `judge_model` / `rerank_model` aliases, `*_model_replaced` values and pinned
+resolved `judge_model` / `rerank_model` aliases, resolved model `image_embedding_model` for
+`image_vision`, pinned pipeline `model_settings`, `*_model_replaced` values and pinned
 `ragas_enabled`; aggregate JSONB carries `judge_failures`, `judge_error_rate`, coverage,
-per-stage `skipped` maps, `categories`, `scopes` (paired `core`/`strategy` breakdowns) and
-`stderr_*` / `ci95_*` keys beside the means.
+per-stage `skipped` maps (which may coexist with `mean_*` for partially scored metrics), explicit
+`no_expected_*` strategy skip reasons, `categories`, `scopes` (paired `core`/`strategy`
+breakdowns) and `stderr_*` / `ci95_*` keys beside the means.
 
 ## 5. Relationships at a glance
 

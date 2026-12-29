@@ -250,6 +250,29 @@ class IngestionClient:
         models = [self._validate(KnowledgeProductRead, value) for value in values]
         return [model.model_dump(mode="json") for model in models]
 
+    async def list_knowledge_product_files_async(
+        self, product_id: str, *, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        files: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            response = await self.async_request(
+                "GET",
+                f"/api/knowledge-products/{quote(str(product_id), safe='')}/files"
+                f"?limit={limit}&offset={offset}",
+            )
+            self._check(response)
+            payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
+                raise IngestionContractError("knowledge-product files response has no files list")
+            batch = payload["files"]
+            files.extend(batch)
+            offset += len(batch)
+            total = payload.get("total")
+            if not batch or (isinstance(total, int) and offset >= total):
+                break
+        return files
+
     async def get_knowledge_product(self, product_id: str) -> dict[str, Any]:
         key = f"knowledge-product:{product_id}"
         cached = self._cache_get(key)
@@ -273,6 +296,29 @@ class IngestionClient:
         data = self._knowledge_dict(response)
         self._cache_set(key, data)
         return data
+
+    def list_knowledge_product_files_sync(
+        self, product_id: str, *, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        files: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            response = self.sync_request(
+                "GET",
+                f"/api/knowledge-products/{quote(str(product_id), safe='')}/files"
+                f"?limit={limit}&offset={offset}",
+            )
+            self._check(response)
+            payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
+                raise IngestionContractError("knowledge-product files response has no files list")
+            batch = payload["files"]
+            files.extend(batch)
+            offset += len(batch)
+            total = payload.get("total")
+            if not batch or (isinstance(total, int) and offset >= total):
+                break
+        return files
 
     async def create_knowledge_product(self, body: KnowledgeProductCreate) -> dict[str, Any]:
         response = await self.async_request(

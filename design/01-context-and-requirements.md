@@ -121,7 +121,9 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
 - EVL-2 Score retrieval, rerank, judge-free context metrics against gold passages, LLM-judge
   generation metrics, custom checks and latency per row; aggregate with coverage, standard error and
   a 95% interval.
-- EVL-3 Report undefined metrics as absent with a reason, including judge failures; never zero.
+- EVL-3 Report undefined metrics as absent with a reason, including judge failures and explicit
+  `no_expected_*` strategy metadata skips; never zero. Strategy checks stay visible in the UI for
+  every run, with `Partial · reason` for partial rows and `not_recorded` for legacy records.
 - EVL-4 Replay multi-turn rows; score the final answer plus conversation-level metrics
   (`conversation_completeness`, `conversation_relevancy`, `knowledge_retention`) over the generated transcript.
 - EVL-5 Verify each guardrail rail independently, per config, in service and pipeline modes.
@@ -131,7 +133,12 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
   linked to the pipeline, and clamp the requested row count to the smaller dataset before sampling.
 - EVL-7 Scope Dataset Validator traces by profile type: a Core profile covers every pipeline of
   its Knowledge Product and a strategy profile covers only its linked pipeline; preview and row
-  edits use the profile/version scope (optional Fabric profile link).
+  edits use the profile/version scope (optional Fabric profile link). Row editing exposes optional
+  strategy check metadata (`expected_route`, `expected_subqueries`, `expected_sql`,
+  `expected_result`, `expected_tables`, `expected_columns`).
+- EVL-8 Match the live pipeline path in offline runs: `image_vision` uses the product's
+  `image_embedding_model`, pipeline `model_settings` are pinned, structured result chunks match
+  paged sources by name, and synthetic structured profiles require a structured source file.
 
 ### Operations
 

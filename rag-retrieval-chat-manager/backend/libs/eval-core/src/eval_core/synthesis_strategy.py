@@ -253,6 +253,34 @@ GENERAL = StrategyPreset(
     evolutions=tuple(RAG_SAFE_EVOLUTIONS),
 )
 
+STRUCTURED = StrategyPreset(
+    key="structured",
+    label="Structured RAG",
+    description=(
+        "Questions over tabular or structured data: values, filters, aggregates, joins, "
+        "comparisons and date ranges."
+    ),
+    capability="structured_sql",
+    evolutions=tuple(RAG_SAFE_EVOLUTIONS),
+    styling={
+        "task": (
+            "Write questions that ask for values, calculations, comparisons, filters or "
+            "aggregates from the structured passage. Include exact column and table names "
+            "when they appear."
+        ),
+        "scenario": "A user querying a structured relational table or dataset",
+        "input_format": "A natural-language analytics or lookup question",
+        "expected_output_format": "A concise answer with the value or calculation from the data",
+    },
+    conversational_styling={
+        "scenario_context": "A user exploring a structured dataset with follow-up queries",
+        "conversational_task": (
+            "Ask follow-ups that refine a previous filter, aggregation or comparison in the data"
+        ),
+        "participant_roles": "User and analyst",
+    },
+)
+
 _PRESETS: dict[str, StrategyPreset] = {
     "core": CORE,
     "vector": VECTOR,
@@ -261,6 +289,7 @@ _PRESETS: dict[str, StrategyPreset] = {
     "self_rag": SELF_RAG,
     "corrective": CORRECTIVE,
     "adaptive": ADAPTIVE,
+    "structured": STRUCTURED,
     "image_vision": IMAGE_VISION,
     "general": GENERAL,
 }
@@ -273,6 +302,7 @@ PRESET_ORDER = (
     "self_rag",
     "corrective",
     "adaptive",
+    "structured",
     "image_vision",
     "general",
 )

@@ -269,7 +269,13 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
   `image_vision` skips LLM/non-LLM context metrics and `context_relevance`/`response_groundedness`
   with `image_evidence_not_in_text_context` and scores reference/custom plus visual-citation
   metrics; optional strategy extension fields add route, SQL/result, citation and refusal metrics
-  without changing the unified core schema.
+  without changing the unified core schema, and missing metadata is recorded as explicit
+  `no_expected_*` skips. Offline runs pin pipeline `model_settings` and use
+  `image_embedding_model` for `image_vision`. The Offline Evaluation **Strategy checks** panel,
+  Full metrics details, profile comparison and Leaderboard comparison show strategy metrics by
+  default, with `Partial · reason` for partial rows and `not_recorded` for legacy runs. Structured
+  result chunks match paged sources by name; synthetic structured profiles require a structured
+  source (`NO_STRUCTURED_FILES`) and raise per-context goldens on small corpora.
   Judge/rerank aliases are resolved against LiteLLM `/v1/model/info` at run creation and
   replacements are stored (`judge_model_replaced`, `rerank_model_replaced`); judge failures are
   recorded as `judge_timeout`/`judge_error` and counted (`judge_failures`, `judge_error_rate`);
@@ -302,6 +308,12 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
   strategy profiles; Core Dataset Validator traces span every pipeline on the Knowledge Product,
   strategy traces only the linked pipeline; dataset preview/edit loads through the synthetic/manual
   profile/version.
+- Strategy checks and explicit skip UI verified on 2026-12-29: all non-vision pipeline runs
+  completed Standard paired with `8/8` (Structured Sales) or `10/10` (BoB) rows and 0 judge
+  failures; browser screenshots showed structured SQL/skip cards, adaptive rounds/route/subquery
+  skips, corrective grader keep/reject against `not a self-reflective strategy`, self-reflective
+  `Partial · grader fail-open`, and reasoning `strategy diagnostic not applicable`; Offline
+  Evaluation summary showed structured SQL/relational store and strategy-specific settings.
 - Paired BoB Vector runs verified on 2026-12-28: single-turn run `f91616ed` and synthetic
   multi-turn run `a85015b8` each completed `10/10` (`5` Core + `5` strategy rows), `sample_size=5`
   after clamping. Run detail shows separate `Core profile · 5 rows` / `Strategy profile · 5 rows`,
@@ -1417,6 +1429,8 @@ Prometheus/Mimir (+ Tempo for `rag-traces`) datasources; the collector itself us
 | Offline run shows judge failures or missing judge metrics | Judge timed out, proxy quota exhausted, or `RAGAS_JUDGE_MODEL` is not served | Check `judge_timeout`/`judge_error` in run items, `judge_failures`/`judge_error_rate` in the aggregate and `judge_model_replaced` in config; use a served model and check LiteLLM quota; the judge-free `nonllm_*` pair still scores rows with `reference_contexts` |
 | All rerank calls fail with a proxy 4xx | A pipeline or `.env` pins retired `nvidia-rerank`; chat does not auto-replace it | Use `nvidia-nemotron-3.5-rerank-8b` or disable rerank; offline run creation resolves aliases via `/v1/model/info` and stores `rerank_model_replaced` |
 | Coverage card warns "no reference contexts" / non-LLM metrics skipped | Rows lack `reference_contexts` (legacy `metadata.reference_context` mirror only) | Re-import or regenerate rows; `GET /evaluate/datasets/{id}/coverage` shows counts; migration 017 backfills/splits the legacy mirror on upgrade |
+| Strategy checks show `no expected SQL/route/... on row` or legacy `not recorded in this run` | Rows lack optional strategy metadata (`expected_route`, `expected_subqueries`, `expected_sql`, `expected_result`, `expected_tables`, `expected_columns`), or the run predates explicit skip recording | Add the golden labels in the Dataset Validator row editor's **Strategy check metadata (optional)** section (or upload metadata), then rerun; legacy runs show `not_recorded` because stored metrics cannot be backfilled |
+| Structured RAG retrieval/rerank shows zero despite a SQL result | Expected sources carry page 1 but SQL result chunks have no document page | Fixed in `source_match.py`: `chunk_type="structured"` matches a paged source by name; rerun to recompute |
 | Grafana has no dashboards, or `apply.py` answers 401 | Wrong token (a `glc_…` Cloud API key instead of a service-account token), or no Prometheus/Mimir datasource | Export `GRAFANA_URL` and a Grafana service-account token (`dashboards:write`, `folders:write`, `alert.rules:write`, `datasources:read`); run `--dry-run` then `--only dashboards` / `--only alerts` |
 | Logs/metrics missing in Grafana though traces exist | `OTEL_METRICS_ENABLED`/`OTEL_LOGS_ENABLED` false, `GRAFANA_OTLP_ENDPOINT`/`GRAFANA_AUTH_HEADER` missing in `otel/.env`, or the eval worker was started with plain `rq worker` (bypassing `init_metrics`/`init_logs`) | Set both flags true, fix `otel/.env`, start the worker with `python -m eval_worker.main`, and check the collector logs; export failures are silent in the app |
 | Every metrics job fails, and the reason mentions `ragas.metrics.collections` or `llm_factory(client=…)` | The venv was built on a Python newer than 3.13, so `uv` fell back to `ragas` 0.3.x. The evaluation code needs the 0.4 API | Rebuild with `uv sync --all-packages --python 3.12`. Section 4.4 explains it |

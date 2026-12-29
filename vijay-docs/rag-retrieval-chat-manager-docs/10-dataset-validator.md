@@ -93,6 +93,21 @@ accepts a legacy Fabric profile id. Its `Question type` field is the same fixed 
 drawer, with `Not set` as the empty choice; a legacy row carrying a non-canonical value keeps that
 value as an `(existing)` option instead of losing it.
 
+The editor also has a collapsed **Strategy check metadata (optional)** section with the golden
+labels for strategy-specific offline checks. Fields shown depend on the row's `target_strategy` /
+`rag_strategy` (or all fields for a strategy-neutral Core row):
+
+| Field | Applies to | Offline metric |
+|---|---|---|
+| `expected_route` | `adaptive`, `self_rag`, `corrective` | `route_accuracy` |
+| `expected_subqueries` | `adaptive` | `subquery_recall` (JSON array or newline list) |
+| `expected_sql`, `expected_result` | `structured` | `sql_exact_match`, `execution_accuracy` |
+| `expected_tables`, `expected_columns` | `structured` | `table_recall`, `column_recall` |
+
+Blank fields are omitted from the saved metadata. Leaving them blank is valid: offline evaluation
+records explicit `no_expected_*` skips instead of zero, and the field can be filled in later.
+`expected_result` and `expected_subqueries` are parsed as JSON when valid, otherwise kept as text.
+
 ## 3. API endpoints used
 
 | Method | Path | Purpose |

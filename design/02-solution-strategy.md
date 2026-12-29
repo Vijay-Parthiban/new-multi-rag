@@ -64,11 +64,14 @@ A metric with no input is absent with a reason (`no_expected_sources`, `no_refer
 `no_reference_contexts`, `no_contexts`, `refusal_row`, `tier_fast`, `ragas_disabled`,
 `not_reasoning_strategy`, `not_self_reflective`, `grader_fail_open`, `grader_unavailable`,
 `grounding_unavailable`, `image_evidence_not_in_text_context`, `no_adaptive_queries`,
-`no_expected_pages`, `no_visual_citations`, `route_unavailable`), and the aggregate carries coverage per
-stage. A judge timeout or error is recorded as `judge_timeout` / `judge_error`, counted in
-`judge_failures` and `judge_error_rate`, and never disappears from the denominator. Means over
-more than one row carry `stderr_*` and a 95 % interval (`ci95_low_*` / `ci95_high_*`), and the
-dataset coverage preview states what a dataset can score before a run starts. Guard evaluation
+`no_expected_pages`, `no_visual_citations`, `route_unavailable`, `no_expected_route`,
+`no_expected_subqueries`, `no_expected_sql`, `no_expected_result`, `no_expected_tables`,
+`no_expected_columns`), and the aggregate carries coverage per stage. A metric with partial rows
+shows `Partial · reason`; legacy strategy checks show `not_recorded`. A judge timeout or error is
+recorded as `judge_timeout` / `judge_error`, counted in `judge_failures` and `judge_error_rate`,
+and never disappears from the denominator. Means over more than one row carry `stderr_*` and a
+95 % interval (`ci95_low_*` / `ci95_high_*`), and the dataset coverage preview states what a
+dataset can score before a run starts. Guard evaluation
 extends the rule: a rail the config does not select is skipped, and a rail hidden behind an
 earlier block is unverified, never a miss. This trades a clean dashboard for a truthful one, and
 it is the reason the platform can be audited.

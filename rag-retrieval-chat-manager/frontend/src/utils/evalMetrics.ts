@@ -71,6 +71,13 @@ export function skipReasonLabel(reason: string | undefined): string {
     no_visual_citations: "answer cites no Image N reference",
     no_adaptive_queries: "no adaptive queries recorded",
     route_unavailable: "route not recorded",
+    no_expected_route: "no expected route on row",
+    no_expected_subqueries: "no expected subqueries on row",
+    no_expected_sql: "no expected SQL on row",
+    no_expected_result: "no expected result on row",
+    no_expected_tables: "no expected tables on row",
+    no_expected_columns: "no expected columns on row",
+    not_recorded: "not recorded in this run",
     incorrect_label: "label is incorrect; retrieval judge skipped",
     unanswerable_category: "unanswerable/out-of-corpus row; retrieval judge skipped",
     ragas_disabled: "RAGAS judge metrics disabled for this run",
@@ -753,6 +760,32 @@ function prettify(key: string): string {
   return key
     .replace(/_/g, " ")
     .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+export function strategyCheckKeys(strategy: string | null | undefined): string[] {
+  const value = (strategy ?? "").toLowerCase();
+  const keys = [
+    "abstention_rate",
+    "grader_keep_rate",
+    "grader_reject_rate",
+    "grounding_rate",
+    "revision_rate",
+  ];
+  if (["adaptive", "self_rag", "corrective"].includes(value)) keys.push("route_accuracy");
+  if (value === "adaptive") keys.push("adaptive_rounds", "subquery_recall");
+  if (value === "structured") {
+    keys.push(
+      "sql_valid",
+      "sql_exact_match",
+      "execution_accuracy",
+      "table_recall",
+      "column_recall",
+    );
+  }
+  if (value === "image_vision") {
+    keys.push("visual_citation_recall", "visual_citation_precision");
+  }
+  return keys;
 }
 
 export function metricDefFor(stage: EvalStage, rawKey: string): MetricDef {

@@ -18,7 +18,9 @@ import {
   formatMetricValue,
   headlineMetrics,
   metricAuxiliary,
+  metricDefFor,
   skipReasonLabel,
+  strategyCheckKeys,
 } from "../utils/evalMetrics";
 
 /**
@@ -246,9 +248,25 @@ function FullMetricsPanel({ run }: { run: EvalRunResponse }) {
   const coverage = block.coverage?.[stage];
   const itemCount = block.item_count ?? agg.item_count;
   const allRows = allMetrics(stage, stageMetrics, coverage, itemCount);
+  if (stage === "generation" && scope === "overall") {
+    const seen = new Set(allRows.map((row) => row.def.key));
+    for (const key of strategyCheckKeys(run.config?.rag_strategy)) {
+      if (!seen.has(key)) {
+        allRows.push({
+          def: metricDefFor("generation", key),
+          value: undefined,
+          coverage: undefined,
+          skipReason: "not_recorded",
+        });
+      }
+    }
+  }
   const needle = query.trim().toLowerCase();
   const rows = allRows.filter(({ def, skipReason }) => {
-    if (!showDiagnostics && !def.headline) return false;
+    // Strategy checks are part of the selected pipeline's evaluation, not
+    // optional diagnostics, so keep them visible unless the user asks for
+    // the full diagnostics set.
+    if (!showDiagnostics && !def.headline && def.kind !== "strategy") return false;
     if (!needle) return true;
     return (
       def.label.toLowerCase().includes(needle) ||
@@ -317,6 +335,12 @@ function FullMetricsPanel({ run }: { run: EvalRunResponse }) {
             diagnostics
           </label>
         </div>
+        {run.config?.evaluation_tier === "fast" && (
+          <div className="alert alert-warn" style={{ fontSize: "0.78rem" }}>
+            Fast tier skipped LLM judge metrics, including RAG triad, faithfulness and correctness.
+            Run Standard or Deep to score them.
+          </div>
+        )}
         {run.status === "running" || run.status === "queued" ? (
           <p className="muted" style={{ fontSize: "0.75rem", margin: 0 }}>
             This run is still {run.status}; metric values and coverage fill in as rows complete.
@@ -359,7 +383,9 @@ function FullMetricsPanel({ run }: { run: EvalRunResponse }) {
                       </td>
                       <td style={{ fontSize: "0.72rem", color: skipReason ? "#fbbf24" : "#94a3b8" }}>
                         {skipReason
-                          ? skipReasonLabel(skipReason)
+                          ? value === undefined
+                            ? skipReasonLabel(skipReason)
+                            : `Partial · ${skipReasonLabel(skipReason)}`
                           : value === undefined
                             ? "Not scored"
                             : def.headline

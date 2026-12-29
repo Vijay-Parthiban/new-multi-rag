@@ -80,10 +80,13 @@ that scored nothing.
 with `no_expected_sources`, `no_reference`, `no_reference_contexts`, `no_contexts`, `refusal_row`,
 `tier_fast`, `ragas_disabled`, `not_reasoning_strategy`, `not_self_reflective`, `grader_fail_open`,
 `grader_unavailable`, `grounding_unavailable`, `image_evidence_not_in_text_context`,
-`no_adaptive_queries`, `no_expected_pages`, `no_visual_citations` or `route_unavailable`; a judge
-timeout or error is stored as `judge_timeout`/`judge_error` and counted in
-`judge_failures`/`judge_error_rate`; the aggregate stores coverage per stage, `categories`,
-`scopes` for paired runs, plus `stderr_*` and 95 % intervals for means; the page says "Not scored".
+`no_adaptive_queries`, `no_expected_pages`, `no_visual_citations`, `route_unavailable`,
+`no_expected_route`, `no_expected_subqueries`, `no_expected_sql`, `no_expected_result`,
+`no_expected_tables` or `no_expected_columns`; a judge timeout or error is stored as
+`judge_timeout`/`judge_error` and counted in `judge_failures`/`judge_error_rate`; the aggregate
+stores coverage per stage, `categories`, `scopes` for paired runs, plus `stderr_*` and 95 %
+intervals for means. The page says "Not scored" for no value, `Partial · reason` when some rows
+scored and some skipped, and `not_recorded` for legacy strategy checks.
 The dataset coverage preview states before a run which metric families the rows can support.
 **Consequences:** dashboards show what was measured and how uncertain the means are; averages
 cover only the rows that had the input; a failed judge metric is visible rather than hidden.
@@ -451,6 +454,29 @@ false `DatasourceNoData`. A direct `rq worker` invocation remains possible but l
 errors and misses logs), keep `increase()` and document the first-event blind spot (rejected:
 alerts on failed eval rows need the first failure), set alerts to fire on `NoData` (rejected:
 idle traffic would page).
+
+## ADR-030 — Strategy checks are first-class in every run view
+
+**Status:** accepted (2026-12-29).
+**Context:** The evaluator emitted strategy-specific metrics and skips, but optional metadata
+skips disappeared silently, legacy runs omitted checks, partial rows read as fully skipped, and
+some strategy paths (structured source matching, image-vision embedding/sampling) diverged from
+live turns.
+**Decision:** `strategy_metrics.extension_metric_names` always names the strategy-appropriate
+route, subquery and SQL checks; `strategy_extension_metrics` records explicit `no_expected_*` skips
+when metadata is absent. Structured result chunks (`chunk_type="structured"`) match paged expected
+sources by name because SQL results have no page. Offline run creation resolves
+`image_embedding_model` for `image_vision` and pins pipeline `model_settings`; the worker passes
+both into `PipelineConfig`. The UI's selected-run **Strategy checks** panel, Full metrics details,
+profile comparison and Leaderboard comparison show strategy metrics by default; partial metrics
+render `Partial · reason` with coverage, legacy missing checks render `not_recorded`, and the
+Dataset Validator row editor accepts optional strategy metadata.
+**Consequences:** every run states which strategy checks scored or why they did not; historical
+runs remain transparent without rewriting stored metrics; synthetic rows need no fabricated SQL or
+route labels; image-vision and sampled runs match the live assistant path.
+**Alternatives:** omit absent optional checks silently (rejected: hides coverage gaps), zero them
+(rejected: dishonest), synthesize expected SQL/route labels (rejected: invents ground truth), let
+the UI hide strategy metrics behind diagnostics (rejected: strategy behaviour is not a diagnostic).
 
 ## Recreate checklist
 

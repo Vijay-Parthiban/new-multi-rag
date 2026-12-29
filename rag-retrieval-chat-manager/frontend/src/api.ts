@@ -224,6 +224,8 @@ export interface PipelineKnowledgeProduct {
   status: string;
   chunk_strategy: string;
   text_embedding_model: string;
+  /** The multimodal model that embedded page images, for `image_vision` products. */
+  image_embedding_model?: string | null;
   /** The BM25 model the lexical destination embeds with. */
   sparse_embedding_model?: string | null;
   destinations: PipelineDestinationSummary[];
@@ -1372,6 +1374,7 @@ export interface SyntheticVersionItem {
   question: string;
   ground_truth_answer: string | null;
   expected_sources: unknown[];
+  reference_contexts?: string[] | null;
   turns: { role: string; content: string }[] | null;
   metadata: Record<string, unknown>;
 }

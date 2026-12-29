@@ -53,8 +53,9 @@ The unit suite includes the coverage/reference-context work: `test_coverage_prev
 `test_eval_statistics.py`, `test_model_catalog.py`, `test_judge_failures.py`, `test_genai.py`,
 `test_metrics.py`, `test_otel_logs.py`, `test_eval_worker_main.py`, `test_eval_comparison.py`,
 `test_leaderboard.py`, `test_eval_strategy_metrics.py`, `test_eval_route_image_vision.py`,
-`test_image_vision_contract.py`, `test_vision_generator.py`, `test_guard_library_snapshot.py`,
-and updated `test_synthesis.py`, `test_dataset_fabric.py`, `test_synthetic_datasets.py`.
+`test_strategy_extension_metrics.py`, `test_source_match.py`, `test_image_vision_contract.py`,
+`test_vision_generator.py`, `test_guard_library_snapshot.py`, and updated `test_synthesis.py`,
+`test_dataset_fabric.py`, `test_synthetic_datasets.py`.
 `test_structured.py` covers SQL extraction/rejection and relational-only strategy selection.
 The retrieval frontend `npx tsc -b` was clean after the latest UI edits; `npm run build`
 (`tsc -b && vite build`) passed on 2026-12-24.
@@ -155,7 +156,10 @@ retrieval API (8001). Replace `<slug>`, `<id>` and `<profile>` with a live value
 | Prompt template on offline run | Create a run from a pipeline with an active prompt template or pass `config.prompt_template_id`; inspect `config` and a row trace | Config pins `prompt_template_id/name/version_no/commit_sha` and `system_prompt`; the worker passes `system_prompt` into `PipelineConfig`; guardrails config is still not applied |
 | Evaluation tiers | Create runs with `evaluation_tier` `fast`, `standard` and `deep` | `fast` disables judges and records `tier_fast` skips; `standard` uses core metrics; `deep` enables context-entity recall and deep diagnostics |
 | Run comparison and leaderboard | `GET /evaluate/runs/<id>/compare?against=<baseline>`; `GET /evaluate/leaderboard`; `GET /evaluate/leaderboard/compare` | Paired row counts/deltas and bootstrap p-value return; leaderboard ranks by pipeline/KP/kind; `/leaderboard` renders and links to run detail |
-| Structured RAG | Ingest `.sql`, `.csv`, `.xlsx`, `.parquet`, `.json`, `.xml` into a product with `relational_pgvector`; chat queries rows | Product schema contains tables plus `_structured_tables`; Structured RAG returns an answer with file citations; changed/deleted file drops old tables |
+| Structured RAG | Ingest `.sql`, `.csv`, `.xlsx`, `.parquet`, `.json`, `.xml` into a product with `relational_pgvector`; chat queries rows | Product schema contains tables plus `_structured_tables`; Structured RAG returns an answer with file citations; changed/deleted file drops old tables; paged synthetic sources match the SQL result chunk by name |
+| Strategy checks and explicit skips | Run each strategy (structured, adaptive, corrective, self_rag, vector, lexical, hybrid, image_vision) with and without optional metadata; inspect aggregate `generation.skipped` and the Offline Evaluation Strategy checks panel | Unconditional strategy checks score (`sql_valid`, `adaptive_rounds`, grader rates, visual citations, abstention/refusal); absent metadata records `no_expected_route`, `no_expected_subqueries`, `no_expected_sql`, `no_expected_result`, `no_expected_tables`, `no_expected_columns`; strategy metrics appear in selected-run, full metrics, profile and leaderboard views without diagnostics; partial rows show `Partial · reason`; legacy runs show `not_recorded` |
+| Offline pipeline parity | Create `image_vision` and structured runs with saved sampling settings and a product with distinct text/image embedding models | Run config pins `image_embedding_model` and pipeline `model_settings`; worker passes them to `PipelineConfig`; structured runs use `structured SQL` summary and relational store only |
+| Synthetic structured guard and scaling | Create a structured synthetic profile on a PDF-only product; create/regenerate a structured profile with one context group and target 4 when `max_goldens_per_context=2` | `422 NO_STRUCTURED_FILES` on create/update and worker; one-context run raises effective per-context goldens to 4 and reaches target without changing stored config; shortfall warning appears only if still short |
 | Adaptive RAG | Create and chat an `adaptive` pipeline | Direct/single/multi route selected by classifier; direct answer returns no sources; iterative route merges chunks |
 | Paired profile run | Create Core + strategy profiles, run with both selected | Core and strategy rows carry both `benchmark_scope` values; Synthetic/Manual tabs filter both sides to the selected KP/pipeline; every same-pipeline strategy profile appears; `Rows to test` is clamped and sent as `sample_size`, producing `effectiveRows` Core + `effectiveRows` strategy rows; changing profile/kind does not change pipeline-scoped run history; single-turn and multi-turn runs remain separate |
 | Aggregate uncertainty | Run a dataset with 2+ scored rows | Each mean carries `stderr_*`, `ci95_low_*`, `ci95_high_*`; timing keys carry p50/p95; the KPI grid hides auxiliary keys and BLEU/ROUGE/chrF from the cards |
@@ -212,7 +216,7 @@ The full stack was started through `scripts/dev.sh` and checked in Chromium:
   Core/strategy profiles and therefore shows the profile-required warning until datasets exist.
 - Frontend build succeeded after the Offline Evaluation gate fix.
 
-## 12. Live browser smoke record (2026-12-28)
+## 12. Live browser smoke record (2026-12-28, extended 2026-12-29)
 
 - Dataset Validator Synthetic/Manual tabs showed only the selected source's Core profile plus all
   same-pipeline strategy profiles. Core Synthetic listed 64 traces across Knowledge Product
@@ -225,6 +229,15 @@ The full stack was started through `scripts/dev.sh` and checked in Chromium:
   metrics details; multi-turn Question rows expanded to User/Assistant conversation turns.
 - Full metrics views showed Overall/Core/Strategy scopes × Retrieval/Reranker/Generation; all
   metrics had values and `Complete` coverage with no empty tables or NaN.
+- Strategy checks and explicit skip UI verified on 2026-12-29: Standard paired runs for Structured
+  Sales completed `8/8` and BoB pipelines `10/10` with 0 failed rows and 0 judge failures. Browser
+  screenshots showed structured SQL/relational summary and explicit SQL/result/table/column skips;
+  adaptive `adaptive_rounds 2.000` with `no expected route/subqueries on row`; corrective grader
+  keep/reject and `not a self-reflective strategy`; self-reflective `Partial · grader fail-open`
+  with coverage `9/10`; vector/lexical/hybrid reasoning `strategy diagnostic not applicable`;
+  legacy adaptive checks rendered `not recorded in this run` in the Strategy checks panel.
+- Targeted backend tests for source matching, image-vision route parity, strategy metrics, extension
+  skips and runner skips passed (`42 passed`); `npx tsc -b` was clean.
 
 ## 13. Observability verification (2026-12-29)
 
@@ -254,3 +267,4 @@ The full stack was started through `scripts/dev.sh` and checked in Chromium:
 - [ ] Both frontends pass `npx tsc -b` and `npm run build`.
 - [ ] Migration heads are `021` / `022`; coverage/reference-context scoring, Grafana dry-run, Structured RAG, Adaptive RAG, profile-scoped validation, paired profile runs, guard/prompt library versioning, guardrails dataset versions and archive views are in the acceptance matrix.
 - [ ] The matrix covers the four dashboards, Arize AX + Langfuse full traces, Tempo redaction, worker telemetry entrypoint, detailed prompt pinning, evaluation tiers, run compare/leaderboard groups, and automatic `SimpleWorker` selection.
+- [ ] Strategy checks and explicit `no_expected_*` skips, `Partial · reason` / `not_recorded` UI states, strategy path/embedding/sampling parity, structured source page matching, and synthetic `NO_STRUCTURED_FILES`/per-context scaling are in the acceptance matrix.

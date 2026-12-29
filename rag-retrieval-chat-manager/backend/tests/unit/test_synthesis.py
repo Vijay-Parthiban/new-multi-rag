@@ -7,14 +7,19 @@ from pydantic import BaseModel
 from eval_core.synthesis import (
     ContextGroup,
     LiteLlmModel,
+    _effective_per_context,
+    _meets_quality_threshold,
+    _valid_single,
     build_contexts,
     build_synthesizer,
     order_context_groups,
+    synthesize_single,
     _multi_row,
     _split_turns,
     _valid_turns,
     _verify_turns,
 )
+from eval_core.synthesis_strategy import preset_for_profile
 
 
 class _ReplyModel:
@@ -282,3 +287,78 @@ def test_generate_without_a_schema_returns_the_text():
 def test_a_slice_that_spans_pages_keeps_one_named_source():
     group = ContextGroup(file_key="dir/a.pdf", texts=["one", "two"], pages=(0, 1))
     assert group.expected_sources() == [{"name": "a.pdf"}]
+
+
+def test_valid_single_rejects_metadata_questions_and_evasive_answers():
+    assert "question" in (_valid_single("What is the exact title?", "X") or "")
+    assert "answer" in (
+        _valid_single(
+            "What is the limit?",
+            "The provided context contains only the cover page of the policy.",
+        )
+        or ""
+    )
+    assert _valid_single("What is the limit?", "The limit is five.") is None
+
+
+def test_quality_threshold_rejects_known_low_scores():
+    low = SimpleNamespace(additional_metadata={"synthetic_input_quality": 0.2})
+    ok = SimpleNamespace(additional_metadata={"synthetic_input_quality": 0.5})
+    missing = SimpleNamespace(additional_metadata={})
+    assert not _meets_quality_threshold(low, 0.5)
+    assert _meets_quality_threshold(ok, 0.5)
+    assert _meets_quality_threshold(missing, 0.5)
+
+
+def test_synthesize_single_skips_invalid_and_low_quality_goldens():
+    class _Synth:
+        filtration_config = SimpleNamespace(synthetic_input_quality_threshold=0.5)
+
+        def generate_goldens_from_contexts(self, **kwargs):
+            return [
+                SimpleNamespace(
+                    input="What is the document title?",
+                    expected_output="Customer Protection Policy",
+                    additional_metadata={"synthetic_input_quality": 0.9},
+                ),
+                SimpleNamespace(
+                    input="What is the limit?",
+                    expected_output="The context contains only the cover page.",
+                    additional_metadata={"synthetic_input_quality": 0.9},
+                ),
+                SimpleNamespace(
+                    input="What is the limit?",
+                    expected_output="The limit is five.",
+                    additional_metadata={"synthetic_input_quality": 0.2},
+                ),
+                SimpleNamespace(
+                    input="What is the fee?",
+                    expected_output="The fee is ten.",
+                    additional_metadata={"synthetic_input_quality": 0.8},
+                ),
+            ]
+
+    rows = synthesize_single(
+        _Synth(),
+        [ContextGroup(file_key="a.pdf", texts=["The limit is five."], pages=(0,))],
+        needed=1,
+        per_context=4,
+        model="test-model",
+        profile_id="profile",
+        version_id="version",
+        on_progress=lambda *args: None,
+    )
+
+    assert len(rows) == 1
+    assert rows[0]["question"] == "What is the fee?"
+    assert rows[0]["ground_truth_answer"] == "The fee is ten."
+
+
+def test_structured_strategy_has_its_own_preset():
+    assert preset_for_profile("strategy", "structured").key == "structured"
+
+
+def test_effective_per_context_scales_when_few_contexts_exist():
+    assert _effective_per_context(2, 4, 1) == 4
+    assert _effective_per_context(2, 4, 2) == 2
+    assert _effective_per_context(2, 5, 2) == 3

@@ -4,7 +4,7 @@ import type { FormEvent } from "react";
 import ArchivedLink from "../components/ArchivedLink";
 import PageHeader from "../components/PageHeader";
 import Pager from "../components/Pager";
-import RowDrawer, { KIND_WORD } from "../components/RowDrawer";
+import RowDrawer, { KIND_WORD, sourceLabel } from "../components/RowDrawer";
 import StatusBadge from "../components/StatusBadge";
 import {
   IconChevronRight,
@@ -897,6 +897,12 @@ export default function SyntheticDatasetPage() {
               </div>
             </dl>
 
+            {typeof progress.warning === "string" && progress.warning && (
+              <div className="alert alert-warn" style={{ fontSize: "0.78rem" }}>
+                {progress.warning}
+              </div>
+            )}
+
             {working && (
               <div className="sd-progress-inline" aria-live="polite">
                 <div className="sd-progress-head">
@@ -1646,7 +1652,16 @@ export default function SyntheticDatasetPage() {
                                 <td>
                                   <span className="sd-cell-clamp">
                                     {(row.expected_sources ?? [])
-                                      .map((source) => String(source))
+                                      .map((source) => {
+                                        const label = sourceLabel(source);
+                                        const page =
+                                          source && typeof source === "object"
+                                            ? (source as { page?: unknown }).page
+                                            : null;
+                                        return page !== null && page !== undefined && page !== ""
+                                          ? `${label} · p${String(page)}`
+                                          : label;
+                                      })
                                       .join(", ") || "—"}
                                   </span>
                                 </td>

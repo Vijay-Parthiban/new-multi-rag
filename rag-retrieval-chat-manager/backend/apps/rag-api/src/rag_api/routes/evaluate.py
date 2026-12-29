@@ -115,6 +115,9 @@ class EvalRunConfig(BaseModel):
     # Strategy-specific settings copied from the resolved pipeline
     # (relevance threshold, self-reflection revisions, Adaptive RAG routing).
     strategy_config: dict[str, Any] | None = None
+    # Sampling settings saved on the pipeline, so an offline turn matches the
+    # live assistant request rather than falling back to service defaults.
+    model_settings: dict[str, Any] | None = None
     # The LLM-as-judge for the RAGAS metrics. Empty means the service default
     # (`settings.ragas_judge_model`), so an existing caller keeps today's behaviour.
     judge_model: str | None = None
@@ -967,14 +970,30 @@ async def create_eval_run(request: Request, body: CreateEvalRunRequest) -> Creat
             )
         # The embedding model belongs to the Knowledge Product's indexed vectors, not
         # to the pipeline's display copy; use what a live assistant turn uses.
+        image_vision = strategy == KpStrategy.IMAGE_VISION
         updates["embedding_model"] = (
-            product.get("text_embedding_model")
+            (
+                product.get("image_embedding_model")
+                or product.get("text_embedding_model")
+                if image_vision
+                else product.get("text_embedding_model")
+            )
             or pipeline.get("embedding_model")
             or settings.embedding_model
         )
         updates["sparse_embedding_model"] = (
             pipeline.get("sparse_embedding_model")
             or body.config.sparse_embedding_model
+        )
+        configured_model_settings = (
+            body.config.model_settings
+            if body.config.model_settings is not None
+            else pipeline.get("model_settings")
+        )
+        updates["model_settings"] = (
+            configured_model_settings
+            if isinstance(configured_model_settings, dict)
+            else None
         )
         memory = pipeline.get("_session_memory")
         if memory:

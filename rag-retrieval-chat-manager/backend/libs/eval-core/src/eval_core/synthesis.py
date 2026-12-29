@@ -380,6 +380,7 @@ _EVASIVE_ANSWER = re.compile(
     r"not\s+provided|not\s+stated|not\s+specified|not\s+mentioned|"
     r"does\s+not\s+(?:provide|state|specify|mention|include|contain|give)|"
     r"no\s+(?:information|details|mention)|only\s+(?:contains|gives|provides)|"
+    r"(?:provided\s+)?context\s+contains\s+only|contains\s+only\s+the\s+cover\s+page|"
     r"not\s+enough\s+information|not\s+in\s+the\s+(?:excerpt|context|passage))\b"
 )
 
@@ -407,6 +408,50 @@ def _valid_turns(payload: Any, turns: int) -> str | None:
         if _EVASIVE_ANSWER.search(answer):
             return "a turn says the context lacks the answer instead of answering from it"
     return None
+
+
+def _valid_single(question: Any, answer: Any) -> str | None:
+    """Reject a single-turn golden that fails the same content rules as a conversation turn."""
+    q = str(question or "").strip()
+    a = str(answer or "").strip()
+    if not q:
+        return "the question is empty"
+    if not a:
+        return "the answer is empty"
+    if _METADATA_QUESTION.search(q):
+        return "the question asks about title, page layout, update date, or version instead of policy content"
+    if _EVASIVE_ANSWER.search(a):
+        return "the answer says the context lacks the answer instead of answering from it"
+    return None
+
+
+def _quality_threshold(synth: Any) -> float:
+    filtration = getattr(synth, "filtration_config", None)
+    raw = getattr(filtration, "synthetic_input_quality_threshold", 0.0)
+    try:
+        return max(0.0, float(raw or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _meets_quality_threshold(golden: Any, threshold: float) -> bool:
+    """Apply the configured input-quality threshold as a hard post-filter.
+
+    DeepEval can return the highest-scoring golden even when that score stayed below
+    the threshold after all retries; dropping it here keeps the stored dataset honest.
+    """
+    if threshold <= 0:
+        return True
+    extra = getattr(golden, "additional_metadata", None) or {}
+    if not isinstance(extra, dict):
+        return True
+    score = extra.get("synthetic_input_quality")
+    if score is None:
+        return True
+    try:
+        return float(score) >= threshold
+    except (TypeError, ValueError):
+        return False
 
 
 def _verify_turns(
@@ -598,6 +643,15 @@ def _multi_row(
 ProgressFn = Callable[[list[dict], int, int], None]
 
 
+def _effective_per_context(per_context: int, needed: int, group_count: int) -> int:
+    """Ask for enough goldens per context when few contexts are available."""
+    configured = max(1, int(per_context or 1))
+    if group_count <= 0 or needed <= 0:
+        return configured
+    required = (needed + group_count - 1) // group_count
+    return max(configured, required)
+
+
 def synthesize_single(
     synth: Synthesizer,
     groups: list[ContextGroup],
@@ -613,6 +667,8 @@ def synthesize_single(
     capability: str | None = None,
 ) -> list[dict]:
     rows: list[dict] = []
+    threshold = _quality_threshold(synth)
+    per_context = _effective_per_context(per_context, needed, len(groups))
     for index, group in enumerate(groups):
         goldens = synth.generate_goldens_from_contexts(
             contexts=[group.texts],
@@ -621,6 +677,13 @@ def synthesize_single(
             include_expected_output=True,
         )
         for golden in goldens:
+            if not _meets_quality_threshold(golden, threshold):
+                continue
+            if _valid_single(
+                getattr(golden, "input", ""),
+                getattr(golden, "expected_output", ""),
+            ):
+                continue
             rows.append(
                 _single_row(
                     golden,
@@ -658,6 +721,8 @@ def synthesize_multi(
 ) -> tuple[list[dict], int]:
     rows: list[dict] = []
     skipped = 0
+    threshold = _quality_threshold(synth)
+    per_context = _effective_per_context(per_context, needed, len(groups))
     for index, group in enumerate(groups):
         goldens = synth.generate_conversational_goldens_from_contexts(
             contexts=[group.texts],
@@ -666,6 +731,9 @@ def synthesize_multi(
             include_expected_outcome=True,
         )
         for golden in goldens:
+            if not _meets_quality_threshold(golden, threshold):
+                skipped += 1
+                continue
             qa = _split_turns(
                 model,
                 scenario=getattr(golden, "scenario", "") or "",

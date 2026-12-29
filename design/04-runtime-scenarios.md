@@ -131,7 +131,8 @@ separate.
 GET /evaluate/datasets/{id}/coverage → preview_coverage(rows)   before a run
 POST /evaluate/runs → create_eval_run
   │ validate request/dataset; resolve defaults,
-  │   pipeline embedding models + session memory; resolve paired Core/strategy datasets
+  │   pipeline embedding models (image_embedding_model for image_vision), model_settings + session
+  │   memory; resolve paired Core/strategy datasets
   │ resolve judge/rerank via eval_core.model_catalog (LiteLLM /v1/model/info;
   │   fallback model + replaced alias recorded on the run)
   │ EvaluationRepository.create_run(config)      evaluation_runs (queued)
@@ -174,11 +175,15 @@ metric block (reasons include `no_expected_sources`, `no_reference`, `no_referen
 `no_contexts`, `refusal_row`, `judge_timeout`, `judge_error`, `tier_fast`, `ragas_disabled`,
 `not_reasoning_strategy`, `not_self_reflective`, `grader_fail_open`, `grader_unavailable`,
 `grounding_unavailable`, `image_evidence_not_in_text_context`, `no_adaptive_queries`,
-`no_expected_pages`, `no_visual_citations`, `route_unavailable`), and `aggregate_run_metrics` reports
-coverage beside each mean. `GET /evaluate/datasets/{id}/coverage` runs the pure
-`eval_core.coverage.preview_coverage` over row dicts before a run and returns per-family
-`full`/`partial`/`none` statuses plus warnings; the page renders it under the dataset-kind radios
-without blocking a run.
+`no_expected_pages`, `no_visual_citations`, `route_unavailable`, `no_expected_route`,
+`no_expected_subqueries`, `no_expected_sql`, `no_expected_result`, `no_expected_tables`,
+`no_expected_columns`), and `aggregate_run_metrics` reports coverage beside each mean. A metric
+with some scored and some skipped rows renders as `Partial · reason`; the selected-run Strategy
+checks panel and Full metrics details show strategy-specific metrics/skips (legacy checks render
+`not_recorded`), and structured result chunks match paged sources by name. `GET /evaluate/datasets/{id}/coverage`
+runs the pure `eval_core.coverage.preview_coverage` over row dicts before a run and returns
+per-family `full`/`partial`/`none` statuses plus warnings; the page renders it under the
+dataset-kind radios without blocking a run.
 
 ## 4. Guard evaluation run
 

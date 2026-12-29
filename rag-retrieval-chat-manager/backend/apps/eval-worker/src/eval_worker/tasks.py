@@ -8,6 +8,7 @@ import uuid
 from eval_core.chat_metrics import compute_chat_pipeline_metrics, flatten_chat_metrics
 from eval_core.runner import GoldenItem, GoldenItemEvaluator
 from rag_core import DEFAULT_TTL_S, PipelineConfig, SessionMemory, StrategyConfig
+from rag_core.schemas import ModelSettings
 from rag_db.repositories.chat_repository import ChatRepository
 from rag_db.repositories.evaluation_repository import EvaluationRepository
 from rag_db.services.database import get_session_factory
@@ -231,6 +232,11 @@ def run_evaluation(run_id: str) -> None:
         vision_model=(
             config_data.get("generation_model")
             if config_data.get("rag_strategy") == "image_vision"
+            else None
+        ),
+        model_settings=(
+            ModelSettings(**config_data["model_settings"])
+            if isinstance(config_data.get("model_settings"), dict)
             else None
         ),
         collection=config_data.get("collection"),
@@ -480,7 +486,7 @@ def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:
 
     from sqlalchemy import text
 
-    from eval_core.synthesis_constants import KIND_CONFIG_KEY
+    from eval_core.synthesis_constants import KIND_CONFIG_KEY, is_structured_source_key
     from eval_core.synthesis_strategy import preset_for_profile
     from rag_db.repositories.synthetic_dataset_repository import SyntheticDatasetRepository
 
@@ -614,6 +620,24 @@ def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:
             answer_target = max(1, target - refusal_target)
 
             dataset = datasets[kind]
+            if profile_type == "strategy" and pipeline_strategy == "structured":
+                from rag_shared.ingestion_client import get_ingestion_client
+
+                try:
+                    files = get_ingestion_client(settings).list_knowledge_product_files_sync(
+                        str(profile.knowledge_product_id)
+                    )
+                except Exception as exc:
+                    raise SynthesisError(
+                        f"Could not verify structured source files: {exc}"
+                    ) from exc
+                if not any(
+                    is_structured_source_key(str((entry or {}).get("file_key") or ""))
+                    for entry in files
+                ):
+                    raise SynthesisError(
+                        "Structured RAG synthetic datasets need at least one CSV, Excel, Parquet, JSON, XML or SQL file in the Knowledge Product."
+                    )
             repo.clear_dataset_items(dataset.id)
             dataset.row_count = 0
             dataset.storage_bucket = None
@@ -634,13 +658,12 @@ def run_synthesis(version_id: str, kinds: list[str] | None = None) -> None:
             groups = build_contexts(
                 chunks,
                 chunks_per_context=int(cfg.get("chunks_per_context") or 4),
-                drop_low_information=kind == "multi_turn",
+                drop_low_information=True,
             )
-            if kind == "multi_turn":
-                groups = order_context_groups(
-                    groups,
-                    seed=f"{profile.id}:{version_uuid}:{kind}",
-                )
+            groups = order_context_groups(
+                groups,
+                seed=f"{profile.id}:{version_uuid}:{kind}",
+            )
             if not groups:
                 raise SynthesisError(
                     "No text chunks in this Knowledge Product's Qdrant collection."

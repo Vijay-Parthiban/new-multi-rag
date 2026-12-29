@@ -35,11 +35,14 @@ import {
 import { formatRelativeTime } from "../utils/format";
 import {
   EvalStage,
+  allMetrics,
   headlineMetrics,
   formatMetricValue,
+  metricDefFor,
   skipReasonLabel,
   STAGE_LABEL,
   STAGE_ORDER,
+  strategyCheckKeys,
   type MetricBag,
   type MetricDef,
 } from "../utils/evalMetrics";
@@ -188,7 +191,7 @@ function MetricValueCard({
         <CoverageBadge covered={covered} total={total} />
         {skipReason && (
           <span style={{ fontSize: "0.66rem", color: "var(--warning, #f59e0b)" }}>
-            {skipReasonLabel(skipReason)}
+            {notScored ? skipReasonLabel(skipReason) : `Partial · ${skipReasonLabel(skipReason)}`}
           </span>
         )}
       </div>
@@ -283,10 +286,12 @@ function OverallKpis({
   agg,
   baseline,
   comparison,
+  tier,
 }: {
   agg: Agg;
   baseline?: Agg | null;
   comparison?: RunComparisonResponse | null;
+  tier?: string;
 }) {
   const [stage, setStage] = useState<EvalStage>("retrieval");
   const stageMetrics = agg[stage] as MetricBag | undefined;
@@ -331,6 +336,12 @@ function OverallKpis({
           Headline quality KPIs with per-metric row coverage. Full metrics, confidence intervals,
           latency and token diagnostics are under <strong>Open full metrics details</strong>.
         </p>
+        {tier === "fast" && (
+          <div className="alert alert-warn" style={{ marginBottom: "0.75rem", fontSize: "0.78rem" }}>
+            Fast tier ran deterministic and lexical checks only. RAG triad, faithfulness and
+            correctness judges were skipped; run Standard or Deep to score them.
+          </div>
+        )}
         {rows.length === 0 ? (
           <span className="muted">No headline metrics for {STAGE_LABEL[stage]} yet</span>
         ) : (
@@ -373,16 +384,84 @@ function OverallKpis({
   );
 }
 
+function scopeMetricRows(
+  stage: EvalStage,
+  block: MetricBag | undefined,
+  coverage: Record<string, number> | undefined,
+  itemCount: number | undefined,
+) {
+  const rows = headlineMetrics(stage, block, coverage, itemCount);
+  const seen = new Set(rows.map((row) => row.def.key));
+  for (const row of allMetrics(stage, block, coverage, itemCount)) {
+    if (row.def.kind === "strategy" && !seen.has(row.def.key)) rows.push(row);
+  }
+  return rows;
+}
+
+function StrategyChecks({ agg, strategy }: { agg: Agg; strategy?: string | null }) {
+  const block = agg.generation as MetricBag | undefined;
+  const rows = allMetrics("generation", block, agg.coverage?.generation, agg.item_count).filter(
+    (row) => row.def.kind === "strategy",
+  );
+  const seen = new Set(rows.map((row) => row.def.key));
+  for (const key of strategyCheckKeys(strategy)) {
+    if (!seen.has(key)) {
+      rows.push({
+        def: metricDefFor("generation", key),
+        value: undefined,
+        coverage: undefined,
+        skipReason: "not_recorded",
+      });
+    }
+  }
+  rows.sort((a, b) => a.def.label.localeCompare(b.def.label));
+  const scored = rows.filter((row) => row.value !== undefined).length;
+  return (
+    <div className="panel" style={{ marginBottom: "1rem" }}>
+      <div className="panel-header" style={{ flexWrap: "wrap", gap: "0.5rem" }}>
+        <h3 className="panel-title">Strategy checks</h3>
+        <span className="muted" style={{ fontSize: "0.72rem" }}>
+          {rows.length
+            ? `${scored}/${rows.length} scored · strategy-specific metrics and skips`
+            : "No strategy-specific checks recorded for this run"}
+        </span>
+      </div>
+      {rows.length > 0 && (
+        <div
+          style={{
+            padding: "0.75rem 1rem",
+            display: "grid",
+            gridTemplateColumns: "repeat(auto-fill, minmax(165px, 1fr))",
+            gap: "0.7rem",
+          }}
+        >
+          {rows.map(({ def, value, coverage, skipReason }) => (
+            <MetricValueCard
+              key={def.key}
+              label={def.label}
+              metricKey={def.key}
+              value={value}
+              covered={coverage}
+              total={agg.item_count}
+              skipReason={skipReason}
+              description={def.description}
+            />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ProfileComparison({ agg }: { agg: Agg }) {
   const scopes = Object.entries(agg.scopes || {});
   const [stage, setStage] = useState<EvalStage>("retrieval");
   if (!scopes.length) return null;
-
   const perScope = scopes.map(([name, block]) => ({
     name,
     itemCount: block.item_count ?? agg.item_count,
     rows: new Map(
-      headlineMetrics(
+      scopeMetricRows(
         stage,
         block[stage] as MetricBag | undefined,
         block.coverage?.[stage],
@@ -467,7 +546,9 @@ function ProfileComparison({ agg }: { agg: Agg }) {
                           </div>
                           <div style={{ fontSize: "0.65rem", color: "var(--muted, #94a3b8)" }}>
                             {row.skipReason
-                              ? skipReasonLabel(row.skipReason)
+                              ? row.value === undefined
+                                ? skipReasonLabel(row.skipReason)
+                                : `${row.coverage ?? "—"}/${scope.itemCount ?? "?"} rows · Partial: ${skipReasonLabel(row.skipReason)}`
                               : `${row.coverage ?? "—"}/${scope.itemCount ?? "?"} rows`}
                           </div>
                         </td>
@@ -522,10 +603,14 @@ function pipelineStores(pipeline: PipelineRecord | null): PipelineStores {
     return found ? destinationStoreLabel(found) : null;
   };
   const relational = enabled("relational_pgvector");
+  const imageVision = pipeline?.rag_strategy === "image_vision";
   // The vector collection and the search index are stores; the sparse field is a model.
   return {
     collection: name("vector_qdrant"),
-    embedding: product.text_embedding_model ?? null,
+    embedding:
+      (imageVision ? product.image_embedding_model : product.text_embedding_model) ??
+      product.text_embedding_model ??
+      null,
     sparse: product.sparse_embedding_model ?? null,
     opensearch: name("lexical_opensearch"),
     pgSchema: name("relational_pgvector"),
@@ -535,6 +620,7 @@ function pipelineStores(pipeline: PipelineRecord | null): PipelineStores {
 
 /** The retrieval label that matches a knowledge-product strategy. */
 function retrievalModeForPipeline(pipeline: PipelineRecord, stores: PipelineStores): string {
+  if (pipeline.rag_strategy === "structured") return "structured SQL";
   if (pipeline.rag_strategy === "lexical") return "sparse";
   if (["hybrid", "self_rag", "corrective", "adaptive"].includes(pipeline.rag_strategy)) {
     if (stores.collection && stores.opensearch) return "hybrid";
@@ -542,6 +628,25 @@ function retrievalModeForPipeline(pipeline: PipelineRecord, stores: PipelineStor
     return "dense";
   }
   return "dense";
+}
+
+function strategyConfigSummary(pipeline: PipelineRecord): string | null {
+  const cfg = pipeline.strategy_config;
+  if (pipeline.rag_strategy === "self_rag" || pipeline.rag_strategy === "corrective") {
+    const parts = [`relevance threshold ${cfg?.relevance_threshold ?? "service default"}`];
+    if (pipeline.rag_strategy === "self_rag") {
+      parts.push(`max revisions ${cfg?.self_rag_max_revisions ?? 1}`);
+    }
+    return parts.join(" · ");
+  }
+  if (pipeline.rag_strategy === "adaptive") {
+    return [
+      `rounds ${cfg?.adaptive_max_retrieval_rounds ?? 2}`,
+      `direct answer ${(cfg?.adaptive_allow_direct_answer ?? true) ? "on" : "off"}`,
+      `router ${cfg?.adaptive_router_model ?? "service default"}`,
+    ].join(" · ");
+  }
+  return null;
 }
 
 /**
@@ -587,8 +692,18 @@ function PipelineSummary({
   ]
     .filter(Boolean)
     .join(" · ");
+  const strategySettings = strategyConfigSummary(pipeline);
+  const structured = pipeline.rag_strategy === "structured";
+  const usesLexical = ["lexical", "hybrid", "self_rag", "corrective", "adaptive"].includes(
+    pipeline.rag_strategy,
+  );
+  const usesVector = !["lexical", "structured"].includes(pipeline.rag_strategy);
   const rows: [string, string][] = [
     ["Strategy", pipeline.rag_strategy],
+    ...((strategySettings ? [["Strategy settings", strategySettings]] : []) as [
+      string,
+      string,
+    ][]),
     ["Chat model", pipeline.chat_model || "service default"],
     ["Sampling", sampling || "service default"],
     ["Prompt template", templateName],
@@ -612,28 +727,51 @@ function PipelineSummary({
       // a gap only where the record has none to give, which is what a pipeline written
       // before those columns existed looks like.
       "Retrieval",
-      `${retrievalModeForPipeline(pipeline, stores)} · ${
-        pipeline.retrieve_limit ?? defaults?.retrieve_limit ?? "—"
-      } chunks read · ${
-        pipeline.rerank_enabled ?? defaults?.rerank_enabled ?? true
-          ? `rerank on (${pipeline.rerank_model ?? defaults?.rerank_model ?? "default"}), top ${
-              pipeline.rerank_top_k ?? defaults?.top_k ?? "—"
-            } reach the prompt`
-          : "rerank off, all of them reach the prompt"
-      }`,
+      structured
+        ? `structured SQL over ${
+            stores.pgSchema && stores.pgTable
+              ? `${stores.pgSchema}.${stores.pgTable}`
+              : "the service schema"
+          }`
+        : `${retrievalModeForPipeline(pipeline, stores)} · ${
+            pipeline.retrieve_limit ?? defaults?.retrieve_limit ?? "—"
+          } chunks read · ${
+            pipeline.rerank_enabled ?? defaults?.rerank_enabled ?? true
+              ? `rerank on (${pipeline.rerank_model ?? defaults?.rerank_model ?? "default"}), top ${
+                  pipeline.rerank_top_k ?? defaults?.top_k ?? "—"
+                } reach the prompt`
+              : "rerank off, all of them reach the prompt"
+          }`,
     ],
-    ["Dense store", stores.collection || "service default collection"],
-    ["Embedding model", stores.embedding || "service default"],
-    [
-      "Lexical store",
-      stores.opensearch
-        ? `${stores.opensearch}${stores.sparse ? ` · sparse ${stores.sparse}` : ""}`
-        : "none",
-    ],
-    [
-      "Relational store",
-      stores.pgSchema && stores.pgTable ? `${stores.pgSchema}.${stores.pgTable}` : "none",
-    ],
+    ...(usesVector
+      ? ([
+          ["Dense store", stores.collection || "service default collection"],
+          [
+            pipeline.rag_strategy === "image_vision"
+              ? "Image embedding model"
+              : "Embedding model",
+            stores.embedding || "service default",
+          ],
+        ] as [string, string][])
+      : []),
+    ...(usesLexical
+      ? ([
+          [
+            "Lexical store",
+            stores.opensearch
+              ? `${stores.opensearch}${stores.sparse ? ` · sparse ${stores.sparse}` : ""}`
+              : "none",
+          ],
+        ] as [string, string][])
+      : []),
+    ...(structured
+      ? ([
+          [
+            "Relational store",
+            stores.pgSchema && stores.pgTable ? `${stores.pgSchema}.${stores.pgTable}` : "none",
+          ],
+        ] as [string, string][])
+      : []),
   ];
 
   return (
@@ -1849,6 +1987,7 @@ export default function GoldenEvaluationsPage() {
                   <tr>
                     <th>Run</th>
                     <th>Status</th>
+                    <th>Tier</th>
                     <th>Progress</th>
                     <th>Dataset</th>
                     <th>Created</th>
@@ -1868,6 +2007,22 @@ export default function GoldenEvaluationsPage() {
                     >
                       <td className="mono">{run.run_id.slice(0, 8)}…</td>
                       <td>{run.status}</td>
+                      <td>
+                        <span
+                          style={{
+                            fontSize: "0.72rem",
+                            padding: "0.1rem 0.4rem",
+                            borderRadius: 4,
+                            border: "1px solid var(--border)",
+                            color:
+                              (run.config?.evaluation_tier || "standard") === "fast"
+                                ? "var(--warning, #f59e0b)"
+                                : "var(--muted, #94a3b8)",
+                          }}
+                        >
+                          {run.config?.evaluation_tier || "standard"}
+                        </span>
+                      </td>
                       <td className="mono">
                         {run.progress.items_completed}/{run.progress.items_total}
                         {run.progress.items_failed ? ` (${run.progress.items_failed} failed)` : ""}
@@ -2004,7 +2159,14 @@ export default function GoldenEvaluationsPage() {
                   </label>
                 </div>
               )}
-              <OverallKpis agg={agg} baseline={baselineAgg} comparison={comparison} />
+              <OverallKpis
+                agg={agg}
+                baseline={baselineAgg}
+                comparison={comparison}
+                tier={selectedRun.config?.evaluation_tier}
+              />
+
+              <StrategyChecks agg={agg} strategy={selectedRun.config?.rag_strategy} />
 
               <ProfileComparison agg={agg} />
 

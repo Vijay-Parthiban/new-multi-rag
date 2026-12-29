@@ -115,22 +115,20 @@ def extension_metric_names(
     strategy = _norm(strategy)
     ext = parse_extensions(metadata)
     names: list[str] = []
-    if strategy in ROUTE_STRATEGIES and ext.expected_route:
+    if strategy in ROUTE_STRATEGIES:
         names.append("route_accuracy")
     if strategy == "adaptive":
-        names.append("adaptive_rounds")
-        if ext.expected_subqueries:
-            names.append("subquery_recall")
+        names.extend(("adaptive_rounds", "subquery_recall"))
     if strategy == "structured":
-        names.append("sql_valid")
-        if ext.expected_sql:
-            names.append("sql_exact_match")
-        if ext.has_expected_result:
-            names.append("execution_accuracy")
-        if ext.expected_tables:
-            names.append("table_recall")
-        if ext.expected_columns:
-            names.append("column_recall")
+        names.extend(
+            (
+                "sql_valid",
+                "sql_exact_match",
+                "execution_accuracy",
+                "table_recall",
+                "column_recall",
+            )
+        )
     if strategy == "image_vision":
         names.extend(("visual_citation_recall", "visual_citation_precision"))
     if not _blank((metadata or {}).get("expected_behavior")):
@@ -298,17 +296,22 @@ def strategy_extension_metrics(
     scores: dict[str, float] = {}
     skipped: dict[str, str] = {}
 
-    if strategy in ROUTE_STRATEGIES and ext.expected_route:
-        actual = _route_actual(strategy, result)
-        if not actual:
-            skipped["route_accuracy"] = "route_unavailable"
+    if strategy in ROUTE_STRATEGIES:
+        if not ext.expected_route:
+            skipped["route_accuracy"] = "no_expected_route"
         else:
-            scores["route_accuracy"] = 1.0 if actual == ext.expected_route else 0.0
+            actual = _route_actual(strategy, result)
+            if not actual:
+                skipped["route_accuracy"] = "route_unavailable"
+            else:
+                scores["route_accuracy"] = 1.0 if actual == ext.expected_route else 0.0
 
     if strategy == "adaptive":
         rounds = getattr(result, "adaptive_rounds", None)
         scores["adaptive_rounds"] = float(rounds if isinstance(rounds, (int, float)) else 0)
-        if ext.expected_subqueries:
+        if not ext.expected_subqueries:
+            skipped["subquery_recall"] = "no_expected_subqueries"
+        else:
             actual_queries = list(getattr(result, "adaptive_queries", None) or [])
             if not actual_queries:
                 skipped["subquery_recall"] = "no_adaptive_queries"
@@ -324,19 +327,25 @@ def strategy_extension_metrics(
         sql = getattr(result, "structured_sql", None)
         error = getattr(result, "structured_error", None)
         scores["sql_valid"] = 1.0 if sql and not error else 0.0
-        if ext.expected_sql:
+        if not ext.expected_sql:
+            skipped["sql_exact_match"] = "no_expected_sql"
+        else:
             scores["sql_exact_match"] = (
                 1.0 if sql and _norm_sql(sql) == _norm_sql(ext.expected_sql) else 0.0
             )
         sql_ok = bool(sql) and not error
-        if ext.has_expected_result:
+        if not ext.has_expected_result:
+            skipped["execution_accuracy"] = "no_expected_result"
+        else:
             actual_rows = getattr(result, "structured_rows", None) or []
             scores["execution_accuracy"] = (
                 _match_expected_result(ext.expected_result, actual_rows)
                 if sql_ok
                 else 0.0
             )
-        if ext.expected_tables:
+        if not ext.expected_tables:
+            skipped["table_recall"] = "no_expected_tables"
+        else:
             actual_tables = (
                 {
                     _norm(table)
@@ -352,7 +361,9 @@ def strategy_extension_metrics(
                 if expected_tables
                 else 0.0
             )
-        if ext.expected_columns:
+        if not ext.expected_columns:
+            skipped["column_recall"] = "no_expected_columns"
+        else:
             actual_columns = (
                 {
                     _norm(column)

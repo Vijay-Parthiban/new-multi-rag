@@ -24,6 +24,7 @@ from eval_core.synthesis_constants import (
     KIND_CONFIG_KEY,
     KIND_WORD,
     RAG_SAFE_EVOLUTIONS,
+    is_structured_source_key,
 )
 from eval_core.synthesis_strategy import list_presets
 from fastapi import APIRouter, Body, HTTPException, Request
@@ -113,6 +114,7 @@ class VersionItemRead(BaseModel):
     question: str
     ground_truth_answer: str | None = None
     expected_sources: list[Any] = Field(default_factory=list)
+    reference_contexts: list[str] = Field(default_factory=list)
     turns: list[Any] | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -314,6 +316,32 @@ async def _resolve_profile_pipeline(
             "That pipeline belongs to a different Knowledge Product.",
         )
     return slug, pipeline_name, strategy
+
+
+async def _ensure_structured_sources(settings: Settings, product_id: str) -> None:
+    """Structured RAG synthesis needs at least one file the structured loader indexes."""
+    try:
+        files = await get_ingestion_client(settings).list_knowledge_product_files_async(product_id)
+    except httpx.RequestError as exc:
+        raise _error(
+            503,
+            "INGESTION_SERVICE_UNAVAILABLE",
+            f"Cannot reach the ingestion service: {exc}",
+        ) from exc
+    except IngestionContractError as exc:
+        raise _error(502, "INGESTION_SERVICE_ERROR", str(exc)[:500]) from exc
+    except IngestionHTTPError as exc:
+        raise _error(
+            exc.status_code if 400 <= exc.status_code < 600 else 502,
+            "INGESTION_SERVICE_ERROR",
+            exc.text[:500],
+        ) from exc
+    if not any(is_structured_source_key(str((entry or {}).get("file_key") or "")) for entry in files):
+        raise _error(
+            422,
+            "NO_STRUCTURED_FILES",
+            "Structured RAG synthetic datasets need at least one CSV, Excel, Parquet, JSON, XML or SQL file in the Knowledge Product.",
+        )
 
 
 def _vector_collection(product: dict) -> tuple[str, str]:
@@ -601,6 +629,8 @@ async def create_profile(request: Request, body: ProfileCreate) -> ProfileRead:
     )
     product = await _knowledge_product(settings, body.knowledge_product_id)
     collection, product_name = _vector_collection(product)
+    if pipeline_strategy == "structured":
+        await _ensure_structured_sources(settings, body.knowledge_product_id)
 
     with _session_factory(settings)() as db:
         repo = SyntheticDatasetRepository(db)
@@ -697,6 +727,8 @@ async def update_profile(
                         "CORE_PROFILE_EXISTS",
                         "This Knowledge Product already has a Core synthetic profile.",
                     )
+            if target_type == "strategy" and pipeline_strategy == "structured":
+                await _ensure_structured_sources(settings, profile.knowledge_product_id)
             profile.profile_type = target_type
             profile.pipeline_slug = slug
             profile.pipeline_name = pipeline_name
@@ -1048,6 +1080,7 @@ async def list_version_items(
                     question=row.question,
                     ground_truth_answer=row.ground_truth_answer,
                     expected_sources=row.expected_sources or [],
+                    reference_contexts=row.reference_contexts or [],
                     turns=row.turns,
                     metadata=row.metadata_ or {},
                 )

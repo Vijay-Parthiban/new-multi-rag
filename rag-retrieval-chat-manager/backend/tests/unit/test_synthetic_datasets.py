@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from rag_api.main import create_app
@@ -285,3 +287,23 @@ def test_regenerating_keeps_the_old_dataset_and_its_runs():
     assert kwargs["kind"] == "single_turn"
     assert kwargs["name"].startswith("Resume profile v7 · single · regen ")
     assert kwargs["storage_bucket"] == "bucket"
+
+
+def test_structured_sources_require_a_structured_file():
+    from rag_api.routes import synthetic_datasets as mod
+
+    client = MagicMock()
+    client.list_knowledge_product_files_async = AsyncMock(
+        return_value=[{"file_key": "policies/customer.pdf"}]
+    )
+    with patch.object(mod, "get_ingestion_client", return_value=client):
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(mod._ensure_structured_sources(SimpleNamespace(), "kp"))
+
+    assert exc.value.detail["code"] == "NO_STRUCTURED_FILES"
+
+    client.list_knowledge_product_files_async = AsyncMock(
+        return_value=[{"file_key": "data/sales_orders.csv"}]
+    )
+    with patch.object(mod, "get_ingestion_client", return_value=client):
+        asyncio.run(mod._ensure_structured_sources(SimpleNamespace(), "kp"))
