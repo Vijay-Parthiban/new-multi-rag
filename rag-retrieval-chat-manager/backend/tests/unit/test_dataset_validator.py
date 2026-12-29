@@ -32,6 +32,8 @@ def _turn(n: int, question: str | None = None, mode: str = "prod"):
         span_id=f"s{n}",
         trace_mode=mode,
         message_id=None,
+        pipeline_slug="resume-q-a",
+        started_at=NOW,
     )
 
 
@@ -345,3 +347,71 @@ def test_profile_without_an_active_version_is_409(client):
     response, _ = _post(client, profile=_profile(), version=_version(active=False))
     assert response.status_code == 409
     assert response.json()["detail"]["code"] == "NO_ACTIVE_VERSION"
+
+
+def _get_detail(client, *, profile, version=None, targets=(), seen=None, kind="single_turn"):
+    version = version or _version()
+    repo = MagicMock()
+    repo.get_profile.return_value = profile
+    repo.list_versions.return_value = [version]
+    repo.datasets_for_version.return_value = list(targets)
+    turns_repo = MagicMock()
+    turns_repo.get_conversation.return_value = [_turn(1)]
+    turns_repo.sources_by_message.return_value = {}
+    eval_repo = MagicMock()
+    eval_repo.source_session_ids.side_effect = lambda dataset_id: (seen or {}).get(
+        dataset_id, set()
+    )
+    with ExitStack() as stack:
+        for target_path, value in {
+            "rag_api.routes.dataset_validator._session_factory": MagicMock(return_value=_Db),
+            "rag_db.repositories.synthetic_dataset_repository.SyntheticDatasetRepository": MagicMock(return_value=repo),
+            "rag_db.repositories.conversation_turn_repository.ConversationTurnRepository": MagicMock(return_value=turns_repo),
+            "rag_db.repositories.evaluation_repository.EvaluationRepository": MagicMock(return_value=eval_repo),
+        }.items():
+            stack.enter_context(patch(target_path, value))
+        response = client.get(
+            f"/api/dataset-validator/profiles/{profile.id}/conversations/sess",
+            params={"kind": kind},
+        )
+    return response, eval_repo
+
+
+def test_conversation_added_checks_only_the_requested_kind(client):
+    single = _dataset(kind="single_turn")
+    multi = _dataset(kind="multi_turn")
+    profile = _profile()
+
+    response, _ = _get_detail(
+        client,
+        profile=profile,
+        targets=[single, multi],
+        seen={single.id: {"sess"}},
+        kind="multi_turn",
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["added"] is False
+
+    response, _ = _get_detail(
+        client,
+        profile=profile,
+        targets=[single, multi],
+        seen={single.id: {"sess"}},
+        kind="single_turn",
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["added"] is True
+
+
+def test_conversation_detail_without_a_dataset_of_that_kind_is_not_added(client):
+    single = _dataset(kind="single_turn")
+    response, eval_repo = _get_detail(
+        client,
+        profile=_profile(),
+        targets=[single],
+        seen={single.id: {"sess"}},
+        kind="multi_turn",
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["added"] is False
+    eval_repo.source_session_ids.assert_not_called()

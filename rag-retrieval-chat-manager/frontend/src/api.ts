@@ -1863,9 +1863,11 @@ export async function listValidatorConversations(
 export async function getValidatorConversation(
   profileId: string,
   sessionId: string,
+  kind: DatasetKind,
 ): Promise<ValidatorConversationDetail> {
+  const params = new URLSearchParams({ kind });
   return ragFetch<ValidatorConversationDetail>(
-    `/api/dataset-validator/profiles/${profileId}/conversations/${encodeURIComponent(sessionId)}`,
+    `/api/dataset-validator/profiles/${profileId}/conversations/${encodeURIComponent(sessionId)}?${params}`,
   );
 }
 

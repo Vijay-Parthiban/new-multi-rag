@@ -23,7 +23,10 @@ Manual shows Manual Core + Manual strategy profiles. Profiles from another Knowl
 appear.
 
 The operator selects one Core profile and one linked strategy profile; both must have the chosen
-dataset kind (single-turn or multi-turn). A single **Run evaluation** click creates one run
+dataset kind (single-turn or multi-turn). If a pipeline, profile or source change leaves the chosen
+kind unavailable on either side while the other kind is available, the page automatically switches
+to the available kind (single-turn preferred); if neither kind is available both radios stay
+disabled. A single **Run evaluation** click creates one run
 configured with `paired_dataset_id` (the Core dataset) on the strategy dataset. **Rows to test**
 is the requested per-profile count: the page clamps it to the smaller available dataset,
 `effectiveRows = min(Rows to test, strategy rows available, Core rows available)`, displays
@@ -303,6 +306,13 @@ removed from the numeric block, not merely labelled, so a refusal row cannot lea
 into its means. For a multi-turn row the judge reads the rewritten `effective_query` when the
 pipeline produced one, instead of a context-free follow-up sentence.
 
+`factual_correctness` uses RAGAS `FactualCorrectness` claim-level NLI in both directions
+(answer claims against the reference and reference claims against the answer). A terse
+`ground_truth_answer` can score `0` when the generated answer adds true contextual detail (chart
+title, report name, entity attribution) absent from the reference; a generated answer that omits
+details present in an expanded reference lowers recall instead. Write complete factual ground-truth
+answers; model output wording can still vary between runs and change this strict claim score.
+
 Custom metrics, computed in-process with no judge and no `ragas_enabled`:
 
 | Key | Definition |
@@ -387,9 +397,13 @@ carries `judge_timeout`/`judge_error`, so the run shows the measurement gap. The
 returns counts (`rows_with_ground_truth`, `rows_with_expected_sources`,
 `rows_with_reference_contexts`, `rows_with_turns`), a predicted status (`full` / `partial` / `none`)
 for each scoreable family (`retrieval`, `rerank`, `context_llm`, `context_nonllm`,
-`generation_reference`, `custom`), and warnings. The page fetches it when the dataset changes and
-shows it under the kind radios, so a dataset that cannot score retrieval says so before a run
-starts. Nothing is blocked: the preview only states what the rows carry. It lives in
+`generation_reference`, `custom`), and warnings. The page fetches it when the dataset, profile or
+kind changes and renders `Core profile coverage` and `Strategy profile coverage` lines under the
+kind radios with `<n>/<total> sources · <n>/<total> reference contexts · <n>/<total> answers` plus
+an `alert alert-warn` per warning (for example a multi-turn row warning or
+`2 of 2 rows have no reference contexts: non-LLM context metrics will be skipped for those rows.`).
+A dataset that cannot score retrieval or context metrics therefore says so before a run starts.
+Nothing is blocked: the preview only states what the rows carry. It lives in
 `eval_core/coverage.py::preview_coverage`, a pure function over row dicts.
 
 The aggregate groups each stage's mean, and when the key ends in `_ms` also `p50_<key>` and
@@ -534,6 +548,9 @@ version, commit and rendered `system_prompt` into the stored config.
   omitted unless enabled (it was slow and could exhaust a reasoning judge's budget). The judge-free
   `nonllm_context_recall` / `nonllm_context_precision` pair scores the row's `reference_contexts`
   and runs with the judge off.
+- `factual_correctness` is strict claim-level NLI over the answer and `ground_truth_answer`, not a
+  semantic tolerance check; keep ground truth as a complete factual answer and do not treat a `0`
+  as a failed judge when the verdicts parsed and `judge_failures` is `0`.
 - Offline runs use the pipeline's retrieval strategy, stores, models (including
   `image_embedding_model` for `image_vision` and `model_settings` sampling), session memory and
   active prompt template. They still **do not apply the pipeline's guardrails config**: guardrail

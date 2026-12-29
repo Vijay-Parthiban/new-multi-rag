@@ -69,7 +69,9 @@ A metric with no input is absent with a reason (`no_expected_sources`, `no_refer
 `no_expected_columns`), and the aggregate carries coverage per stage. A metric with partial rows
 shows `Partial · reason`; legacy strategy checks show `not_recorded`. A judge timeout or error is
 recorded as `judge_timeout` / `judge_error`, counted in `judge_failures` and `judge_error_rate`,
-and never disappears from the denominator. Means over more than one row carry `stderr_*` and a
+and never disappears from the denominator. `factual_correctness` is strict bidirectional claim NLI
+over `ground_truth_answer`; complete factual references are required and parsed zeros are
+reference-alignment results, not judge failures. Means over more than one row carry `stderr_*` and a
 95 % interval (`ci95_low_*` / `ci95_high_*`), and the dataset coverage preview states what a
 dataset can score before a run starts. Guard evaluation
 extends the rule: a rail the config does not select is skipped, and a rail hidden behind an

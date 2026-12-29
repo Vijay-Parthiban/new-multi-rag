@@ -130,6 +130,14 @@ drift. `design/13-testing-and-acceptance.md` holds the full matrix.
 13. Retrieval reads ingestion metadata through `IngestionClient` (typed shared contracts, pooled
     clients, 5 s TTL cache); retrieval hits are cached only when non-image and only under the
     current `knowledge:sync:version:<kp>` + `STORE_CONTRACT_VERSION` key.
+14. Dataset Validator always renders both single-turn and multi-turn kinds; an active version with
+    no datasets can add a trace to create the chosen kind. Conversation detail requires `kind`
+    and scopes `added` to that kind's active-version dataset; preview/edit/delete accept the
+    synthetic/manual profile/version scope and version-scoped deletion refreshes the version counts.
+15. Offline Evaluation auto-switches to an available dataset kind when the selected kind disappears
+    on a pipeline/profile/source change. `factual_correctness` is strict bidirectional claim NLI
+    over `ground_truth_answer`; keep complete factual references and inspect claims before treating
+    a zero as a judge failure.
 
 ## 6. Definition of done
 

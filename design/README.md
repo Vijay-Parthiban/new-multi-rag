@@ -88,10 +88,15 @@ These come from the running system and break the platform if ignored.
     so retrieval result-cache entries become unreachable after file changes. Generation,
     guardrails and session memory are never cached as retrieval hits.
 13. **Profile scope is explicit.** A Core dataset profile covers every pipeline on its Knowledge
-    Product; a strategy profile covers only its linked pipeline. Dataset Validator traces and row
-    edits follow that scope (preview/edit uses the synthetic/manual profile/version when no Fabric
-    profile exists), and Offline Evaluation samples Core and the linked strategy profile together
-    for the chosen source tab, clamping `Rows to test` to the smaller dataset.
+    Product; a strategy profile covers only its linked pipeline. Dataset Validator traces, row
+    edits and dataset deletion follow that scope (preview/edit/delete use the synthetic/manual
+    profile/version when no Fabric profile exists), both kinds remain selectable and can be created
+    from a trace, conversation detail `added` is kind-scoped, and Offline Evaluation samples Core
+    and the linked strategy profile together for the chosen source tab, clamping `Rows to test` to
+    the smaller dataset and auto-selecting an available kind when the chosen kind disappears.
+14. **Ground truth must match the answer's claim scope.** `factual_correctness` is strict
+    bidirectional claim NLI over `ground_truth_answer`; use complete factual references, not terse
+    fact fragments, and read a parsed zero as reference alignment rather than judge failure.
 
 ## Relationship to other documentation
 

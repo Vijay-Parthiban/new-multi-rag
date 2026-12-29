@@ -216,11 +216,15 @@ Datasets are authored in three places and all end in `golden_datasets` / `golden
 manual uploads (Uploaded Datasets), DeepEval Synthesis (Synthetic Datasets), and approved pipeline
 traces (Dataset Validator). The canonical row is
 `question, ground_truth_answer, expected_sources, reference_contexts, turns, metadata`; `kind` is
-always derived from the rows.  Dataset Validator profile scoping follows the dataset profile's
- `profile_type`: Core covers every pipeline on its Knowledge Product, strategy covers only the linked
- pipeline; Synthetic/Manual tabs filter both Core and strategy profiles. The Validator's preview and
- row-edit route accepts the synthetic/manual profile id through the dataset's `version_id` (or a
- legacy Fabric profile id when `golden_datasets.profile_id` matches).
+always derived from the rows. Dataset Validator profile scoping follows the dataset profile's
+`profile_type`: Core covers every pipeline on its Knowledge Product, strategy covers only the linked
+pipeline; Synthetic/Manual tabs filter both Core and strategy profiles. Both single-turn and
+multi-turn kinds always appear; an active version with no datasets is editable and the first trace
+append for a kind creates that kind's dataset. Conversation detail requires `kind` and scopes
+`added` to that kind. The Validator's preview, row-edit and dataset-delete routes accept the
+synthetic/manual profile id through the dataset's `version_id` (or a legacy Fabric profile id when
+`golden_datasets.profile_id` matches); deleting a version-scoped dataset refreshes the version row
+count.
 
 Deleting a Knowledge Product archives its pipeline-linked profiles, prompt/guard libraries and
 datasets (`archived_at`) instead of discarding them. `/archived/:section` lists those records;
@@ -318,6 +322,7 @@ tokens until output validation passes.
 | `DELETE` | `/api/uploaded-datasets/versions/{id}`, `/versions/{id}/datasets/{kind}` |
 | `POST` | `/api/internal/knowledge-products/{knowledge_product_id}/archive` |
 | `PUT`/`GET` | `/api/dataset-validator/profiles/{id}/pipeline`, `/conversations` |
+| `GET` | `/api/dataset-validator/profiles/{id}/conversations/{session_id}?kind={kind}` |
 | `POST` | `/api/dataset-validator/profiles/{id}/rows` |
 | `GET` | `/api/assistants/{slug}` |
 | `POST` | `/api/assistants/{slug}/chat`, `/chat/stream` |

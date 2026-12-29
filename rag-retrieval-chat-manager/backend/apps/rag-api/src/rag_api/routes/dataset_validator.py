@@ -415,7 +415,7 @@ async def list_conversations(
 
 @router.get("/profiles/{profile_id}/conversations/{session_id}", response_model=ConversationDetail)
 async def get_conversation(
-    request: Request, profile_id: uuid.UUID, session_id: str
+    request: Request, profile_id: uuid.UUID, session_id: str, kind: Kind
 ) -> ConversationDetail:
     from rag_db.repositories.conversation_turn_repository import ConversationTurnRepository
     from rag_db.repositories.evaluation_repository import EvaluationRepository
@@ -432,10 +432,8 @@ async def get_conversation(
             raise HTTPException(status_code=404, detail="Conversation not found.")
         sources = turns_repo.sources_by_message([t.message_id for t in turns if t.message_id])
         eval_repo = EvaluationRepository(db)
-        added = any(
-            session_id in eval_repo.source_session_ids(dataset.id)
-            for dataset in repo.datasets_for_version(_active_version(repo, profile).id)
-        )
+        target = _target(repo, _active_version(repo, profile), kind)
+        added = session_id in eval_repo.source_session_ids(target.id) if target else False
         return ConversationDetail(
             session_id=session_id,
             pipeline_slug=turns[0].pipeline_slug or "",

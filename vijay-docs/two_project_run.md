@@ -308,6 +308,17 @@ existing corpus is 2048. LiteLLM's `/v1/model/info` is the authority for every r
   strategy profiles; Core Dataset Validator traces span every pipeline on the Knowledge Product,
   strategy traces only the linked pipeline; dataset preview/edit loads through the synthetic/manual
   profile/version.
+- Dataset Validator missing-kind and scoped-delete flow verified in browser on 2026-12-29: a
+  zero-dataset active version opened `Edit dataset`; both kind tabs showed `0`; adding a
+  multi-turn trace created the kind's dataset and preview; detail returned `added=false` for
+  single-turn and `true` for multi-turn; version-scoped `DELETE` returned `204` and reset the
+  version `row_count_multi` from `1` to `0`.
+- Offline Evaluation coverage/kind fallback and Valero verification on 2026-12-29: Valero Manual
+  showed `2/2 sources · 0/2 reference contexts · 2/2 answers` with the non-LLM warning; switching
+  from multi-turn BoB to single-only Valero auto-selected Single-turn and loaded coverage. Valero
+  paired runs with complete factual ground truths completed `4/4`, `0` failed and `0` judge
+  failures; latest run `4a9e4e93-18e9-48ce-b77e-4db0f06eec29` had factual correctness `1.0`.
+  Targeted backend tests passed `102 passed`; `npx tsc -b` was clean.
 - Strategy checks and explicit skip UI verified on 2026-12-29: all non-vision pipeline runs
   completed Standard paired with `8/8` (Structured Sales) or `10/10` (BoB) rows and 0 judge
   failures; browser screenshots showed structured SQL/skip cards, adaptive rounds/route/subquery
@@ -1429,6 +1440,7 @@ Prometheus/Mimir (+ Tempo for `rag-traces`) datasources; the collector itself us
 | Offline run shows judge failures or missing judge metrics | Judge timed out, proxy quota exhausted, or `RAGAS_JUDGE_MODEL` is not served | Check `judge_timeout`/`judge_error` in run items, `judge_failures`/`judge_error_rate` in the aggregate and `judge_model_replaced` in config; use a served model and check LiteLLM quota; the judge-free `nonllm_*` pair still scores rows with `reference_contexts` |
 | All rerank calls fail with a proxy 4xx | A pipeline or `.env` pins retired `nvidia-rerank`; chat does not auto-replace it | Use `nvidia-nemotron-3.5-rerank-8b` or disable rerank; offline run creation resolves aliases via `/v1/model/info` and stores `rerank_model_replaced` |
 | Coverage card warns "no reference contexts" / non-LLM metrics skipped | Rows lack `reference_contexts` (legacy `metadata.reference_context` mirror only) | Re-import or regenerate rows; `GET /evaluate/datasets/{id}/coverage` shows counts; migration 017 backfills/splits the legacy mirror on upgrade |
+| `factual_correctness` is `0` or partial while `judge_failures` is `0` | RAGAS `FactualCorrectness` checks answer claims against `ground_truth_answer` in both directions; terse references lack extra contextual claims or expanded references include details the answer omitted | Make `ground_truth_answer` a complete factual answer supported by the source, not a short fact fragment; rerun and read per-item claims rather than treating it as a judge error |
 | Strategy checks show `no expected SQL/route/... on row` or legacy `not recorded in this run` | Rows lack optional strategy metadata (`expected_route`, `expected_subqueries`, `expected_sql`, `expected_result`, `expected_tables`, `expected_columns`), or the run predates explicit skip recording | Add the golden labels in the Dataset Validator row editor's **Strategy check metadata (optional)** section (or upload metadata), then rerun; legacy runs show `not_recorded` because stored metrics cannot be backfilled |
 | Structured RAG retrieval/rerank shows zero despite a SQL result | Expected sources carry page 1 but SQL result chunks have no document page | Fixed in `source_match.py`: `chunk_type="structured"` matches a paged source by name; rerun to recompute |
 | Grafana has no dashboards, or `apply.py` answers 401 | Wrong token (a `glc_…` Cloud API key instead of a service-account token), or no Prometheus/Mimir datasource | Export `GRAFANA_URL` and a Grafana service-account token (`dashboards:write`, `folders:write`, `alert.rules:write`, `datasources:read`); run `--dry-run` then `--only dashboards` / `--only alerts` |

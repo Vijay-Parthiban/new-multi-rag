@@ -131,11 +131,17 @@ LiteLLM and its upstream providers, the guardrails service, the observability ba
   recording each row's `benchmark_scope` (`core` / `strategy`); filter Core and strategy profiles by
   the selected Synthetic/Manual source and pipeline Knowledge Product, show every strategy profile
   linked to the pipeline, and clamp the requested row count to the smaller dataset before sampling.
+  If a pipeline/profile/source change leaves the chosen kind unavailable while the other kind is
+  available, the page automatically selects the available kind (single-turn preferred).
 - EVL-7 Scope Dataset Validator traces by profile type: a Core profile covers every pipeline of
-  its Knowledge Product and a strategy profile covers only its linked pipeline; preview and row
-  edits use the profile/version scope (optional Fabric profile link). Row editing exposes optional
-  strategy check metadata (`expected_route`, `expected_subqueries`, `expected_sql`,
-  `expected_result`, `expected_tables`, `expected_columns`).
+  its Knowledge Product and a strategy profile covers only its linked pipeline; both single-turn
+  and multi-turn kinds always render, an active version with no datasets is editable, and the first
+  valid trace append creates the missing kind's dataset. Conversation detail requires `kind` and
+  scopes `added` to that kind's dataset. Preview, row edits and dataset deletion use the
+  profile/version scope (optional Fabric profile link); deleting a version-scoped dataset refreshes
+  that version's row count. Row editing exposes optional strategy check metadata
+  (`expected_route`, `expected_subqueries`, `expected_sql`, `expected_result`, `expected_tables`,
+  `expected_columns`).
 - EVL-8 Match the live pipeline path in offline runs: `image_vision` uses the product's
   `image_embedding_model`, pipeline `model_settings` are pinned, structured result chunks match
   paged sources by name, and synthetic structured profiles require a structured source file.

@@ -42,8 +42,9 @@ Profile picker:
 
 Profile drawer: versions count, optional Fabric profile name, the active version and its dataset row
 counts per kind. A strategy profile also shows its linked pipeline as read-only text; a Core profile
-has no RAG pipeline section at all. All profile types use the same `Edit dataset` button (disabled
-until an active version holds a dataset) and `Cancel`.
+has no RAG pipeline section at all. All profile types use the same `Edit dataset` button, enabled
+whenever the profile has an active version (even when that version holds no dataset yet), and
+`Cancel`. A version with no datasets shows `No dataset in this version.` in the drawer.
 
 Editor (after `Edit dataset`; both profile types show `Pipeline traces`):
 
@@ -70,6 +71,13 @@ For a Core profile the trace list spans all Knowledge Product pipelines and show
 name beside each trace (the row is labelled with its `pipeline_slug`). For a strategy profile the
 list is narrowed to the linked pipeline. A strategy profile with no pipeline link shows its empty
 "not linked" state.
+
+The kind bar always shows both `single-turn` and `multi-turn`, with row count `0` for a kind the
+active version does not hold yet. Selecting a missing kind shows the empty dataset side with
+`This version has no <kind> dataset yet. Add a row from a trace to create it.` Adding a trace to a
+missing kind creates that kind's dataset in the active version, refreshes the version counts and
+loads its preview. An active version with no datasets at all can therefore be populated directly
+from traces.
 
 The trace drawer (`role="dialog"`, backdrop click closes) shows the full transcript with markdown
 answers and their sources, then the draft row fields:
@@ -113,7 +121,7 @@ records explicit `no_expected_*` skips instead of zero, and the field can be fil
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/api/dataset-validator/profiles/{id}/conversations?kind=&mode=&q=&limit=&offset=` | Collected conversations; all KP pipelines for Core, linked pipeline for strategy; each item carries `pipeline_slug` |
-| `GET` | `/api/dataset-validator/profiles/{id}/conversations/{session_id}` | One transcript with sources; Core resolves the session across its KP pipelines and returns the session's actual `pipeline_slug` |
+| `GET` | `/api/dataset-validator/profiles/{id}/conversations/{session_id}?kind=single_turn\|multi_turn` | One transcript with sources; `kind` is required; Core resolves the session across its KP pipelines and returns the session's actual `pipeline_slug`; `added` checks only the active-version dataset of that kind |
 | `POST` | `/api/dataset-validator/profiles/{id}/rows` | Append one or more rows to the active version; Core accepts traces from any KP pipeline |
 | `PUT` | `/api/dataset-validator/profiles/{id}/pipeline` | Legacy backend link route; the page shows the profile's link read-only |
 | `GET` | `/api/synthetic-datasets/profiles`, `/api/synthetic-datasets/profiles/{id}` | Synthetic profile list and detail |
@@ -160,10 +168,12 @@ already appears in the target dataset (`EvaluationRepository.source_session_ids`
 use `pipeline_slug IN (...)`; strategy queries use `pipeline_slug = <linked>`. Each returned item
 includes the `pipeline_slug` that produced the session.
 
-**Transcript.** `get_conversation` searches the profile's pipeline slug set and returns every turn
-with its `trace_id`, `span_id`, question, answer, `trace_mode`, start time, sources read for the
-assistant message (`sources_by_message`), and the actual `pipeline_slug`. An unknown session
-answers 404.
+**Transcript.** `get_conversation` requires the `kind` query parameter (`single_turn` or
+`multi_turn`; omitting it answers 422). It searches the profile's pipeline slug set and returns
+every turn with its `trace_id`, `span_id`, question, answer, `trace_mode`, start time, sources read
+for the assistant message (`sources_by_message`), and the actual `pipeline_slug`. `added` is true
+only when the session id appears in the active version's dataset for that `kind`; a missing target
+dataset answers `added: false` without reading another kind. An unknown session answers 404.
 
 **Row building.** `build_item(kind, turns, row, added_at)`:
 
@@ -194,10 +204,12 @@ gold passage a live turn has.
 **Append.** `POST /rows` accepts 1–50 rows. For Core, a session is looked up across every allowed
 KP pipeline; for strategy only the linked pipeline is searched. Duplicate sessions
 (`already_added`) and missing conversations are skipped; when nothing can be added and no dataset
-exists the route answers `422 NOTHING_TO_ADD`. The first successful add creates the dataset row for
-that kind (`<profile> v<n> · <kind>`, `profile_id` from the Fabric profile when present, otherwise
-null), links it to the version, inserts the items, stores a dataset snapshot in MinIO and updates
-the version's row count. The route is `async` because of that storage call.
+exists the route answers `422 NOTHING_TO_ADD`. The first successful add for a kind creates that
+kind's dataset row (`<profile> v<n> · <kind>`, `profile_id` from the Fabric profile when present,
+otherwise null), links it to the version, inserts the items, stores a dataset snapshot in MinIO
+and updates the version's `row_count_single` / `row_count_multi`. This applies whether the active
+version already has the other kind or has no datasets at all. The route is `async` because of that
+storage call.
 
 **Preview/edit scope.** `GET/PATCH /api/dataset-profiles/{profile_id}/datasets/{dataset_id}` first
 accepts a legacy Fabric profile id when `golden_datasets.profile_id` matches. Otherwise it reads
@@ -228,7 +240,13 @@ key when the scope came from a version.
   Product per source; multiple strategy profiles can point at one pipeline.
 - The page no longer edits profile pipeline links; create or change them on Synthetic Datasets or
   Uploaded Datasets.
-- A version with no dataset cannot be edited; `Edit dataset` is disabled with a tooltip.
+- An active version with no datasets can be edited from the drawer; both kind tabs show `0`, and
+  the first valid trace add creates the selected kind's dataset. With no active version,
+  `Edit dataset` is disabled and names the missing active version.
+- Deleting a trace-created or uploaded dataset through
+  `DELETE /api/dataset-profiles/{profile_id}/datasets/{dataset_id}` accepts the synthetic/manual
+  profile/version scope as well as a legacy Fabric profile id; deleting a version-scoped dataset
+  also refreshes the version's `row_count_single` / `row_count_multi` for that kind.
 - The page reads conversations from stored traces, not from a live call: a turn that was never
   persisted cannot be validated.
 - Only user turns are replayed by the evaluator; assistant turns in the file are stored as

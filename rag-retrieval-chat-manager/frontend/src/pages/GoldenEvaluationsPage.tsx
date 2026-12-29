@@ -958,6 +958,15 @@ export default function GoldenEvaluationsPage() {
   const selectedCoreDatasetId = chosenCoreDataset?.dataset_id ?? null;
   const selectedCoreDatasetCount = chosenCoreDataset?.row_count ?? 0;
 
+  const kindAvailable = (option: DatasetKind) =>
+    datasetsByKind[option].length > 0 && coreDatasetsByKind[option].length > 0;
+
+  useEffect(() => {
+    if (kindAvailable(kind)) return;
+    if (kindAvailable("single_turn")) setKind("single_turn");
+    else if (kindAvailable("multi_turn")) setKind("multi_turn");
+  }, [kind, datasetsByKind, coreDatasetsByKind]);
+
   useEffect(() => {
     let cancelled = false;
     const load = async (

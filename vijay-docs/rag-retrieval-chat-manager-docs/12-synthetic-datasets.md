@@ -214,8 +214,10 @@ marks only that kind failed; the other keeps its rows.
   has a per-Knowledge-Product uniqueness constraint.
 - The Dataset Validator reads a profile's active version through the profile/version scope (the
   optional Fabric link is not required) and uses all Knowledge Product pipelines for a Core profile;
-  Offline Evaluation shows the selected pipeline's Knowledge Product Core profile for the active
-  source plus all same-source strategy profiles linked to that pipeline.
+  an active version with no datasets can still be opened in the Validator and populated from a
+  trace, creating the chosen kind's dataset. Offline Evaluation shows the selected pipeline's
+  Knowledge Product Core profile for the active source plus all same-source strategy profiles
+  linked to that pipeline.
  - The Synthesizer reads chunks, not documents, so a Knowledge Product with no ingested text chunks
    fails with `No text chunks in this Knowledge Product's Qdrant collection.`
 - Structured profiles need a structured source file in the Knowledge Product: a PDF-only product

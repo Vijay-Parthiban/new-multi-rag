@@ -116,9 +116,13 @@ The page clamps `Rows to test` to the smaller Core/strategy dataset and sends th
 so each paired run scores the same count from Core and strategy. Each sampled row is replayed
 through `RAGPipeline.chat` (or the service defaults) and stored with per-row and aggregate scores
 under `benchmark_scope: core` or `strategy`; detail views show the same scopes and full metrics.
-The Dataset Validator reads the profile's active version and lists Core-profile traces from every
-pipeline on the Knowledge Product, strategy-profile traces only from its linked pipeline; preview
-and row edits are scoped by the synthetic/manual profile/version (Fabric link optional).
+The Dataset Validator reads the profile's active version, including one that holds no datasets yet,
+and lists Core-profile traces from every pipeline on the Knowledge Product, strategy-profile traces
+only from its linked pipeline. Both single-turn and multi-turn kinds always appear; adding a trace
+to a missing kind creates that kind's dataset. Conversation detail requires `kind` and scopes its
+`added` flag to that kind's active-version dataset. Preview, row edits and dataset deletion are
+scoped by the synthetic/manual profile/version (legacy Fabric link still accepted); deleting a
+version-scoped dataset refreshes the version's row count.
 
 - Dataset sources: uploaded (CSV/JSON/JSONL), generated (synthetic or dataset-validator), and the
   bundled golden files.
@@ -144,9 +148,16 @@ and row edits are scoped by the synthetic/manual profile/version (Fabric link op
   checks appear in the selected-run Strategy checks panel, Full metrics details, profile table and
   Leaderboard comparison, with `not_recorded` for legacy runs.
 - A coverage preview (`GET /evaluate/datasets/{id}/coverage`) states per-family full/partial/none
-  status and warnings before a run starts; the Offline Evaluation page renders it under the
-  dataset-kind radios. Before creating a run, the API resolves judge/rerank roles via LiteLLM
-  `GET /v1/model/info` and stores the aliases actually used (and any replacement).
+  status and warnings before a run starts; the Offline Evaluation page renders Core and Strategy
+  coverage lines and warning alerts under the dataset-kind radios. If a profile/pipeline/source
+  change leaves the selected kind unavailable while the other kind has datasets, the page switches
+  to the available kind automatically. Before creating a run, the API resolves judge/rerank roles
+  via LiteLLM `GET /v1/model/info` and stores the aliases actually used (and any replacement).
+- `factual_correctness` is RAGAS claim-level NLI in both directions against
+  `ground_truth_answer`; a terse reference can score `0` when an answer adds true contextual
+  detail, and an answer that omits reference detail lowers recall. Ground truths should be complete
+  factual answers; score changes from generated answer wording are not judge failures when
+  `judge_failures` is `0`.
 - Multi-turn rows replay every user turn; the last answer plus conversation-level metrics
   (`conversation_completeness`, `conversation_relevancy`, `knowledge_retention`) are scored.
   Offline runs use the pipeline's retrieval strategy, stores, models, session memory and active

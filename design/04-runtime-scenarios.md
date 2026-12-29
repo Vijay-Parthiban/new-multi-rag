@@ -261,9 +261,13 @@ where a dataset came from. Dataset files never enter a source bucket: `resolve_b
 required Fabric profile. Synthetic/Manual tabs filter Core and strategy profiles by source; a Core
 profile resolves every pipeline on its Knowledge Product (ingestion `GET /api/pipelines`) and lists
 or appends traces across all of them, while a strategy profile uses only its linked `pipeline_slug`.
-`append_rows` builds the canonical row, enriches it from the graded turn's `chat_pipeline_traces`
+The editor always offers both single-turn and multi-turn kinds; an active version with no datasets
+opens the editor and the first valid trace append creates the selected kind's dataset. Conversation
+detail requires `kind` and computes `added` only against that kind's dataset. `append_rows` builds
+the canonical row, enriches it from the graded turn's `chat_pipeline_traces`
 (`reference_contexts` + page-aware sources), and writes the snapshot at the profile/version key.
-Preview and row edits accept the synthetic/manual profile id or a legacy Fabric profile id.
+Preview, row edits and dataset deletion accept the synthetic/manual profile id or a legacy Fabric
+profile id; deleting a version-scoped dataset refreshes that version's row count for the kind.
 
 ## 6. Synthetic generation run
 

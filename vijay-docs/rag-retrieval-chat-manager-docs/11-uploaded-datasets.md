@@ -113,8 +113,10 @@ Validator reads the same rows through the dual-scope preview route
 (`GET /api/dataset-profiles/{profile_id}/datasets/{dataset_id}`): the path may carry the
 synthetic/manual profile id, in which case the dataset's `version_id` must belong to that profile,
 or a legacy Fabric profile id where `dataset.profile_id` matches. Row edits use the same scope and
-rewrite the canonical snapshot under the profile/version key. The Offline Evaluation page picks the
-newest dataset of the chosen kind in the active version.
+rewrite the canonical snapshot under the profile/version key. `DELETE` on the same path accepts the
+same dual scope, removes the object and refreshes the owning version's `row_count_single` /
+`row_count_multi` for that kind. The Offline Evaluation page picks the newest dataset of the chosen
+kind in the active version.
 
 ## 5. Data and configuration touched
 

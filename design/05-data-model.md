@@ -187,7 +187,10 @@ and runs; guard runs cascade to their items. `EvaluationRepository.delete_datase
 deletes the dataset's runs, run items and items first, then the dataset row. Uploading a new dataset
 over an existing kind inside a version calls that delete path; synthetic `Regenerate` instead
 releases the old dataset (`version_id = NULL`) and creates a new slot, leaving its rows and runs
-intact.
+intact. Deleting a dataset through
+`DELETE /api/dataset-profiles/{profile_id}/datasets/{dataset_id}` resolves either a legacy Fabric
+profile id or a synthetic/manual profile owning the dataset's version, deletes the stored object,
+and refreshes the owning version's `row_count_single` / `row_count_multi` for that kind.
 
 ## 6. Migration discipline
 

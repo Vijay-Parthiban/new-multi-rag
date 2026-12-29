@@ -519,6 +519,51 @@ def test_a_blank_question_is_refused(client):
     snapshot.assert_not_awaited()
 
 
+def test_delete_dataset_reaches_a_trace_created_dataset_by_profile_id(client):
+    from types import SimpleNamespace
+
+    profile_id = uuid4()
+    fabric_id = uuid4()
+    version_id = uuid4()
+    dataset = SimpleNamespace(
+        id=uuid4(),
+        profile_id=fabric_id,
+        version_id=version_id,
+        kind="multi_turn",
+        storage_bucket="dataset-fabric",
+        storage_key="datasets/x/single_turn/single_turn_feedback.jsonl",
+    )
+    eval_repo = MagicMock()
+    eval_repo.get_dataset.return_value = dataset
+    synth_repo = MagicMock()
+    synth_repo.get_profile.return_value = SimpleNamespace(id=profile_id)
+    synth_repo.list_versions.return_value = [SimpleNamespace(id=version_id)]
+    synth_repo.datasets_for_version.return_value = [dataset]
+    delete_file = AsyncMock()
+
+    with (
+        patch("rag_api.routes.dataset_profiles._session_factory", return_value=_FakeSession),
+        patch(
+            "rag_db.repositories.evaluation_repository.EvaluationRepository", return_value=eval_repo
+        ),
+        patch(
+            "rag_db.repositories.synthetic_dataset_repository.SyntheticDatasetRepository",
+            return_value=synth_repo,
+        ),
+        patch("rag_api.routes.dataset_profiles.delete_stored_file", delete_file),
+    ):
+        response = client.delete(f"/api/dataset-profiles/{profile_id}/datasets/{dataset.id}")
+
+    assert response.status_code == 204, response.text
+    eval_repo.delete_dataset.assert_called_once_with(dataset.id)
+    synth_repo.update_version.assert_called_once_with(version_id, row_count_multi=0)
+    delete_file.assert_awaited_once()
+    assert delete_file.await_args.kwargs == {
+        "bucket": "dataset-fabric",
+        "key": "datasets/x/single_turn/single_turn_feedback.jsonl",
+    }
+
+
 def test_editing_a_row_of_another_dataset_is_404(client):
     response, _, _ = _edit(client, body={"question": "x"})
     # The helper points the row at its own dataset, so force a mismatch instead.

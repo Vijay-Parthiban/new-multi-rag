@@ -478,6 +478,50 @@ route labels; image-vision and sampled runs match the live assistant path.
 (rejected: dishonest), synthesize expected SQL/route labels (rejected: invents ground truth), let
 the UI hide strategy metrics behind diagnostics (rejected: strategy behaviour is not a diagnostic).
 
+## ADR-031 — Dataset Validator seeds missing dataset kinds and scopes detail/delete
+
+**Status:** accepted (2026-12-29).
+**Context:** The Dataset Validator refused to open a version without datasets and rendered only
+kinds already present in the active version, so a profile with traces of a missing kind (for
+example Valero single-only active dataset with a multi-turn trace) could not add it; conversation
+detail computed `added` across every dataset, and dataset deletion checked only the legacy Fabric
+profile id.
+**Decision:** Both single-turn and multi-turn kind tabs always render; `Edit dataset` is enabled
+whenever an active version exists (zero datasets included), and the first valid trace append for a
+kind creates that kind's dataset. `GET /api/dataset-validator/profiles/{id}/conversations/{session_id}`
+requires `kind` and computes `added` only against the active-version dataset of that kind. Dataset
+preview, row edits and `DELETE /api/dataset-profiles/{id}/datasets/{dataset_id}` use the shared
+profile/version scope (legacy Fabric ids still accepted); version-scoped deletion refreshes the
+version's `row_count_single`/`row_count_multi` for that kind.
+**Consequences:** an active version can be populated completely from traces; missing-kind empty
+states replace disabled controls; `added` is consistent between list and detail; trace-created
+datasets delete cleanly by profile id and leave accurate version counts.
+**Alternatives:** pre-create both kinds for every version (rejected: empty placeholder datasets
+bloat storage and Offline Evaluation), leave zero-dataset versions uneditable (rejected: blocks the
+first trace add), keep global `added` (rejected: misreports a session already in another kind).
+
+## ADR-032 — Offline Evaluation auto-selects an available kind; factual correctness needs complete references
+
+**Status:** accepted (2026-12-29).
+**Context:** Switching from a multi-turn profile to a single-only profile left `kind="multi_turn"`,
+hiding coverage cards and showing `— available` even though single-turn datasets existed. Separately,
+`factual_correctness` is RAGAS claim-level NLI in both directions; terse Valero ground truths scored
+`0` when generated answers added source context, while expanded references can lower recall when
+answers omit details.
+**Decision:** When the current kind lacks a dataset on either paired profile while the other kind
+has datasets, `GoldenEvaluationsPage` switches to the available kind (single-turn preferred); if
+neither kind is available the radios remain disabled. Coverage lines (`sources · reference contexts
+· answers`) and warning alerts stay under the kind radios. Ground-truth authoring guidance is part
+of the evaluation docs: write complete factual answers supported by the source, and treat parsed
+claim verdicts with `judge_failures=0` as a reference-alignment result rather than a judge error.
+**Consequences:** coverage stays visible after profile/pipeline/source switches; Valero Core and
+Strategy ground truths now produce full factual-correctness scores in the verified run; strict
+claim NLI remains sensitive to generated-answer wording changes across runs.
+**Alternatives:** keep the last selected kind and hide coverage (rejected: hides missing-dataset
+state), force single-turn globally (rejected: blocks multi-turn runs), replace factual correctness
+with a semantic metric (rejected: changes the benchmark definition; ground-truth quality is the
+documented fix).
+
 ## Recreate checklist
 
 - [ ] Each decision above is reflected in code or configuration, not only in prose.

@@ -241,7 +241,7 @@ Custom offline metrics (`eval_core/custom_metrics.py`):
 |---|---|
 | `behavior_match` | 1.0 when an answer matches `metadata.expected_behavior`; `refuse_or_abstain` wants an abstention, every other value wants a real answer |
 | `keypoint_coverage` | fraction of `metadata.keypoints_covered` values present; absent when the row lists bare tags |
-| `factual_correctness`, `bleu`, `rouge`, `chrf` | reference-based generation checks |
+| `factual_correctness`, `bleu`, `rouge`, `chrf` | reference-based generation checks; `factual_correctness` is RAGAS bidirectional claim NLI against `ground_truth_answer` (complete factual references are required; a terse reference can score `0` when the answer adds true context) |
 | `context_relevance`, `response_groundedness`, `answer_relevancy` | RAG triad |
 | `mrr`, `map`, `precision_at_k`, `recall_at_k`, `hit_at_k`, `ndcg_at_k` | retrieval formula metrics |
 | `kendall_tau`, `mrr_before`, `mrr_after`, `mrr_delta`, `ndcg` | rerank metrics |

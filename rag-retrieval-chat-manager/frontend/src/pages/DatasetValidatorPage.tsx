@@ -62,6 +62,8 @@ const KIND_LABEL: Record<DatasetKind, string> = {
   multi_turn: "Multi-turn",
 };
 
+const KIND_ORDER: DatasetKind[] = ["single_turn", "multi_turn"];
+
 const MODES: { value: ValidatorMode; label: string }[] = [
   { value: "all", label: "All" },
   { value: "test", label: "Test" },
@@ -711,10 +713,10 @@ export default function DatasetValidatorPage() {
   function startEditing() {
     if (!drawer || !drawerDetail) return;
     const active = drawerDetail.versions.find((v) => v.is_active);
-    if (!active || active.datasets.length === 0) return;
+    if (!active) return;
     setEditing({ profile: drawerDetail.profile, source: drawer.source });
     setEditingDetail(drawerDetail);
-    setKind(active.datasets[0].kind);
+    setKind(active.datasets[0]?.kind ?? "single_turn");
     setDrawer(null);
     setDrawerDetail(null);
     setSelectedId(null);
@@ -813,7 +815,7 @@ export default function DatasetValidatorPage() {
     }
     let live = true;
     setDetailLoading(true);
-    getValidatorConversation(editing.profile.id, selectedId)
+    getValidatorConversation(editing.profile.id, selectedId, kind)
       .then((d) => {
         if (!live) return;
         setDetail(d);
@@ -831,7 +833,7 @@ export default function DatasetValidatorPage() {
     return () => {
       live = false;
     };
-  }, [editing, selectedId]);
+  }, [editing, selectedId, kind]);
 
   useEffect(() => {
     if (!detail) return;
@@ -985,33 +987,36 @@ export default function DatasetValidatorPage() {
           <p className={notice.kind === "ok" ? "form-note" : "form-error"}>{notice.text}</p>
         )}
 
-        {!active || active.datasets.length === 0 ? (
+        {!active ? (
           <div className="panel panel-empty">
             <p className="muted" style={{ margin: 0 }}>
-              This profile has no active version with a dataset. Set a version active in{" "}
+              This profile has no active version. Set a version active in{" "}
               {SOURCE_LABEL[editing.source]} first.
             </p>
           </div>
         ) : (
           <>
             <div className="dv-kinds" role="group" aria-label="Dataset type">
-              {active.datasets.map((entry) => (
-                <button
-                  key={entry.kind}
-                  type="button"
-                  className={`dv-kind${entry.kind === kind ? " dv-kind--on" : ""}`}
-                  aria-pressed={entry.kind === kind}
-                  onClick={() => {
-                    setKind(entry.kind);
-                    setRowItem(null);
-                    setAddedIds(new Set());
-                    closeTrace();
-                  }}
-                >
-                  {KIND_LABEL[entry.kind]}
-                  <span className="dv-kind-count">{entry.row_count ?? 0}</span>
-                </button>
-              ))}
+              {KIND_ORDER.map((entry) => {
+                const count = active.datasets.find((d) => d.kind === entry)?.row_count ?? 0;
+                return (
+                  <button
+                    key={entry}
+                    type="button"
+                    className={`dv-kind${entry === kind ? " dv-kind--on" : ""}`}
+                    aria-pressed={entry === kind}
+                    onClick={() => {
+                      setKind(entry);
+                      setRowItem(null);
+                      setAddedIds(new Set());
+                      closeTrace();
+                    }}
+                  >
+                    {KIND_LABEL[entry]}
+                    <span className="dv-kind-count">{count}</span>
+                  </button>
+                );
+              })}
             </div>
 
             <div
@@ -1134,7 +1139,14 @@ export default function DatasetValidatorPage() {
 
                 {previewError && <p className="form-error">{previewError}</p>}
 
-                {!preview ? (
+                {!dataset ? (
+                  <div className="dv-empty">
+                    <p className="muted" style={{ margin: 0 }}>
+                      This version has no {KIND_LABEL[kind].toLowerCase()} dataset yet. Add a row
+                      from a trace to create it.
+                    </p>
+                  </div>
+                ) : !preview ? (
                   <p className="muted" style={{ padding: "0 0.9rem 0.9rem" }}>
                     {previewError ? "" : "Loading the rows..."}
                   </p>
@@ -1664,16 +1676,8 @@ export default function DatasetValidatorPage() {
                 type="button"
                 className="btn btn-primary"
                 onClick={startEditing}
-                disabled={
-                  drawerBusy ||
-                  !activeOf(drawerDetail) ||
-                  (activeOf(drawerDetail)?.datasets.length ?? 0) === 0
-                }
-                title={
-                  (activeOf(drawerDetail)?.datasets.length ?? 0) === 0
-                    ? "Set a version with a dataset active first"
-                    : undefined
-                }
+                disabled={drawerBusy || !activeOf(drawerDetail)}
+                title={!activeOf(drawerDetail) ? "Set a version active first" : undefined}
               >
                 Edit dataset
               </button>

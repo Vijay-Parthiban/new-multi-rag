@@ -760,15 +760,32 @@ async def update_dataset_item(
 @router.delete("/{profile_id}/datasets/{dataset_id}", status_code=204)
 async def delete_dataset(request: Request, profile_id: uuid.UUID, dataset_id: uuid.UUID) -> None:
     from rag_db.repositories.evaluation_repository import EvaluationRepository
+    from rag_db.repositories.synthetic_dataset_repository import SyntheticDatasetRepository
 
     settings = _settings(request)
     with _session_factory(settings)() as db:
         repo = EvaluationRepository(db)
-        dataset = repo.get_dataset(dataset_id)
-        if not dataset or dataset.profile_id != profile_id:
-            raise HTTPException(status_code=404, detail="Dataset not found in this profile.")
+        dataset, _profile, owner_version = _dataset_in_profile_scope(db, dataset_id, profile_id)
         bucket, key = dataset.storage_bucket, dataset.storage_key
+        synth_repo = SyntheticDatasetRepository(db) if owner_version is not None else None
+        remaining = (
+            next(
+                (
+                    other
+                    for other in synth_repo.datasets_for_version(owner_version.id)
+                    if other.kind == dataset.kind and other.id != dataset.id
+                ),
+                None,
+            )
+            if synth_repo
+            else None
+        )
         repo.delete_dataset(dataset_id)
+        if synth_repo:
+            field = "row_count_single" if dataset.kind == "single_turn" else "row_count_multi"
+            synth_repo.update_version(
+                owner_version.id, **{field: (remaining.row_count or 0) if remaining else 0}
+            )
         db.commit()
 
     if bucket and key:

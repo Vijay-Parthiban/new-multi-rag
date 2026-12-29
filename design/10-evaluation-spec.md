@@ -261,6 +261,10 @@ Relevance is chunk-level, so one file can match several chunks. `map`'s divisor 
 is absent when the row lists tags instead of phrases. `route` is stored as a string (`normal` /
 `abstained` or the adaptive route) for detail/diagnostics and the aggregate skips it.
 `effective_query` is also a string and is skipped by the aggregate.
+`factual_correctness` is RAGAS bidirectional claim-level NLI over `answer` and `reference`
+(precision/recall/F1): a terse ground truth can score `0` when the answer adds true contextual
+detail, and an expanded reference can lower recall when the answer omits that detail. Ground truths
+must be complete factual answers; parsed claim verdicts yielding `0` are not judge failures.
 
 `nonllm_context_recall` and `nonllm_context_precision` use RAGAS `NonLLMContextRecall` /
 `NonLLMContextPrecisionWithReference` over a pure text comparison (`rapidfuzz`), so they run even
@@ -331,9 +335,13 @@ LLM judge key under `tier_fast`.
 `eval_core.coverage.preview_coverage(rows)` is a pure function over row dicts. Warnings say how
 many rows lack expected sources, lack a ground-truth answer, lack reference contexts, and how many
 rows use turns (the warning text still says final answer only, although multi-turn scoring also
-emits conversation metrics). The Offline Evaluation page fetches it on dataset selection
-and renders counts and warning alerts under the dataset-kind radios. Nothing is blocked: the
-preview only states what the dataset can score.
+emits conversation metrics). The Offline Evaluation page fetches it when the dataset, profile or
+kind changes and renders Core and Strategy coverage lines
+(`<n>/<total> sources · <n>/<total> reference contexts · <n>/<total> answers`) and warning alerts
+under the dataset-kind radios. If a pipeline/profile/source change leaves the selected kind without
+a dataset on either side while the other kind has datasets, the page automatically switches to the
+available kind (single-turn preferred); if neither kind is available the radios stay disabled.
+Nothing is blocked: the preview only states what the dataset can score.
 
 ## 10. Aggregate math
 
@@ -437,7 +445,11 @@ slugs. A strategy profile covers only its linked `pipeline_slug`; a missing link
 `502 INGESTION_SERVICE_ERROR`. The UI's Synthetic/Manual source tab filters both the Core profile
 and the strategy profiles; multiple strategy profiles may share one pipeline. Conversation list,
 conversation detail, and append resolve against this allowed-slug set; the list returns each
-session's `pipeline_slug` and Core transcripts resolve across all allowed pipelines.
+session's `pipeline_slug` and Core transcripts resolve across all allowed pipelines. Conversation
+detail requires `kind` (`single_turn|multi_turn`; missing answers 422) and computes `added` only
+against the target kind's active-version dataset; a missing target dataset is `added: false`. The
+UI always renders both kind tabs, lets an active version with zero datasets enter the editor, and
+creates the missing kind's dataset on the first valid append.
 
 `build_item`: a single-turn row needs exactly one stored turn; multi-turn needs at least two
 and replays the first `k` user turns (`k = graded_turn or len(turns)`); `answer_from_corpus`
@@ -453,14 +465,17 @@ reranked passages, and each `expected_sources` entry gets `page` from the first 
 basename matches (`metadata.page_index + 1`). A missing or unreadable trace leaves the row as
 built.
 
-**Preview and edit scope.** `GET/PATCH /api/dataset-profiles/{profile_id}/datasets/{dataset_id}`
-accepts a legacy Fabric profile id when `golden_datasets.profile_id` matches; otherwise it looks
-up the synthetic/manual profile by path id and requires `dataset.version_id` to belong to one of
-its versions. Row edits rewrite the canonical JSONL object at the profile/version key. This works
-when `fabric_profile_id` is null. The Dataset Validator row editor also exposes optional strategy
-check metadata (`expected_route`, `expected_subqueries`, `expected_sql`, `expected_result`,
-`expected_tables`, `expected_columns`), scoped to the row's `target_strategy`/`rag_strategy` or all
-fields for a Core row; blank fields are omitted and remain explicit `no_expected_*` skips.
+**Preview, edit and delete scope.**
+`GET/PATCH/DELETE /api/dataset-profiles/{profile_id}/datasets/{dataset_id}` accepts a legacy
+Fabric profile id when `golden_datasets.profile_id` matches; otherwise it looks up the
+synthetic/manual profile by path id and requires `dataset.version_id` to belong to one of its
+versions. Row edits rewrite the canonical JSONL object at the profile/version key. This works when
+`fabric_profile_id` is null. Deleting a version-scoped dataset removes its object and refreshes
+the owning version's `row_count_single` / `row_count_multi` for that kind. The Dataset Validator
+row editor also exposes optional strategy check metadata (`expected_route`,
+`expected_subqueries`, `expected_sql`, `expected_result`, `expected_tables`, `expected_columns`),
+scoped to the row's `target_strategy`/`rag_strategy` or all fields for a Core row; blank fields are
+omitted and remain explicit `no_expected_*` skips.
 
 ## 14. Online chat metrics
 
